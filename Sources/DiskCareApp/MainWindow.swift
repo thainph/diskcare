@@ -184,7 +184,7 @@ private struct PageHeader: View {
             ScanHeaderStatus(model: model)
             ScanNowButton(model: model)
             Button {
-                openWindow(id: SettingsView.windowID)
+                openWindow.show(SettingsView.windowID)
             } label: {
                 Image(systemName: "gearshape").font(.system(size: 13, weight: .medium)).frame(width: 14)
             }
