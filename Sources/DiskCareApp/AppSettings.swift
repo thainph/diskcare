@@ -166,6 +166,12 @@ final class AppSettings {
         HomeScanScope(userExcluded: excludedFolders, privacyRoots: privacyScanRoots)
     }
 
+    /// `scanScope()` built off the main thread (it reads shell config files and probes Full Disk Access).
+    func scanScopeInBackground() async -> HomeScanScope {
+        let excluded = excludedFolders, privacy = privacyScanRoots
+        return await Task.detached(priority: .userInitiated) { HomeScanScope(userExcluded: excluded, privacyRoots: privacy) }.value
+    }
+
     private enum Keys {
         static let legacyRoots = "roots"
         static let excludedFolders = "excludedFolders"

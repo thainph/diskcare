@@ -166,7 +166,8 @@ final class AppModel {
         preselectSafe()
         doctor.refreshIfNeeded(report: report, caches: self.caches.report)
         if lastScanAt == nil { lastScanAt = snapshot.report?.scannedAt }
-        if let report { growth.startWatching(report, excludedPaths: settings.scanScope().excludedPaths) }
+        let scope = await settings.scanScopeInBackground()
+        if let report { growth.startWatching(report, excludedPaths: scope.excludedPaths) }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }
@@ -263,7 +264,7 @@ final class AppModel {
         isScanning = true
         // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
         growth.hold()
-        let scope = settings.scanScope()
+        let scope = await settings.scanScopeInBackground()
         let totalSteps = 3
         let progress = ScanProgress()
         // The file and repository counts, once a second and only while a window or the popover shows them.
