@@ -38,6 +38,12 @@ struct ProjectsSnapshot: Sendable {
     /// Visible build folders the plan suggests: marked stale.
     var idleBuildPaths: Set<String> = []
     var staleWorktreeCount = 0
+    /// Quick selections over every repository ("Select quickly" menu).
+    var mergedSelectable: [String] = []
+    var removableSelectable: [String] = []
+    var staleSelectable: [String] = []
+    /// Every worktree that may be picked on the page (⌘A).
+    var allSelectable: [String] = []
     var duplications: [String: WorktreeDuplicationCheck.Finding] = [:]
     /// Repositories with worktrees, then plain repositories and loose build folders.
     var repositoryCards: [RepositoryCardData] = []
@@ -87,6 +93,12 @@ struct ProjectsSnapshot: Sendable {
             .intersection(snapshot.visibleBuilds.map(\.path))
 
         snapshot.repositoryCards = groups.map { RepositoryCardData(group: $0, snapshot: snapshot, now: now) }
+        for card in snapshot.repositoryCards {
+            snapshot.mergedSelectable += card.selection.filters[.merged] ?? []
+            snapshot.removableSelectable += card.selection.filters[.removable] ?? []
+            snapshot.staleSelectable += card.staleSelectable
+            snapshot.allSelectable += card.selection.selectable
+        }
         snapshot.buildCards = snapshot.plainRepositories.map { repository in
             BuildCardData(
                 id: repository.id, name: repository.name, base: repository.id, builds: repository.builds, idle: snapshot.idleBuildPaths,
@@ -155,6 +167,22 @@ struct RepositoryCardData: Identifiable, Sendable {
     let hasStale: Bool
     let duplication: WorktreeDuplicationCheck.Finding?
     let rows: [WorktreeRowData]
+    /// Filters and sections for picking many worktrees at once.
+    let selection: WorktreeSelectionGroups
+    /// The main checkout's row, shown above the sections.
+    let mainRow: WorktreeRowData?
+    /// The linked worktrees by section ("Merged / done", "Not merged", …), non-empty ones in order.
+    let sections: [WorktreeSectionData]
+    /// Filter chips with something to pick, in order.
+    let filterChips: [WorktreeFilterData]
+    /// "Clean builds of the whole repository": every checkout's build folders (the main one's own ones too).
+    let allBuilds: [CleanupCandidate]
+    let allBuildBytes: Int64
+    /// "Remove N merged worktrees": the merged ones `git worktree remove` accepts now.
+    let mergedRemovals: [CleanupCandidate]
+
+    /// Pickable worktrees in the order the list shows them (sections in order): shift-click ranges.
+    var displayOrder: [String] { sections.flatMap(\.selectable) }
 
     init(group: RepositoryGroup, snapshot: ProjectsSnapshot, now: Date) {
         let idleDays = snapshot.key.idleDays
@@ -176,6 +204,77 @@ struct RepositoryCardData: Identifiable, Sendable {
                 return lhs.1 != rhs.1 ? lhs.1 : lhs.0.totalBytes > rhs.0.totalBytes
             }
             .map { WorktreeRowData(worktree: $0.0, isStale: $0.1, group: group, snapshot: snapshot, prunes: prunes, now: now) }
+
+        let allRows = rows
+        let byPath = Dictionary(allRows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let groups = WorktreeSelectionGroups(
+            group: group, pickable: Set(allRows.filter(\.isSelectable).map(\.id)), removable: Set(allRows.compactMap { $0.removal?.path }),
+            idleDays: idleDays, order: allRows.map(\.id), now: now
+        )
+        selection = groups
+        mainRow = allRows.first(where: \.isMain)
+        let pickable = Set(groups.selectable)
+        sections = WorktreeSelectionGroups.Section.allCases.compactMap { section in
+            guard let paths = groups.sections[section], !paths.isEmpty else { return nil }
+            return WorktreeSectionData(repository: group.id, section: section, rows: paths.compactMap { byPath[$0] },
+                                       selectable: paths.filter(pickable.contains))
+        }
+        filterChips = WorktreeSelectionGroups.Filter.allCases.compactMap { filter in
+            guard let paths = groups.filters[filter], !paths.isEmpty else { return nil }
+            return WorktreeFilterData(filter: filter, idleDays: idleDays, paths: paths)
+        }
+        let builds = allRows.flatMap(\.artifacts)
+        allBuilds = builds
+        allBuildBytes = builds.reduce(0) { $0 + $1.bytes }
+        let merged = Set(groups.filters[.merged] ?? [])
+        mergedRemovals = allRows.filter { merged.contains($0.id) }.compactMap(\.removal)
+    }
+}
+
+/// One section of an expanded repository ("Merged / done", "Not merged", "Uncommitted changes", "Folder missing").
+struct WorktreeSectionData: Identifiable, Sendable {
+    let id: String
+    let section: WorktreeSelectionGroups.Section
+    let title: String
+    let rows: [WorktreeRowData]
+    /// Its worktrees that may be picked (the section checkbox).
+    let selectable: [String]
+
+    /// Above this many rows a section starts collapsed, showing `collapsedCount` of them.
+    static let collapseAbove = 10
+    static let collapsedCount = 5
+
+    init(repository: String, section: WorktreeSelectionGroups.Section, rows: [WorktreeRowData], selectable: [String]) {
+        id = repository + "#" + section.rawValue
+        self.section = section
+        self.rows = rows
+        self.selectable = selectable
+        title = switch section {
+        case .finished: L("Merged / done", "Đã merge / xong")
+        case .unmerged: L("Not merged", "Chưa merge")
+        case .uncommitted: L("Uncommitted changes", "Có thay đổi chưa commit")
+        case .missing: L("Folder missing", "Mất thư mục")
+        }
+    }
+}
+
+/// A quick filter of a repository header: one click picks exactly these worktrees.
+struct WorktreeFilterData: Identifiable, Sendable {
+    var id: WorktreeSelectionGroups.Filter { filter }
+    let filter: WorktreeSelectionGroups.Filter
+    let title: String
+    let paths: [String]
+
+    init(filter: WorktreeSelectionGroups.Filter, idleDays: Int, paths: [String]) {
+        self.filter = filter
+        self.paths = paths
+        title = switch filter {
+        case .merged: L("Merged", "Đã merge")
+        case .upstreamGone: L("Remote branch deleted", "Nhánh remote đã xoá")
+        case .idle: L("Untouched > \(idleDays) days", "Không đụng > \(idleDays) ngày")
+        case .missing: L("Folder missing", "Mất thư mục")
+        case .removable: L("Removable", "Có thể xoá")
+        }
     }
 }
 

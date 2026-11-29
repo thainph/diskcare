@@ -7,9 +7,61 @@ extension AppModel {
     var plan: [CleanupCandidate] { projects.plan }
     var manualCandidates: [String: [CleanupCandidate]] { projects.manualCandidates }
 
+    /// A row's checkbox. With Shift held, every row between the last one ticked and this one (same
+    /// repository, list order) takes the same state.
     subscript(worktreeSelected path: String) -> Bool {
         get { worktreeSelection.contains(path) }
-        set { if newValue { worktreeSelection.insert(path) } else { worktreeSelection.remove(path) } }
+        set {
+            defer { worktreeSelectionAnchor = path }
+            if NSEvent.modifierFlags.contains(.shift), let anchor = worktreeSelectionAnchor, anchor != path,
+               let card = projects.repositoryCards.first(where: { $0.selection.selectable.contains(path) }) {
+                let order = card.displayOrder
+                if let from = order.firstIndex(of: anchor), let to = order.firstIndex(of: path) {
+                    setWorktrees(Array(order[min(from, to)...max(from, to)]), selected: newValue)
+                    return
+                }
+            }
+            if newValue { worktreeSelection.insert(path) } else { worktreeSelection.remove(path) }
+        }
+    }
+
+    // MARK: Picking many worktrees
+
+    /// Ticks or unticks these worktrees in one change (one re-render).
+    func setWorktrees(_ paths: [String], selected: Bool) {
+        var selection = worktreeSelection
+        if selected { selection.formUnion(paths) } else { selection.subtract(paths) }
+        if selection != worktreeSelection { worktreeSelection = selection }
+    }
+
+    /// A filter chip: the repository's picks become exactly this group; clicking it again unticks them.
+    func selectExactly(_ paths: [String], in card: RepositoryCardData) {
+        let group = Set(paths)
+        var selection = worktreeSelection
+        let current = selection.intersection(card.selection.selectable)
+        selection.subtract(card.selection.selectable)
+        if current != group { selection.formUnion(group) }
+        worktreeSelection = selection
+        expandedRepositories.insert(card.id)
+    }
+
+    /// The repository checkbox (and a section's): all of them, or none when all are already ticked.
+    func toggleAll(_ paths: [String]) {
+        setWorktrees(paths, selected: !paths.allSatisfy(worktreeSelection.contains))
+    }
+
+    /// ⌘A on the Projects page: every worktree that may be picked.
+    func selectAllWorktreesOnPage() {
+        setWorktrees(projects.allSelectable, selected: true)
+    }
+
+    /// "Select quickly" menu: exactly these worktrees across the page.
+    func quickSelect(_ paths: [String]) {
+        let selection = Set(paths)
+        if selection != worktreeSelection { worktreeSelection = selection }
+        for card in projects.repositoryCards where card.selection.selectable.contains(where: selection.contains) {
+            expandedRepositories.insert(card.id)
+        }
     }
 
     /// Selected worktrees that still exist in the latest scan.

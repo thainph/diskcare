@@ -61,6 +61,17 @@ enum SnapshotDebug {
         model.selectedSection = .projects
         try? await Task.sleep(for: .seconds(1.5))
         save(window: window(), to: "\(prefix)-projects-expanded.png")
+        // The repository with the most worktrees, expanded, with its merged ones picked by their filter chip.
+        if let card = model.projects.repositoryCards.max(by: { $0.group.linkedCount < $1.group.linkedCount }),
+           let merged = card.filterChips.first(where: { $0.filter == .merged }) {
+            model.expandedRepositories.insert(card.id)
+            model.selectExactly(merged.paths, in: card)
+            model.showProjects(focus: card.id)
+            try? await Task.sleep(for: .seconds(2))
+            save(window: window(), to: "\(prefix)-projects-group-selected.png")
+            model.worktreeSelection.removeAll()
+            model.expandedRepositories.remove(card.id)
+        }
         model.selectStaleWorktrees(in: group)
         model.showProjects(focus: group.id)
         try? await Task.sleep(for: .seconds(2))
