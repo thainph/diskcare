@@ -37,7 +37,9 @@ struct ProjectsPage: View {
                             .cardPiece(top: true, bottom: !isExpanded || card.rows.isEmpty)
                             .id(card.id)
                         if isExpanded {
-                            ForEach(card.rows) { row in
+                            // Not `row.id`: the main checkout's path is also the card's id (scroll target), and two
+                            // items with one id in a lazy stack leave one of them blank.
+                            ForEach(card.rows, id: \.listID) { row in
                                 WorktreeRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
                             }
                         }

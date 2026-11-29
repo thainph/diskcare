@@ -182,6 +182,8 @@ struct RepositoryCardData: Identifiable, Sendable {
 /// One checkout row, with its wording and cleanup actions.
 struct WorktreeRowData: Identifiable, Sendable, Equatable {
     let id: String
+    /// Identity in the Projects list, distinct from the card's (a main checkout's path is its repository's id).
+    var listID: String { "worktree:" + id }
     let name: String
     let detail: String
     /// "Cannot remove the worktree: …" (linked, reachable worktrees that cannot be removed).
