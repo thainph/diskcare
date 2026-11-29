@@ -274,7 +274,8 @@ extension DoctorModel {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         case .cleanArtifacts(let kinds, let days):
-            let builds = (model.plan + model.manualCandidates.values.joined()).filter { candidate in
+            let projects = model.projectsNow()
+            let builds = (projects.plan + projects.manualCandidates.values.joined()).filter { candidate in
                 candidate.action == .deleteArtifact && candidate.kind.map(kinds.contains) == true && (candidate.idleDays ?? 0) >= days
             }
             var seen = Set<String>()

@@ -1,46 +1,11 @@
 import DiskCareCore
 import SwiftUI
 
-/// Stale-worktree cleanup actions for the review sheet (`WorktreeCleanup`).
-struct WorktreeCandidates {
-    /// Build folders of stale worktrees (code, branch and changes stay).
-    var staleArtifacts: [CleanupCandidate] = []
-    /// `git worktree remove` of clean stale worktrees (branch kept).
-    var removals: [CleanupCandidate] = []
-    /// `git worktree prune` per repository with missing worktree directories.
-    var prunes: [CleanupCandidate] = []
-    /// Per linked worktree: its build folders and, where nothing would be lost, its removal (picked by hand).
-    var manual: [String: WorktreeCleanup.ManualActions] = [:]
-
-    /// Everything the review sheet may be asked for; suggestions first.
-    var all: [CleanupCandidate] {
-        staleArtifacts + removals + prunes + manual.values.flatMap { $0.artifacts + [$0.removal].compactMap { $0 } }
-    }
-}
-
-struct WorktreeKey: Equatable {
-    let scannedAt: Date
-    let idleDays: Int
-    let ignored: Set<String>
-}
-
 extension AppModel {
-    var repositories: [RepositoryGroup] { report?.repositories ?? [] }
-
-    /// Memoized per scan and idle-days setting; ignored projects are left out.
-    var worktreeCandidates: WorktreeCandidates {
-        guard let report else { return WorktreeCandidates() }
-        let key = WorktreeKey(scannedAt: report.scannedAt, idleDays: settings.idleDays, ignored: settings.ignoredProjects)
-        if let cached = worktreeCache, cached.key == key { return cached.value }
-        let value = WorktreeCandidates(
-            staleArtifacts: WorktreeCleanup.staleArtifactCandidates(report, idleDays: key.idleDays, excludedWorkspaces: key.ignored),
-            removals: WorktreeCleanup.removalCandidates(report, idleDays: key.idleDays, excludedWorkspaces: key.ignored),
-            prunes: WorktreeCleanup.pruneCandidates(report),
-            manual: WorktreeCleanup.manualActions(report)
-        )
-        worktreeCache = (key, value)
-        return value
-    }
+    var repositories: [RepositoryGroup] { projects.repositories }
+    var worktreeCandidates: WorktreeCandidates { projects.worktreeCandidates }
+    var plan: [CleanupCandidate] { projects.plan }
+    var manualCandidates: [String: [CleanupCandidate]] { projects.manualCandidates }
 
     subscript(worktreeSelected path: String) -> Bool {
         get { worktreeSelection.contains(path) }
@@ -49,7 +14,7 @@ extension AppModel {
 
     /// Selected worktrees that still exist in the latest scan.
     var selectedWorktrees: [WorktreeInfo] {
-        repositories.flatMap(\.linkedWorktrees).filter { worktreeSelection.contains($0.path) }
+        projects.linkedWorktrees.filter { worktreeSelection.contains($0.path) }
     }
 
     /// Build folders of the selected worktrees.
@@ -64,13 +29,17 @@ extension AppModel {
 
     /// Selects the stale worktrees of one repository (or all) and shows them.
     func selectStaleWorktrees(in group: RepositoryGroup) {
-        worktreeSelection.formUnion(group.staleWorktrees(idleDays: settings.idleDays).filter { $0.unavailableReason == nil }.map(\.path))
+        guard let card = projectsNow().repositoryCards.first(where: { $0.id == group.id }) else { return }
+        worktreeSelection.formUnion(card.staleSelectable)
         expandedRepositories.insert(group.id)
     }
 
     /// Every stale worktree of every repository.
     func selectAllStaleWorktrees() {
-        for group in repositories where !group.staleWorktrees(idleDays: settings.idleDays).isEmpty { selectStaleWorktrees(in: group) }
+        for card in projectsNow().repositoryCards where card.hasStale {
+            worktreeSelection.formUnion(card.staleSelectable)
+            expandedRepositories.insert(card.id)
+        }
     }
 
     /// Growth of everything in the repository's checkouts over the feed's period (its repository row, or
@@ -83,56 +52,27 @@ extension AppModel {
         }
         return inside.reduce(0) { $0 + $1.delta }
     }
-}
 
-/// A repository without linked worktrees, with its build folders (the Projects page below the worktree repos).
-struct PlainRepository: Identifiable {
-    var id: String { workspace.path }
-    let workspace: WorkspaceEntry
-    /// Its own build folders (not those of nested repositories), largest first.
-    let builds: [CleanupCandidate]
-
-    var buildBytes: Int64 { builds.reduce(0) { $0 + $1.bytes } }
-    var name: String { (workspace.path as NSString).lastPathComponent }
-}
-
-extension AppModel {
     /// Repositories that are not part of a worktree group and have build folders, largest builds first.
-    var plainRepositories: [PlainRepository] {
-        guard let report else { return [] }
-        let grouped = Set(repositories.flatMap { $0.worktrees.map(\.path) })
-        let candidates = manualCandidates
-        var result = report.workspaces.filter { $0.kind == .repository && !grouped.contains($0.path) }.compactMap { workspace -> PlainRepository? in
-            let builds = (candidates[workspace.path] ?? []).filter { $0.action == .deleteArtifact }
-            return builds.isEmpty ? nil : PlainRepository(workspace: workspace, builds: builds)
-        }
-        result.sort { $0.buildBytes > $1.buildBytes }
-        return result
-    }
+    var plainRepositories: [PlainRepository] { projects.plainRepositories }
 
     /// Build folders outside any git repository: the "Outside repositories" card.
-    var looseBuilds: [CleanupCandidate] {
-        report.map { CleanupPlanner.looseCandidates($0) } ?? []
-    }
+    var looseBuilds: [CleanupCandidate] { projects.looseBuilds }
 
     /// Every build folder the Projects page shows a checkbox for (plain repositories and loose ones).
     /// Worktree builds are picked through their worktree.
-    var visibleBuilds: [CleanupCandidate] {
-        plainRepositories.flatMap(\.builds) + looseBuilds
-    }
+    var visibleBuilds: [CleanupCandidate] { projects.visibleBuilds }
 
-    /// Build folders the cleanup plan suggests (idle repositories, leftovers): marked stale on the page.
-    var idleBuildPaths: Set<String> {
-        Set(plan.filter { $0.action == .deleteArtifact }.map(\.path))
-    }
+    /// Visible build folders the cleanup plan suggests (idle repositories, leftovers): marked stale on the page.
+    var idleBuildPaths: Set<String> { projects.idleBuildPaths }
 
     /// Drops picks the page no longer shows (a repository that gained worktrees, a folder that is gone),
-    /// so nothing hidden is cleaned. Called whenever the report changes.
+    /// so nothing hidden is cleaned. Called whenever the projects snapshot changes.
     func pruneSelections() {
         let builds = Set(visibleBuilds.map(\.path))
-        selectedPlanPaths.formIntersection(builds)
-        let worktrees = Set(repositories.flatMap(\.linkedWorktrees).map(\.path).filter { worktreeCandidates.manual[$0] != nil })
-        worktreeSelection.formIntersection(worktrees)
+        if !selectedPlanPaths.isSubset(of: builds) { selectedPlanPaths.formIntersection(builds) }
+        let worktrees = Set(projects.linkedWorktrees.map(\.path).filter { worktreeCandidates.manual[$0] != nil })
+        if !worktreeSelection.isSubset(of: worktrees) { worktreeSelection.formIntersection(worktrees) }
     }
 
     /// Feed growth of the artifacts below `path` (inside repository rows too).
@@ -147,13 +87,52 @@ extension AppModel {
         abnormalRows.contains { $0.id == "repo:" + group.mainPath || ($0.item?.path.map { path in group.worktree(containing: path) != nil } ?? false) }
     }
 
-    /// Build folders duplicated between a repository's worktrees (`WorktreeDuplicationCheck`), memoized per scan.
+    /// Build folders duplicated between a repository's worktrees (`WorktreeDuplicationCheck`).
     func duplication(of group: RepositoryGroup) -> WorktreeDuplicationCheck.Finding? {
-        guard let report else { return nil }
-        if duplicationCache?.scannedAt != report.scannedAt {
-            duplicationCache = (report.scannedAt, WorktreeDuplicationCheck.findings(in: report))
+        projects.duplications[group.mainPath]
+    }
+
+    // MARK: Snapshot
+
+    /// What the current projects snapshot must be built from.
+    var projectsKey: ProjectsSnapshot.Key {
+        ProjectsSnapshot.Key(
+            revision: reportRevision, idleDays: settings.idleDays, minimumMB: settings.minimumArtifactMB,
+            removeMergedWorktrees: settings.removeMergedWorktrees, ignored: settings.ignoredProjects, language: AppLanguage.resolved
+        )
+    }
+
+    /// Rebuilds the projects snapshot off the main thread after the report or a setting changed; the page
+    /// keeps showing the previous one meanwhile.
+    func refreshProjects() {
+        let key = projectsKey
+        guard key != projects.key, key != pendingProjectsKey else { return }
+        pendingProjectsKey = key
+        let report = report
+        projectsTask?.cancel()
+        projectsTask = Task { [weak self] in
+            let built = await Task.detached(priority: .userInitiated) { ProjectsSnapshot.build(report, key: key) }.value
+            guard let self, !Task.isCancelled, key == projectsKey else { return }
+            applyProjects(built)
         }
-        return duplicationCache?.findings.first { $0.group.mainPath == group.mainPath }
+    }
+
+    /// The snapshot for the current report and settings, built right away when the background build has
+    /// not finished: for actions (reviews, selections), never for view bodies.
+    @discardableResult
+    func projectsNow() -> ProjectsSnapshot {
+        let key = projectsKey
+        if projects.key != key {
+            projectsTask?.cancel()
+            applyProjects(ProjectsSnapshot.build(report, key: key))
+        }
+        return projects
+    }
+
+    private func applyProjects(_ snapshot: ProjectsSnapshot) {
+        projects = snapshot
+        pendingProjectsKey = nil
+        pruneSelections()
     }
 }
 

@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ArtifactEntry: Sendable, Codable, Identifiable {
+public struct ArtifactEntry: Sendable, Codable, Identifiable, Equatable {
     public var id: String { path }
     public let path: String
     public let kind: ArtifactKind
@@ -16,7 +16,7 @@ public enum WorkspaceKind: String, Sendable, Codable {
 }
 
 /// A git repository or linked worktree: the unit a developer actually works in.
-public struct WorkspaceEntry: Sendable, Codable, Identifiable {
+public struct WorkspaceEntry: Sendable, Codable, Identifiable, Equatable {
     public var id: String { path }
     public let path: String
     public let kind: WorkspaceKind
@@ -40,14 +40,14 @@ public struct WorkspaceEntry: Sendable, Codable, Identifiable {
     }
 }
 
-public struct KindSummary: Sendable, Codable, Identifiable {
+public struct KindSummary: Sendable, Codable, Identifiable, Equatable {
     public var id: ArtifactKind { kind }
     public let kind: ArtifactKind
     public let count: Int
     public let bytes: Int64
 }
 
-public struct ScanReport: Sendable, Codable {
+public struct ScanReport: Sendable, Codable, Equatable {
     public let roots: [String]
     public let scannedAt: Date
     public let stats: ScanStats

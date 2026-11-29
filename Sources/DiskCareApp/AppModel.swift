@@ -20,13 +20,24 @@ final class AppModel {
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
+    /// The latest project scan. Assigning an equal report changes nothing (no re-render); any other one,
+    /// including worktree discovery and the cleanup's local patch (same `scannedAt`), bumps `reportRevision`
+    /// and rebuilds `projects` off the main thread.
     var report: ScanReport? {
-        // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
-        didSet {
-            planCache = nil; manualCache = nil; worktreeCache = nil; duplicationCache = nil
-            pruneSelections()
+        get { scanReport }
+        set {
+            guard newValue != scanReport else { return }
+            scanReport = newValue
+            reportRevision += 1
+            refreshProjects()
         }
     }
+    private var scanReport: ScanReport?
+    @ObservationIgnored private(set) var reportRevision = 0
+    /// Everything the Projects page and project cleanups derive from the report (`ProjectsSnapshot`).
+    var projects = ProjectsSnapshot()
+    @ObservationIgnored var pendingProjectsKey: ProjectsSnapshot.Key?
+    @ObservationIgnored var projectsTask: Task<Void, Never>?
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
     var dockerReport: DockerReport?
@@ -95,6 +106,7 @@ final class AppModel {
             return (caches.report, await satisfiedChecks())
         }
         settings.didChangeGrowthSensitivity = { [weak self] in self?.growth.sensitivity = $0 }
+        settings.didChangeProjectCriteria = { [weak self] in self?.refreshProjects() }
         growth.notificationsEnabled = settings.notifyGrowth
         settings.didChangeNotifyGrowth = { [weak self] in self?.growth.notificationsEnabled = $0 }
         // Persist the FSEvents position so changes made while the app is closed are replayed next launch.
@@ -114,53 +126,10 @@ final class AppModel {
         }
     }
 
-    /// Memoized: SwiftUI reads the plan many times per render (lists, totals, sidebar badges).
-    var plan: [CleanupCandidate] {
-        guard let report else { return [] }
-        let key = PlanKey(scannedAt: report.scannedAt, idleDays: settings.idleDays,
-                          minimumMB: settings.minimumArtifactMB, worktrees: settings.removeMergedWorktrees,
-                          ignored: settings.ignoredProjects)
-        if let cached = planCache, cached.key == key { return cached.plan }
-        let plan = CleanupPlanner.plan(report, criteria: settings.criteria)
-        planCache = (key, plan)
-        return plan
-    }
-
-    private struct PlanKey: Equatable {
-        let scannedAt: Date
-        let idleDays: Int
-        let minimumMB: Int
-        let worktrees: Bool
-        let ignored: Set<String>
-    }
-
-    @ObservationIgnored private var planCache: (key: PlanKey, plan: [CleanupCandidate])?
-
-    /// What can be cleaned by hand in each workspace (project list), memoized per scan.
-    var manualCandidates: [String: [CleanupCandidate]] {
-        guard let report else { return [:] }
-        if let cached = manualCache, cached.scannedAt == report.scannedAt { return cached.candidates }
-        let candidates = CleanupPlanner.manualCandidates(report)
-        manualCache = (report.scannedAt, candidates)
-        return candidates
-    }
-
-    @ObservationIgnored private var manualCache: (scannedAt: Date, candidates: [String: [CleanupCandidate]])?
-
-    /// Suggested items first, then stale-worktree actions, then anything picked by hand from the project list.
-    var selectableCandidates: [CleanupCandidate] {
-        var known = Set(plan.map(\.path))
-        let worktree = worktreeCandidates.all.filter { known.insert($0.path).inserted }
-        return plan + worktree + manualCandidates.values.joined().filter { !known.contains($0.path) }
-    }
-
-    @ObservationIgnored var worktreeCache: (key: WorktreeKey, value: WorktreeCandidates)?
-    @ObservationIgnored var duplicationCache: (scannedAt: Date, findings: [WorktreeDuplicationCheck.Finding])?
-
     // MARK: Snapshot
 
     /// Last results, restored at launch so the UI is useful immediately without a full rescan.
-    private struct Snapshot: Codable {
+    private struct Snapshot: Codable, Sendable {
         var report: ScanReport?
         var docker: DockerReport?
         var caches: CacheReport?
@@ -180,17 +149,23 @@ final class AppModel {
         }
     }
 
-    /// Returns the age of the restored data, or nil when nothing was saved.
+    /// Returns the age of the restored data, or nil when nothing was saved. Reads and decodes off the main
+    /// thread; the projects snapshot is built in the background too.
     @discardableResult
-    func restoreSnapshot() -> TimeInterval? {
-        guard let data = try? Data(contentsOf: Self.snapshotURL),
-              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
-        report = snapshot.report
-        dockerReport = snapshot.docker
+    func restoreSnapshot() async -> TimeInterval? {
+        let url = Self.snapshotURL
+        let restored = await Task.detached(priority: .userInitiated) { () -> Snapshot? in
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(Snapshot.self, from: data)
+        }.value
+        guard let snapshot = restored else { return nil }
+        // A scan that finished meanwhile is newer.
+        if report == nil { report = snapshot.report }
+        if dockerReport == nil { dockerReport = snapshot.docker }
         if let caches = snapshot.caches { self.caches.restore(caches) }
         preselectSafe()
         doctor.refreshIfNeeded(report: report, caches: self.caches.report)
-        lastScanAt = snapshot.report?.scannedAt
+        if lastScanAt == nil { lastScanAt = snapshot.report?.scannedAt }
         if let report { growth.startWatching(report, excludedPaths: settings.scanScope().excludedPaths) }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
