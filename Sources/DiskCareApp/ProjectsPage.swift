@@ -488,7 +488,5 @@ struct Chip: View {
 
 /// "3 days ago" in the interface language.
 func relative(_ date: Date) -> String {
-    let formatter = RelativeDateTimeFormatter()
-    formatter.locale = AppLanguage.resolved.locale
-    return formatter.localizedString(for: date, relativeTo: Date())
+    Formatters.relative(date)
 }

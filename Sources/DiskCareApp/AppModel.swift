@@ -97,6 +97,10 @@ final class AppModel {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.growth.stopWatching() }
         }
+        // "System" language follows the macOS preferred languages.
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { _ in
+            AppLanguage.invalidate()
+        }
         // A Mac that sleeps a lot misses scheduled scans: catch up after wake.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -243,9 +247,7 @@ final class AppModel {
     /// "Last full scan: 3 days ago".
     var lastScanText: String {
         guard let lastScanAt else { return L("No full scan yet", "Chưa quét lần nào") }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = AppLanguage.resolved.locale
-        let age = formatter.localizedString(for: lastScanAt, relativeTo: Date())
+        let age = Formatters.relative(lastScanAt)
         return L("Last full scan \(age)", "Quét gần nhất \(age)")
     }
 
