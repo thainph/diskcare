@@ -325,6 +325,8 @@ private struct SpaceMapSection: View {
         .task(id: key) {
             let inputs = SpaceMap.inputs(model)
             let built = await Task.detached(priority: .userInitiated) { SpaceMap.build(inputs) }.value
+            // A newer key started its own build meanwhile.
+            guard !Task.isCancelled else { return }
             if built != map { map = built }
         }
     }
@@ -338,6 +340,8 @@ private struct SpaceMapKey: Hashable {
     let docker: Date?
     let abnormal: [String: Int64]
     let language: AppLanguage
+    /// Stale worktree counts on the tiles follow it.
+    let idleDays: Int
 
     @MainActor
     init(_ model: AppModel) {
@@ -347,6 +351,7 @@ private struct SpaceMapKey: Hashable {
         docker = model.dockerReport?.scannedAt
         abnormal = Dictionary(model.abnormalRows.map { ($0.id, $0.delta) }, uniquingKeysWith: { a, _ in a })
         language = AppLanguage.resolved
+        idleDays = model.settings.idleDays
     }
 }
 

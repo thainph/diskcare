@@ -22,6 +22,16 @@ import Testing
         }
     }
 
+    @Test func zeroValuesTakeNoRoomAndNeverGiveNaN() {
+        let values: [Double] = [5, 3, 0, 2, 0, 0]
+        let rects = Treemap.squarify(values, in: CGRect(x: 0, y: 0, width: 3, height: 1))
+        #expect(rects.count == values.count)
+        #expect(rects.allSatisfy { $0.minX.isFinite && $0.minY.isFinite && $0.width.isFinite && $0.height.isFinite })
+        #expect(rects[2] == .zero && rects[4] == .zero && rects[5] == .zero)
+        let covered = rects.reduce(0.0) { $0 + Double($1.width * $1.height) }
+        #expect(abs(covered - 3) < 1e-9)
+    }
+
     @Test func emptyOrZeroValuesGiveEmptyRectangles() {
         #expect(Treemap.squarify([], in: CGRect(x: 0, y: 0, width: 1, height: 1)).isEmpty)
         #expect(Treemap.squarify([0, 0], in: CGRect(x: 0, y: 0, width: 1, height: 1)) == [.zero, .zero])

@@ -3,12 +3,13 @@ import CoreGraphics
 /// Rectangles whose areas are proportional to values, as close to squares as possible.
 public enum Treemap {
     /// Squarified treemap (Bruls, Huizing, van Wijk): rows along the shorter side, each row as close to
-    /// square tiles as possible. Returns one rectangle per value, in the order given.
+    /// square tiles as possible. Returns one rectangle per value, in the order given; values that are not
+    /// positive (or not finite) get `.zero` and take no room.
     public static func squarify(_ values: [Double], in rect: CGRect) -> [CGRect] {
-        let total = values.reduce(0, +)
+        let order = values.indices.filter { values[$0] > 0 && values[$0].isFinite }
+        let total = order.reduce(0) { $0 + values[$1] }
         guard total > 0, rect.width > 0, rect.height > 0 else { return values.map { _ in .zero } }
         let scale = Double(rect.width * rect.height) / total
-        let order = Array(values.indices)
         var result = Array(repeating: CGRect.zero, count: values.count)
         var remaining = rect
         var index = 0

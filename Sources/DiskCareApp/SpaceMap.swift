@@ -50,12 +50,15 @@ struct SpaceMap: Sendable, Equatable {
         let item: GrowthFeedItem?
     }
 
+    /// Only what DiskCare can clean: build folders (worktrees' included), cleanable caches (no report-only
+    /// ones) and Docker's reclaimable space.
     struct Inputs: Sendable {
-        let projectBytes: Int64
         let groups: [RepositoryGroup]
         let staleCounts: [String: Int]
-        /// Repositories without worktrees and their sizes.
+        /// Repositories without worktrees and their build folders' size (0 ones too: abnormal items map to them).
         let plain: [(path: String, bytes: Int64)]
+        /// Build folders outside any repository.
+        let looseBytes: Int64
         let caches: [(id: String, title: String, bytes: Int64, safe: Bool)]
         let docker: [(category: DockerCategory, bytes: Int64)]
         let abnormal: [Abnormal]
@@ -69,16 +72,21 @@ struct SpaceMap: Sendable, Equatable {
         let repositories = (model.report?.workspaces ?? []).filter { $0.kind == .repository && !grouped.contains($0.path) }
         let paths = repositories.map(\.path)
         let plain = repositories.filter { workspace in !paths.contains { workspace.path.hasPrefix($0 + "/") } }
-            .map { (path: $0.path, bytes: $0.totals.bytes) }
-        let cacheEntries = (model.caches.report?.entries ?? []).filter { $0.id != AppModel.appDataEntryID && $0.bytes > 0 }
-            .map { (id: $0.id, title: $0.title, bytes: $0.bytes, safe: $0.tier == .safe) }
-        let docker = (model.dockerReport.map { $0.available ? $0.categories : [] } ?? []).filter { $0.totalBytes > 0 }
-            .map { (category: $0.category, bytes: $0.totalBytes) }
+            .map { (path: $0.path, bytes: $0.artifactBytes) }
+        // As the Caches page counts them: the whole cache when it is safe, else its recommended parts.
+        let cacheEntries = (model.caches.report?.entries ?? []).filter { $0.id != AppModel.appDataEntryID && $0.tier != .reportOnly }
+            .map { entry in
+                let bytes = entry.tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.bytes }
+                return (id: entry.id, title: entry.title, bytes: bytes, safe: entry.tier == .safe)
+            }
+            .filter { $0.bytes > 0 }
+        let docker = (model.dockerReport.map { $0.available ? $0.categories : [] } ?? []).filter { $0.reclaimableBytes > 0 }
+            .map { (category: $0.category, bytes: $0.reclaimableBytes) }
         let idleDays = model.settings.idleDays
         return Inputs(
-            projectBytes: projects.projectBytes, groups: projects.repositories,
+            groups: projects.repositories,
             staleCounts: Dictionary(projects.repositories.map { ($0.mainPath, $0.staleWorktrees(idleDays: idleDays).count) }, uniquingKeysWith: { a, _ in a }),
-            plain: plain, caches: cacheEntries, docker: docker,
+            plain: plain, looseBytes: projects.looseBuilds.reduce(0) { $0 + $1.bytes }, caches: cacheEntries, docker: docker,
             abnormal: model.abnormalRows.map { Abnormal(id: $0.id, delta: $0.delta, item: $0.item) }
         )
     }
@@ -130,9 +138,11 @@ struct SpaceMap: Sendable, Equatable {
             let target: Target
         }
 
-        // Each category's largest items, the abnormal ones always, and one tile for the rest.
-        func pick(_ items: [Item], total: Int64, limit: Int, mapTotal: Int64, rest: (Int, Int64) -> Item) -> [Item] {
-            let sorted = items.sorted { $0.bytes > $1.bytes }
+        // Each category's largest items, the abnormal ones always (even with nothing to clean), and one tile
+        // for the rest. Items with nothing to clean are left out.
+        func pick(_ items: [Item], limit: Int, mapTotal: Int64, rest: (Int, Int64) -> Item) -> [Item] {
+            let sorted = items.filter { $0.bytes > 0 || abnormalByTile[$0.id] != nil }.sorted { $0.bytes > $1.bytes }
+            let total = sorted.reduce(Int64(0)) { $0 + $1.bytes }
             var shown: [Item] = []
             for item in sorted {
                 let big = shown.count < limit && Double(item.bytes) >= Double(mapTotal) * 0.012
@@ -151,22 +161,23 @@ struct SpaceMap: Sendable, Equatable {
         let projectItems = inputs.groups.map { group in
             let stale = inputs.staleCounts[group.mainPath] ?? 0
             let detail = L("\(group.linkedCount) worktrees", "\(group.linkedCount) worktree") + (stale > 0 ? L(" · \(stale) stale", " · \(stale) cũ") : "")
-            return Item(id: "repo:" + group.mainPath, title: group.name, bytes: group.totalBytes, detail: detail, safe: false, target: .projects(group.id))
+            return Item(id: "repo:" + group.mainPath, title: group.name, bytes: group.artifactBytes, detail: detail, safe: false, target: .projects(group.id))
         } + inputs.plain.filter { !groupPaths.contains($0.path) }.map {
             Item(id: "repo:" + $0.path, title: ($0.path as NSString).lastPathComponent, bytes: $0.bytes, detail: nil, safe: false, target: .projects($0.path))
-        }
-        let projectTotal = max(inputs.projectBytes, 0)
+        } + (inputs.looseBytes > 0 ? [Item(id: "repo:loose", title: L("Outside repositories", "Ngoài repository"), bytes: inputs.looseBytes,
+                                            detail: nil, safe: false, target: .projects(BuildCardData.looseID))] : [])
+        let projectTotal = projectItems.reduce(Int64(0)) { $0 + $1.bytes }
         let cacheTotal = inputs.caches.reduce(Int64(0)) { $0 + $1.bytes }
         let dockerTotal = inputs.docker.reduce(Int64(0)) { $0 + $1.bytes }
         let mapTotal = projectTotal + cacheTotal + dockerTotal
         guard mapTotal > 0 else { return SpaceMap(uncoveredAbnormalIDs: Set(inputs.abnormal.map(\.id))) }
 
-        let projects = pick(projectItems, total: projectTotal, limit: 6, mapTotal: mapTotal) { count, bytes in
+        let projects = pick(projectItems, limit: 6, mapTotal: mapTotal) { count, bytes in
             Item(id: "repo:other", title: count > 0 ? L("\(count) other repos", "\(count) repo khác") : L("Other project files", "File dự án khác"),
                  bytes: bytes, detail: nil, safe: false, target: .projects(nil))
         }
         let caches = pick(inputs.caches.map { Item(id: "cache:" + $0.id, title: $0.title, bytes: $0.bytes, detail: nil, safe: $0.safe, target: .caches) },
-                          total: cacheTotal, limit: 4, mapTotal: mapTotal) { count, bytes in
+                          limit: 4, mapTotal: mapTotal) { count, bytes in
             Item(id: "cache:other", title: L("\(count) others", "\(count) mục khác"), bytes: bytes, detail: nil, safe: false, target: .caches)
         }
         let docker = inputs.docker.map { entry in
@@ -176,12 +187,16 @@ struct SpaceMap: Sendable, Equatable {
 
         // Categories first (in a fixed order), then each category's items inside its rectangle.
         let area = CGRect(x: 0, y: 0, width: aspect, height: 1)
-        let groups: [(Category, [Item])] = [(.projects, projects), (.caches, caches), (.docker, docker)].filter { !$0.1.isEmpty }
-        let categoryRects = Treemap.squarify(groups.map { Double($0.1.reduce(0) { $0 + $1.bytes }) }, in: area)
+        // Laid out by reclaimable bytes; an abnormal item with little to clean still gets a visible tile.
+        let minimum = Double(mapTotal) * 0.015
+        func layoutSize(_ item: Item) -> Double { abnormalByTile[item.id] != nil ? max(Double(item.bytes), minimum) : Double(item.bytes) }
+        let all: [(Category, [Item])] = [(.projects, projects), (.caches, caches), (.docker, docker)]
+        let groups: [(Category, [Item])] = all.map { group in (group.0, group.1.filter { layoutSize($0) > 0 }) }.filter { !$0.1.isEmpty }
+        let categoryRects = Treemap.squarify(groups.map { $0.1.reduce(0) { $0 + layoutSize($1) } }, in: area)
         var tiles: [Tile] = []
         for (index, (category, items)) in groups.enumerated() {
-            let sorted = items.sorted { $0.bytes > $1.bytes }
-            let rects = Treemap.squarify(sorted.map { Double($0.bytes) }, in: categoryRects[index])
+            let sorted = items.sorted { layoutSize($0) > layoutSize($1) }
+            let rects = Treemap.squarify(sorted.map(layoutSize), in: categoryRects[index])
             for (rank, (item, rect)) in zip(sorted, rects).enumerated() {
                 tiles.append(Tile(
                     id: item.id, category: category, title: item.title, bytes: item.bytes, detail: item.detail, isSafe: item.safe,
@@ -223,7 +238,7 @@ struct SpaceMapView: View {
                     .font(Theme.font(11, .bold)).tracking(0.9).textCase(.uppercase)
                     .foregroundStyle(Theme.primary)
                     .accessibilityAddTraits(.isHeader)
-                Text(ByteFormat.string(map.totalBytes) + L(" · area = size · click a tile to open it", " · diện tích = dung lượng · bấm ô để mở"))
+                Text(ByteFormat.string(map.totalBytes) + L(" · area = space you can clean · click a tile to open it", " · diện tích = dung lượng dọn được · bấm ô để mở"))
                     .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
             }
             GeometryReader { geometry in
