@@ -1,0 +1,187 @@
+import Foundation
+
+/// How small a size change the Overview "What changed" list reports, from every 100 MB up to large jumps only.
+/// One setting drives the list, the "abnormal" mark, new-item reporting and live notifications.
+public enum GrowthSensitivity: Int, CaseIterable, Codable, Sendable {
+    case verySensitive = 1, sensitive, balanced, low, largeOnly
+
+    public static let `default`: GrowthSensitivity = .balanced
+
+    /// Growth over the period at which an item is listed on its own row.
+    public var listMinimumBytes: Int64 {
+        switch self {
+        case .verySensitive: 100_000_000
+        case .sensitive: 250_000_000
+        case .balanced: 500_000_000
+        case .low: 1_000_000_000
+        case .largeOnly: 5_000_000_000
+        }
+    }
+
+    /// Marked abnormal when it grew this many times faster than its usual rate.
+    public var rateMultiplier: Double {
+        switch self {
+        case .verySensitive: 2
+        case .sensitive: 2.5
+        case .balanced: 3
+        case .low: 4
+        case .largeOnly: 5
+        }
+    }
+
+    /// An item absent from the baseline is abnormal from this size.
+    public var newItemBytes: Int64 {
+        switch self {
+        case .verySensitive: 500_000_000
+        case .sensitive: 1_000_000_000
+        case .balanced: 2_000_000_000
+        case .low: 5_000_000_000
+        case .largeOnly: 10_000_000_000
+        }
+    }
+
+    /// Live (FSEvents) notification when one item grows this much within an hour.
+    public var liveWindowBytes: Int64 {
+        switch self {
+        case .verySensitive: 1_000_000_000
+        case .sensitive: 2_000_000_000
+        case .balanced: 5_000_000_000
+        case .low: 10_000_000_000
+        case .largeOnly: 20_000_000_000
+        }
+    }
+}
+
+/// Where a growing item lives; matches the Overview space breakdown.
+public enum GrowthCategory: String, CaseIterable, Codable, Sendable {
+    case projects, caches, docker, appData, otherInHome, system
+}
+
+/// One thing that grew over the period, from any source.
+public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
+    public enum Reason: Sendable, Codable, Equatable {
+        /// Absent from the baseline.
+        case new
+        /// Grew `multiplier` times faster than its own usual rate.
+        case fasterThanUsual(multiplier: Double)
+        /// Grew `bytes` within `seconds` (live watcher).
+        case spike(bytes: Int64, seconds: TimeInterval)
+    }
+
+    /// What the row's button does.
+    public enum Action: Sendable, Codable, Equatable {
+        /// Can be removed by DiskCare (cache entry, artifact, Docker object).
+        case clean
+        /// Report only: reveal `path` in Finder.
+        case reveal
+        /// A Prevention check stops it from coming back.
+        case prevent(checkID: String)
+        /// Not attributable to one folder yet: run "Where is the rest?".
+        case explain
+    }
+
+    /// Stable across scans: "artifact:<path>", "cache:<entry id>", "docker:image:<id>", "docker:build-cache",
+    /// "docker:volume:<name>", "app-data:<name>", "home:<path>", "system:<name>".
+    public let id: String
+    public let title: String
+    /// Path or short description shown under the title.
+    public let detail: String
+    public let category: GrowthCategory
+    public let bytesThen: Int64
+    public let bytesNow: Int64
+    public let reason: Reason?
+    public let action: Action
+    /// Folder to reveal, when there is one.
+    public let path: String?
+
+    public var delta: Int64 { bytesNow - bytesThen }
+    public var isNew: Bool { reason == .new }
+
+    public init(
+        id: String, title: String, detail: String, category: GrowthCategory, bytesThen: Int64, bytesNow: Int64,
+        reason: Reason?, action: Action, path: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.category = category
+        self.bytesThen = bytesThen
+        self.bytesNow = bytesNow
+        self.reason = reason
+        self.action = action
+        self.path = path
+    }
+
+    /// Abnormal at this sensitivity: new and large enough, faster than usual, or a live spike.
+    public func isAbnormal(at sensitivity: GrowthSensitivity) -> Bool {
+        switch reason {
+        case .new: bytesNow >= sensitivity.newItemBytes
+        case .fasterThanUsual(let multiplier): multiplier >= sensitivity.rateMultiplier && delta >= sensitivity.listMinimumBytes / 2
+        case .spike(let bytes, _): bytes >= sensitivity.liveWindowBytes
+        case nil: false
+        }
+    }
+}
+
+/// Everything that grew over the period, reconciled against the drop in free space:
+/// `freeSpaceDrop == items.delta sum + unexplainedBytes` (minus whatever shrank), so nothing is hidden.
+public struct GrowthFeed: Sendable, Codable, Equatable {
+    public let days: Int
+    public let since: Date
+    /// Free space lost over the period (negative when free space grew).
+    public let freeSpaceDrop: Int64
+    /// Every item that grew by more than zero bytes, largest growth first.
+    public let items: [GrowthFeedItem]
+    /// Growth per breakdown category (may be negative when a category shrank).
+    public let categoryDeltas: [GrowthCategory: Int64]
+    /// Lost free space no item accounts for; never negative.
+    public let unexplainedBytes: Int64
+
+    public init(
+        days: Int, since: Date, freeSpaceDrop: Int64, items: [GrowthFeedItem],
+        categoryDeltas: [GrowthCategory: Int64], unexplainedBytes: Int64
+    ) {
+        self.days = days
+        self.since = since
+        self.freeSpaceDrop = freeSpaceDrop
+        self.items = items.sorted { $0.delta > $1.delta }
+        self.categoryDeltas = categoryDeltas
+        self.unexplainedBytes = max(0, unexplainedBytes)
+    }
+
+    public static func empty(days: Int, since: Date) -> GrowthFeed {
+        GrowthFeed(days: days, since: since, freeSpaceDrop: 0, items: [], categoryDeltas: [:], unexplainedBytes: 0)
+    }
+
+    /// The rows to show at a sensitivity, with acknowledged items left out unless they grew again.
+    public struct Visible: Sendable, Equatable {
+        public let shown: [GrowthFeedItem]
+        /// Below the sensitivity's minimum: summed into one line, still part of the reconciliation.
+        public let hidden: [GrowthFeedItem]
+        public let dismissed: [GrowthFeedItem]
+
+        public var hiddenBytes: Int64 { hidden.reduce(0) { $0 + $1.delta } }
+        public var explainedBytes: Int64 { (shown + hidden + dismissed).reduce(0) { $0 + $1.delta } }
+    }
+
+    /// - Parameter acknowledged: item id → `bytesNow` when the user chose "Ignore". An item comes back
+    ///   once it grew by the sensitivity's list minimum since then.
+    public func visible(at sensitivity: GrowthSensitivity, acknowledged: [String: Int64] = [:]) -> Visible {
+        var shown: [GrowthFeedItem] = [], hidden: [GrowthFeedItem] = [], dismissed: [GrowthFeedItem] = []
+        for item in items {
+            if let bytes = acknowledged[item.id], item.bytesNow - bytes < sensitivity.listMinimumBytes {
+                dismissed.append(item)
+            } else if item.isAbnormal(at: sensitivity) || item.delta >= sensitivity.listMinimumBytes {
+                shown.append(item)
+            } else {
+                hidden.append(item)
+            }
+        }
+        // Abnormal rows first, then by size.
+        shown.sort { lhs, rhs in
+            let l = lhs.isAbnormal(at: sensitivity), r = rhs.isAbnormal(at: sensitivity)
+            return l != r ? l : lhs.delta > rhs.delta
+        }
+        return Visible(shown: shown, hidden: hidden, dismissed: dismissed)
+    }
+}
