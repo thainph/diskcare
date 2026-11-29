@@ -247,6 +247,37 @@ public struct GrowthFeed: Sendable, Codable, Equatable {
         freeSpaceCoversBaseline && abs(reconciliationGap) <= max(500_000_000, abs(freeSpaceDrop) / 50)
     }
 
+    /// The feed after DiskCare deleted these folders, until the next full scan is recorded: rows inside them
+    /// are dropped and repository rows lose those children (dropped when none is left), so the abnormal marks
+    /// follow. Display only: the history keeps the scans as measured, and the reconciliation totals are kept.
+    public func removing(paths: Set<String>) -> GrowthFeed {
+        guard !paths.isEmpty else { return self }
+        func cleaned(_ item: GrowthFeedItem) -> Bool {
+            guard let path = item.path, item.kind == .artifact || item.kind == .worktree else { return false }
+            return paths.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
+        let kept = items.compactMap { item -> GrowthFeedItem? in
+            guard let growth = item.repository else { return cleaned(item) ? nil : item }
+            let children = growth.children.filter { !cleaned($0) }
+            guard children.count != growth.children.count else { return item }
+            guard !children.isEmpty else { return nil }
+            var patched = GrowthFeedItem(
+                id: item.id, title: item.title, detail: item.detail, category: item.category,
+                bytesThen: children.reduce(0) { $0 + $1.bytesThen }, bytesNow: children.reduce(0) { $0 + $1.bytesNow },
+                reason: item.reason, action: item.action, path: item.path, kind: item.kind, name: item.name
+            )
+            patched.repository = RepositoryGrowth(
+                mainPath: growth.mainPath, worktreesThen: growth.worktreesThen, worktreesNow: growth.worktreesNow, children: children
+            )
+            return patched
+        }
+        var feed = GrowthFeed(days: days, since: since, freeSpaceDrop: freeSpaceDrop, items: kept,
+                              categoryDeltas: categoryDeltas, unexplainedBytes: unexplainedBytes)
+        feed.freeSpaceCoversBaseline = freeSpaceCoversBaseline
+        feed.shortHistory = shortHistory
+        return feed
+    }
+
     public static func empty(days: Int, since: Date) -> GrowthFeed {
         GrowthFeed(days: days, since: since, freeSpaceDrop: 0, items: [], categoryDeltas: [:], unexplainedBytes: 0)
     }

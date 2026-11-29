@@ -127,7 +127,9 @@ extension AppModel {
         startSchedule()
         startSpaceMonitor()
         // Show the previous results instantly; refresh in the background only when they are stale.
-        restoreSnapshot()
-        scanIfDue()
+        Task {
+            await restoreSnapshot()
+            scanIfDue()
+        }
     }
 }

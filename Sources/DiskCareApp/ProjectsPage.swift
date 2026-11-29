@@ -4,56 +4,57 @@ import SwiftUI
 
 /// Projects & worktrees: one card per repository, the ones with worktrees first. Worktrees can be picked
 /// to clean their builds or be removed; repositories without worktrees show their build folders.
+///
+/// Everything shown comes from `model.projects`, built off the main thread once per report. The cards are
+/// flattened into one lazy stack (header, then one item per row) so only the rows on screen are built,
+/// and each row re-renders only when its own selection or cleanup state changes.
 struct ProjectsPage: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        let groups = model.repositories
-        let plain = model.plainRepositories
-        let staleCount = groups.reduce(0) { $0 + $1.staleWorktrees(idleDays: model.settings.idleDays).count }
-        ScrollViewReader { proxy in
-            Page(title: MainSection.projects.title, subtitle: summary(groups, stale: staleCount)) {
-                if let message = model.lastCleanupMessage {
-                    StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-                }
-                let idleBuilds = model.idleBuildPaths.intersection(model.visibleBuilds.map(\.path))
-                if staleCount > 0 || !idleBuilds.isEmpty {
-                    HStack(spacing: 10) {
-                        if staleCount > 0 {
-                            Button(L("Select all stale worktrees (\(staleCount))", "Chọn tất cả worktree cũ (\(staleCount))")) {
-                                model.selectAllStaleWorktrees()
-                            }
-                        }
-                        if !idleBuilds.isEmpty {
-                            Button(L("Select stale build folders (\(idleBuilds.count))", "Chọn thư mục build cũ (\(idleBuilds.count))")) {
-                                model.selectedPlanPaths.formUnion(idleBuilds)
-                            }
-                            .help(L("Build folders of repositories untouched for \(model.settings.idleDays)+ days",
-                                    "Thư mục build của repo không đụng tới hơn \(model.settings.idleDays) ngày"))
-                        }
-                    }
-                    .secondaryActionStyle()
-                    .disabled(model.isCleaning)
-                }
+        ShownValue(read: { model.projects }) { content(projects: $0) }
+    }
+
+    private func content(projects: ProjectsSnapshot) -> some View {
+        let expanded = model.expandedRepositories
+        return ScrollViewReader { proxy in
+            Page(model: model, section: .projects, detail: summary(projects)) {
+                SelectStaleButtons(model: model, staleCount: projects.staleWorktreeCount, idleBuilds: projects.idleBuildPaths)
                 ForEach(model.pageHints(.projects), id: \.checkID) { hint in
                     PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
                 }
-                if model.report == nil {
+                if !projects.hasReport {
                     Card {
                         Label(model.isScanning ? L("Scanning your home folder…", "Đang quét thư mục nhà…") : L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."),
                               systemImage: model.isScanning ? "hourglass" : "folder")
                             .foregroundStyle(.secondary)
                     }
                 }
-                LazyVStack(spacing: 12) {
-                    ForEach(groups) { group in
-                        RepositoryCard(model: model, group: group).id(group.id)
+                LazyVStack(spacing: 0) {
+                    ForEach(projects.repositoryCards) { card in
+                        let isExpanded = expanded.contains(card.id)
+                        RepositoryHeader(model: model, card: card, isExpanded: isExpanded)
+                            .cardPiece(top: true, bottom: !isExpanded || card.rows.isEmpty)
+                            .id(card.id)
+                        if isExpanded {
+                            ForEach(card.rows) { row in
+                                WorktreeRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
+                            }
+                        }
+                        CardGap()
                     }
-                    ForEach(plain) { repository in
-                        PlainRepositoryCard(model: model, repository: repository).id(repository.id)
+                    ForEach(projects.buildCards) { card in
+                        let isExpanded = expanded.contains(card.id)
+                        BuildCardHeader(model: model, card: card, isExpanded: isExpanded)
+                            .cardPiece(top: true, bottom: !isExpanded || card.rows.isEmpty)
+                            .id(card.id)
+                        if isExpanded {
+                            ForEach(card.rows) { row in
+                                BuildFolderRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
+                            }
+                        }
+                        CardGap()
                     }
-                    let loose = model.looseBuilds
-                    if !loose.isEmpty { LooseBuildsCard(model: model, builds: loose).id("loose-builds") }
                 }
             }
             .onAppear { scroll(proxy) }
@@ -61,16 +62,16 @@ struct ProjectsPage: View {
         }
     }
 
-    /// "67.3 GB · 6 repos with worktrees · 166 worktrees, 29 stale".
-    private func summary(_ groups: [RepositoryGroup], stale: Int) -> String {
+    /// "6 repos with worktrees · 166 worktrees, 29 stale" (after the size); nil without worktrees.
+    private func summary(_ projects: ProjectsSnapshot) -> String? {
         var parts: [String] = []
-        if let bytes = model.size(of: .projects) { parts.append(ByteFormat.string(bytes)) }
+        let groups = projects.repositories
         if !groups.isEmpty {
-            let worktrees = groups.reduce(0) { $0 + $1.linkedCount }
             parts.append(L("\(groups.count) repos with worktrees", "\(groups.count) repo có worktree"))
-            parts.append(L("\(worktrees) worktrees, \(stale) stale", "\(worktrees) worktree, \(stale) cũ"))
+            parts.append(L("\(projects.linkedWorktrees.count) worktrees, \(projects.staleWorktreeCount) stale",
+                           "\(projects.linkedWorktrees.count) worktree, \(projects.staleWorktreeCount) cũ"))
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func scroll(_ proxy: ScrollViewProxy) {
@@ -82,69 +83,109 @@ struct ProjectsPage: View {
     }
 }
 
-// MARK: Repository with worktrees
-
-private struct RepositoryCard: View {
-    @Bindable var model: AppModel
-    let group: RepositoryGroup
-
-    private var isExpanded: Bool { model.expandedRepositories.contains(group.id) }
+/// "Select all stale worktrees (12)" and "Select stale build folders (4)".
+private struct SelectStaleButtons: View {
+    let model: AppModel
+    let staleCount: Int
+    let idleBuilds: Set<String>
 
     var body: some View {
-        let stale = group.staleWorktrees(idleDays: model.settings.idleDays)
+        if staleCount > 0 || !idleBuilds.isEmpty {
+            HStack(spacing: 10) {
+                if staleCount > 0 {
+                    Button(L("Select all stale worktrees (\(staleCount))", "Chọn tất cả worktree cũ (\(staleCount))")) {
+                        model.selectAllStaleWorktrees()
+                    }
+                }
+                if !idleBuilds.isEmpty {
+                    Button(L("Select stale build folders (\(idleBuilds.count))", "Chọn thư mục build cũ (\(idleBuilds.count))")) {
+                        model.selectedPlanPaths.formUnion(idleBuilds)
+                    }
+                    .help(L("Build folders of repositories untouched for \(model.settings.idleDays)+ days",
+                            "Thư mục build của repo không đụng tới hơn \(model.settings.idleDays) ngày"))
+                }
+            }
+            .secondaryActionStyle()
+            .disabled(model.isCleaning)
+        }
+    }
+}
+
+/// Space between two cards of the flattened list.
+private struct CardGap: View {
+    var body: some View { Color.clear.frame(height: 12) }
+}
+
+private extension View {
+    /// One piece of a card split into lazy items: the card surface, rounded at the card's top and bottom.
+    /// Adjacent pieces' borders form the separator between rows.
+    func cardPiece(top: Bool, bottom: Bool) -> some View {
+        let radius: CGFloat = 14
+        let shape = UnevenRoundedRectangle(
+            topLeadingRadius: top ? radius : 0, bottomLeadingRadius: bottom ? radius : 0,
+            bottomTrailingRadius: bottom ? radius : 0, topTrailingRadius: top ? radius : 0, style: .continuous
+        )
+        return background(Palette.card, in: shape)
+            .overlay(shape.strokeBorder(.separator.opacity(0.5), lineWidth: 0.5))
+    }
+}
+
+// MARK: Card headers
+
+/// A repository with worktrees: header and duplication hint. Growth comes from the feed, read here.
+private struct RepositoryHeader: View {
+    let model: AppModel
+    let card: RepositoryCardData
+    let isExpanded: Bool
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeaderRow(
-                model: model, key: group.id, name: group.name,
-                chips: [(L("\(group.linkedCount) worktrees", "\(group.linkedCount) worktree"), .info)]
-                    + (stale.isEmpty ? [] : [(L("\(stale.count) stale", "\(stale.count) cũ"), .stale)]),
-                detail: L("\(group.mainPath.abbreviatingHome) · build folders \(ByteFormat.string(group.artifactBytes))",
-                          "\(group.mainPath.abbreviatingHome) · thư mục build \(ByteFormat.string(group.artifactBytes))"),
-                total: group.totalBytes, growth: model.growth(of: group), abnormal: model.isGrowingAbnormally(group),
-                selectTitle: stale.isEmpty ? nil : L("Select stale worktrees", "Chọn worktree cũ")
+                model: model, key: card.id, isExpanded: isExpanded, name: card.group.name, chips: card.chips, detail: card.detail,
+                total: card.group.totalBytes, growth: model.growth(of: card.group), abnormal: model.isGrowingAbnormally(card.group),
+                selectTitle: card.hasStale ? L("Select stale worktrees", "Chọn worktree cũ") : nil
             ) {
-                model.selectStaleWorktrees(in: group)
+                model.selectStaleWorktrees(in: card.group)
             }
-            if let duplication = model.duplication(of: group) {
+            if let duplication = card.duplication {
                 DuplicationHint(model: model, finding: duplication)
                     .padding(.horizontal, 16).padding(.bottom, 12)
             }
-            if isExpanded {
-                VStack(spacing: 0) {
-                    ForEach(sorted) { worktree in
-                        Divider()
-                        WorktreeRow(model: model, group: group, worktree: worktree)
-                    }
-                }
-            }
         }
-        .contentSurface(cornerRadius: 14)
     }
+}
 
-    /// Main checkout first, then stale worktrees, then by size.
-    private var sorted: [WorktreeInfo] {
-        let idleDays = model.settings.idleDays, now = Date()
-        return group.worktrees.sorted { lhs, rhs in
-            if lhs.isMain != rhs.isMain { return lhs.isMain }
-            let l = lhs.staleness(idleDays: idleDays, now: now).isStale, r = rhs.staleness(idleDays: idleDays, now: now).isStale
-            return l != r ? l : lhs.totalBytes > rhs.totalBytes
+/// A card of build folders: header with the stale chip and "Select stale build folders".
+private struct BuildCardHeader: View {
+    let model: AppModel
+    let card: BuildCardData
+    let isExpanded: Bool
+
+    var body: some View {
+        CardHeaderRow(
+            model: model, key: card.id, isExpanded: isExpanded, name: card.name, chips: card.chips, detail: card.detail, total: card.total,
+            growth: card.base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
+            selectTitle: card.idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ")
+        ) {
+            model.selectedPlanPaths.formUnion(card.idle)
+            model.expandedRepositories.insert(card.id)
         }
     }
 }
 
 /// Chevron, name, chips, path, size with 7-day growth, and the card's "select" button.
 private struct CardHeaderRow: View {
-    @Bindable var model: AppModel
+    let model: AppModel
     let key: String
+    let isExpanded: Bool
     let name: String
-    let chips: [(String, ChipStyle)]
+    let chips: [ChipData]
     let detail: String
     let total: Int64
     let growth: Int64?
     let abnormal: Bool
     let selectTitle: String?
     let select: () -> Void
-
-    private var isExpanded: Bool { model.expandedRepositories.contains(key) }
 
     private func toggle() {
         if isExpanded { model.expandedRepositories.remove(key) } else { model.expandedRepositories.insert(key) }
@@ -163,7 +204,7 @@ private struct CardHeaderRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(name).fontWeight(.bold).lineLimit(1)
-                    ForEach(chips, id: \.0) { Chip(text: $0.0, style: $0.1) }
+                    ForEach(chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
                 }
                 Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
@@ -212,241 +253,160 @@ private struct DuplicationHint: View {
     }
 }
 
-/// One checkout: checkbox, name and chips, branch and activity, why it cannot be removed, sizes and actions.
-private struct WorktreeRow: View {
-    @Bindable var model: AppModel
-    let group: RepositoryGroup
-    let worktree: WorktreeInfo
+// MARK: Rows
+
+/// Reads what changes often (selection, cleanup state, busy flags) and hands it to the row as values: a
+/// checkbox re-renders this container for each row on screen, but only the ticked row's content. Row
+/// actions stay enabled during a scan: the review they open cannot be confirmed until it ends.
+private struct WorktreeRowContainer: View {
+    let model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
+    let row: WorktreeRowData
+    let isLast: Bool
 
     var body: some View {
-        let staleness = worktree.staleness(idleDays: model.settings.idleDays)
-        let actions = worktree.isMain ? mainActions : model.worktreeCandidates.manual[worktree.path]
-        let selected = model.worktreeSelection.contains(worktree.path)
+        WorktreeRow(
+            model: model, row: row, isSelected: model.worktreeSelection.contains(row.id),
+            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil, actionsDisabled: isVisible && model.isCleaning
+        )
+        .equatable()
+        .cardPiece(top: false, bottom: isLast)
+    }
+}
+
+/// One checkout: checkbox, name and chips, branch and activity, why it cannot be removed, sizes and actions.
+private struct WorktreeRow: View, Equatable {
+    @Bindable var model: AppModel
+    let row: WorktreeRowData
+    let isSelected: Bool
+    let cleanupState: RowCleanupState?
+    let actionsDisabled: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
+            && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
+    }
+
+    var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            if worktree.isMain || model.worktreeCandidates.manual[worktree.path] == nil {
-                Color.clear.frame(width: 16, height: 16)
-            } else {
-                Toggle(isOn: $model[worktreeSelected: worktree.path]) { EmptyView() }
+            if row.isSelectable {
+                Toggle(isOn: $model[worktreeSelected: row.id]) { EmptyView() }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    .accessibilityLabel(L("Select \(name)", "Chọn \(name)"))
+                    // Being deleted, or deleted and about to leave the list.
+                    .disabled(cleanupState != nil)
+                    .accessibilityLabel(L("Select \(row.name)", "Chọn \(row.name)"))
+            } else {
+                Color.clear.frame(width: 16, height: 16)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                    ForEach(chips(staleness), id: \.0) { Chip(text: $0.0, style: $0.1) }
+                    Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    ForEach(row.chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
                 }
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(worktree.path)
-                if let reason = blockerText, !worktree.isMain, !worktree.isPrunable {
-                    Text(L("Cannot remove the worktree: \(reason) · its builds can still be cleaned",
-                           "Không xoá được worktree: \(reason) · vẫn dọn build được"))
-                        .font(.caption).foregroundStyle(.secondary)
+                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(row.id)
+                if let blocker = row.blockerLine {
+                    Text(blocker).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(worktree.isPrunable ? "—" : ByteFormat.string(worktree.totalBytes)).fontWeight(.semibold).monospacedDigit()
-                Text(L("build \(ByteFormat.string(worktree.artifactBytes))", "build \(ByteFormat.string(worktree.artifactBytes))"))
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Text(row.sizeText).fontWeight(.semibold).monospacedDigit()
+                Text(row.buildText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             .frame(minWidth: 84, alignment: .trailing)
-            HStack(spacing: 6) {
-                Button(L("Clean build", "Dọn build")) { model.reviewProjectBuilds(actions?.artifacts ?? []) }
-                    .disabled((actions?.artifacts ?? []).isEmpty)
-                    .secondaryActionStyle()
-                removeButton(actions)
+            // While it is being cleaned the row says so instead of offering actions.
+            if let cleanupState {
+                RowCleanupBadge(state: cleanupState)
+            } else {
+                HStack(spacing: 6) {
+                    Button(L("Clean build", "Dọn build")) { model.reviewProjectBuilds(row.artifacts) }
+                        .disabled(row.artifacts.isEmpty)
+                        .secondaryActionStyle()
+                    removeButton
+                }
+                .controlSize(.small)
+                .disabled(actionsDisabled)
             }
-            .controlSize(.small)
-            .disabled(model.isCleaning || model.isScanning)
         }
         .padding(.vertical, 10)
         .padding(.leading, 52).padding(.trailing, 16)
-        .background(selected ? Color.accentColor.opacity(0.08) : (staleness.isStale ? Color.orange.opacity(0.05) : .clear))
+        .background(isSelected ? Color.accentColor.opacity(0.08) : (row.isStale ? Color.orange.opacity(0.05) : .clear))
     }
 
     @ViewBuilder
-    private func removeButton(_ actions: WorktreeCleanup.ManualActions?) -> some View {
-        if worktree.isPrunable {
-            let prune = model.worktreeCandidates.prunes.filter { $0.mainRepositoryPath == group.mainPath }
-            Button(L("Remove", "Xoá")) { model.reviewPrunes(prune) }
+    private var removeButton: some View {
+        if row.isPrunable {
+            Button(L("Remove", "Xoá")) { model.reviewPrunes(row.prunes) }
                 .tint(.red).secondaryActionStyle()
-                .disabled(prune.isEmpty)
-                .help(L("git worktree prune: forgets the missing folder", "git worktree prune: bỏ bản ghi của thư mục đã mất"))
+                .disabled(row.prunes.isEmpty)
+                .help(row.removeHelp)
         } else {
-            Button(L("Remove", "Xoá")) { if let removal = actions?.removal { model.reviewWorktreeRemovals([removal]) } }
+            Button(L("Remove", "Xoá")) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
                 .tint(.red).secondaryActionStyle()
-                .disabled(actions?.removal == nil)
-                .help(actions?.removal == nil ? (blockerText ?? "") : L("git worktree remove: the branch is kept", "git worktree remove: nhánh được giữ"))
+                .disabled(row.removal == nil)
+                .help(row.removeHelp)
         }
-    }
-
-    /// The main checkout's own build folders (not those of worktrees kept inside it); it is never removed.
-    private var mainActions: WorktreeCleanup.ManualActions {
-        let others = group.linkedWorktrees.map(\.path)
-        var actions = WorktreeCleanup.ManualActions()
-        actions.artifacts = (model.manualCandidates[worktree.path] ?? []).filter { candidate in
-            candidate.action == .deleteArtifact && !others.contains { candidate.path.hasPrefix($0 + "/") }
-        }
-        return actions
-    }
-
-    private var name: String { (worktree.path as NSString).lastPathComponent }
-
-    private var detail: String {
-        if worktree.isPrunable { return L("folder is gone · git still keeps its entry", "thư mục không còn · git vẫn giữ bản ghi") }
-        let branch = worktree.branch ?? (worktree.isDetached ? L("(detached)", "(tách rời)") : "—")
-        let last = worktree.lastActivityAt.map(relative) ?? "—"
-        return "\(branch) · " + L("active \(last)", "hoạt động \(last)")
-    }
-
-    /// Why removal is not allowed, in the interface language.
-    private var blockerText: String? {
-        switch worktree.manualRemovalBlocker {
-        case .mainCheckout, .missing, nil: nil
-        case .unavailable("excluded"): L("in a folder you excluded", "nằm trong thư mục bạn đã loại trừ")
-        case .unavailable: L("not reachable now", "hiện không truy cập được")
-        case .locked: L("locked", "đã khoá")
-        case .unknownState: L("git state unknown", "chưa đọc được trạng thái git")
-        case .uncommittedChanges(let count): L("\(count) uncommitted changes", "có \(count) thay đổi chưa commit")
-        case .detachedUnmerged: L("detached HEAD with unmerged commits", "HEAD tách rời có commit chưa merge")
-        }
-    }
-
-    private func chips(_ staleness: WorktreeStaleness) -> [(String, ChipStyle)] {
-        var chips: [(String, ChipStyle)] = []
-        if worktree.isMain { chips.append((L("main worktree", "worktree chính"), .muted)) }
-        if staleness.isStale { chips.append((L("stale", "cũ"), .stale)) }
-        let state = worktree.branchState
-        if worktree.isPrunable {
-            chips.append((L("folder missing", "mất thư mục"), .warn))
-        } else if state.mergedInto != nil {
-            chips.append((L("merged", "đã merge"), .ok))
-        } else if state.squashMergedInto != nil {
-            chips.append((L("squash-merged", "squash-merge"), .ok))
-        } else if !worktree.isMain, worktree.unavailableReason == nil {
-            chips.append((L("not merged", "chưa merge"), .info))
-        }
-        if state.upstreamGone != nil { chips.append((L("remote branch deleted", "nhánh remote đã xoá"), .ok)) }
-        if let changes = worktree.uncommittedChanges, changes > 0 {
-            chips.append((L("\(changes) uncommitted changes", "\(changes) thay đổi chưa commit"), .warn))
-        }
-        if worktree.isLocked { chips.append((L("locked", "đã khoá"), .muted)) }
-        switch worktree.unavailableReason {
-        case "excluded": chips.append((L("excluded by you", "bạn đã loại trừ"), .muted))
-        case "unreachable": chips.append((L("missing: drive unplugged?", "không thấy: ổ ngoài chưa cắm?"), .muted))
-        case "unreadable": chips.append((L("needs Full Disk Access", "cần Full Disk Access"), .muted))
-        default: break
-        }
-        // Outside the repository's folder (agents' worktree folders, another volume).
-        let repositoryFolder = (group.mainPath as NSString).deletingLastPathComponent
-        if !worktree.isMain, !worktree.path.hasPrefix(repositoryFolder + "/") {
-            chips.append((L("outside the repo: ", "ngoài repo: ") + (worktree.path as NSString).deletingLastPathComponent.abbreviatingHome, .muted))
-        }
-        return chips
     }
 }
 
-// MARK: Repository without worktrees
-
-private struct PlainRepositoryCard: View {
-    @Bindable var model: AppModel
-    let repository: PlainRepository
+/// Like `WorktreeRowContainer`, for build folder rows.
+private struct BuildFolderRowContainer: View {
+    let model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
+    let row: BuildRowData
+    let isLast: Bool
 
     var body: some View {
-        BuildFoldersCard(
-            model: model, key: repository.id, name: repository.name, base: repository.id, builds: repository.builds,
-            detail: L("\(repository.workspace.path.abbreviatingHome) · build folders \(ByteFormat.string(repository.buildBytes))",
-                      "\(repository.workspace.path.abbreviatingHome) · thư mục build \(ByteFormat.string(repository.buildBytes))"),
-            total: repository.workspace.totals.bytes
+        BuildFolderRow(
+            model: model, row: row, isSelected: model.selectedPlanPaths.contains(row.id),
+            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil, actionsDisabled: isVisible && model.isCleaning
         )
+        .equatable()
+        .cardPiece(top: false, bottom: isLast)
     }
 }
 
-/// Build folders outside any git repository (a loose node_modules, a project without git).
-private struct LooseBuildsCard: View {
+private struct BuildFolderRow: View, Equatable {
     @Bindable var model: AppModel
-    let builds: [CleanupCandidate]
+    let row: BuildRowData
+    let isSelected: Bool
+    let cleanupState: RowCleanupState?
+    let actionsDisabled: Bool
 
-    var body: some View {
-        let bytes = builds.reduce(Int64(0)) { $0 + $1.bytes }
-        BuildFoldersCard(
-            model: model, key: "loose-builds", name: L("Outside repositories", "Ngoài repository"), base: nil, builds: builds,
-            detail: L("Build folders that belong to no git repository · \(ByteFormat.string(bytes))",
-                      "Thư mục build không thuộc kho git nào · \(ByteFormat.string(bytes))"),
-            total: bytes
-        )
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
+            && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
     }
-}
-
-/// A card of build folders with checkboxes: idle ones (the cleanup plan) are marked stale and can be
-/// picked together.
-private struct BuildFoldersCard: View {
-    @Bindable var model: AppModel
-    let key: String
-    let name: String
-    /// Rows show paths relative to this folder; nil shows them from home.
-    let base: String?
-    let builds: [CleanupCandidate]
-    let detail: String
-    let total: Int64
 
     var body: some View {
-        let idle = model.idleBuildPaths.intersection(builds.map(\.path))
-        VStack(alignment: .leading, spacing: 0) {
-            CardHeaderRow(
-                model: model, key: key, name: name,
-                chips: idle.isEmpty ? [] : [(builds.count == idle.count ? L("stale", "cũ") : L("\(idle.count) stale", "\(idle.count) cũ"), .stale)],
-                detail: detail, total: total, growth: base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
-                selectTitle: idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ")
-            ) {
-                model.selectedPlanPaths.formUnion(idle)
-                model.expandedRepositories.insert(key)
-            }
-            if model.expandedRepositories.contains(key) {
-                VStack(spacing: 0) {
-                    ForEach(builds) { build in
-                        Divider()
-                        BuildFolderRow(model: model, base: base, build: build, isStale: idle.contains(build.path))
-                    }
-                }
-            }
-        }
-        .contentSurface(cornerRadius: 14)
-    }
-}
-
-private struct BuildFolderRow: View {
-    @Bindable var model: AppModel
-    let base: String?
-    let build: CleanupCandidate
-    let isStale: Bool
-
-    var body: some View {
-        let name = base.map { String(build.path.dropFirst($0.count + 1)) } ?? build.path.abbreviatingHome
         HStack(spacing: 12) {
-            Toggle(isOn: $model[planSelected: build.path]) { EmptyView() }
+            Toggle(isOn: $model[planSelected: row.id]) { EmptyView() }
                 .toggleStyle(.checkbox)
                 .labelsHidden()
-                .accessibilityLabel(name)
+                .disabled(cleanupState != nil)
+                .accessibilityLabel(row.name)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                    if isStale, let days = build.idleDays { Chip(text: L("idle \(days)d", "\(days) ngày không dùng"), style: .stale) }
+                    Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    if let idle = row.idleChip { Chip(text: idle, style: .stale) }
                 }
-                Text([build.kind?.displayName, build.kind.map { L("restore: \($0.restoreHint)", "khôi phục: \($0.restoreHint)") }]
-                        .compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(ByteFormat.string(build.bytes)).fontWeight(.semibold).monospacedDigit()
-            Button(L("Clean", "Dọn")) { model.reviewProjectBuilds([build]) }
-                .controlSize(.small)
-                .secondaryActionStyle()
-                .disabled(model.isCleaning)
+            Text(row.sizeText).fontWeight(.semibold).monospacedDigit()
+            if let cleanupState {
+                RowCleanupBadge(state: cleanupState)
+            } else {
+                Button(L("Clean", "Dọn")) { model.reviewProjectBuilds([row.build]) }
+                    .controlSize(.small)
+                    .secondaryActionStyle()
+                    .disabled(actionsDisabled)
+            }
         }
         .padding(.vertical, 10)
         .padding(.leading, 52).padding(.trailing, 16)
-        .background(model.selectedPlanPaths.contains(build.path) ? Color.accentColor.opacity(0.08) : (isStale ? Color.orange.opacity(0.05) : .clear))
+        .background(isSelected ? Color.accentColor.opacity(0.08) : (row.isStale ? Color.orange.opacity(0.05) : .clear))
     }
 }
 
@@ -482,7 +442,5 @@ struct Chip: View {
 
 /// "3 days ago" in the interface language.
 func relative(_ date: Date) -> String {
-    let formatter = RelativeDateTimeFormatter()
-    formatter.locale = AppLanguage.resolved.locale
-    return formatter.localizedString(for: date, relativeTo: Date())
+    Formatters.relative(date)
 }

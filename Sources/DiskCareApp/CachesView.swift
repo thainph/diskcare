@@ -57,6 +57,24 @@ final class CachesModel {
         onScanned?(report)
     }
 
+    /// Measures only these entries again (after cleaning them) and merges them into the report; recorded
+    /// like a cache scan, the other entries keeping their last size.
+    func remeasure(_ entryIDs: Set<String>) async {
+        guard let report, !entryIDs.isEmpty, !isScanning else { return }
+        isScanning = true
+        let roots = scanRoots()
+        var options = CacheScanner.Options(
+            definitions: CacheCatalog.definitions(scanRoots: roots).filter { entryIDs.contains($0.id) }, priority: .userInitiated
+        )
+        options.scanRoots = roots
+        options.terraformDirs = terraformDirs()
+        let fresh = await CacheScanner.scan(options)
+        let merged = report.merging(fresh, measured: entryIDs)
+        apply(merged)
+        isScanning = false
+        onScanned?(merged)
+    }
+
     /// Shows a previously saved report (app launch) until the next scan finishes.
     func restore(_ report: CacheReport) {
         guard self.report == nil else { return }
@@ -64,12 +82,14 @@ final class CachesModel {
     }
 
     private func apply(_ report: CacheReport) {
-        self.report = report
+        // Unchanged values are not assigned: every assignment re-renders the pages showing them.
+        if report != self.report { self.report = report }
         // Drop selections that no longer exist or are no longer cleanable.
-        selection = selection.filter { id in
+        let kept = selection.filter { id in
             if let entry = report.entry(id: id) { return entry.isCleanable }
             return report.item(id: id).flatMap { report.entry(id: $0.entryID) }?.safety.isCleanable ?? false
         }
+        if kept != selection { selection = kept }
     }
 
     func isSelected(_ id: String) -> Bool { selection.contains(id) }

@@ -38,7 +38,7 @@ public enum CleanupAction: String, Sendable, Codable {
     case pruneWorktrees
 }
 
-public struct CleanupCandidate: Sendable, Codable, Identifiable {
+public struct CleanupCandidate: Sendable, Codable, Identifiable, Equatable {
     public var id: String { path }
     public let action: CleanupAction
     public let path: String

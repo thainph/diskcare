@@ -75,6 +75,12 @@ extension View {
     func secondaryActionStyle() -> some View {
         buttonStyle(.bordered)
     }
+
+    /// Marks a view that shows the scan progress on screen, so the scan refreshes its detail line.
+    func followsScanProgress(_ model: AppModel) -> some View {
+        onAppear { model.scanProgressViewers += 1 }
+            .onDisappear { model.scanProgressViewers = max(0, model.scanProgressViewers - 1) }
+    }
 }
 
 /// How safe it is to clean a cache; drives grouping and preselection on the Caches page.
@@ -167,6 +173,24 @@ struct StatusBanner: View {
 }
 
 extension DockerReport {
+    /// Docker build cache: rebuilt on the next build, so it counts as safe.
+    var buildCacheBytes: Int64 { available ? buildCache.reclaimableBytes : 0 }
+
+    /// Unused images and stopped containers: pulled or recreated when needed.
+    var imagesBytes: Int64 {
+        guard available else { return 0 }
+        return unusedImages.reduce(0) { $0 + $1.uniqueBytes } + stoppedContainers.reduce(0) { $0 + $1.bytes }
+    }
+
+    /// "3 unused Docker images + 2 stopped containers": the same words on the Docker page and in the review.
+    var imagesTitle: String { Self.imagesTitle(images: unusedImages.count, containers: stoppedContainers.count) }
+
+    static func imagesTitle(images: Int, containers: Int) -> String {
+        let imageText = L("\(images) unused images", "\(images) image không dùng")
+        guard containers > 0 else { return imageText }
+        return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
+    }
+
     /// Space freed without any data risk: unused images, build cache, stopped containers, anonymous volumes.
     var safeReclaimableBytes: Int64 {
         guard available else { return 0 }
@@ -179,6 +203,20 @@ extension DockerReport {
     /// Unused named volumes: reclaimable, but may hold data, so they need a decision.
     var dataVolumeBytes: Int64 {
         unusedVolumeGroups.filter { !$0.isAnonymous }.reduce(Int64(0)) { $0 + $1.bytes }
+    }
+}
+
+/// A small indeterminate spinner that only animates on the shown page: it redraws at the display rate,
+/// even on a page kept alive behind another one (`PageStack`).
+struct PageSpinner: View {
+    @Environment(\.isPageVisible) private var isVisible
+
+    var body: some View {
+        if isVisible {
+            ProgressView().controlSize(.small)
+        } else {
+            Color.clear.frame(width: 16, height: 16)
+        }
     }
 }
 

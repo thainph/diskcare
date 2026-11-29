@@ -19,13 +19,22 @@ final class AppSettings {
     /// DiskCare read them, otherwise listed in Settings until Full Disk Access is granted.
     private(set) var privacyScanRoots: [String]
     var idleDays: Int {
-        didSet { defaults.set(idleDays, forKey: Keys.idleDays) }
+        didSet {
+            defaults.set(idleDays, forKey: Keys.idleDays)
+            didChangeProjectCriteria?()
+        }
     }
     var minimumArtifactMB: Int {
-        didSet { defaults.set(minimumArtifactMB, forKey: Keys.minimumArtifactMB) }
+        didSet {
+            defaults.set(minimumArtifactMB, forKey: Keys.minimumArtifactMB)
+            didChangeProjectCriteria?()
+        }
     }
     var removeMergedWorktrees: Bool {
-        didSet { defaults.set(removeMergedWorktrees, forKey: Keys.removeMergedWorktrees) }
+        didSet {
+            defaults.set(removeMergedWorktrees, forKey: Keys.removeMergedWorktrees)
+            didChangeProjectCriteria?()
+        }
     }
     var moveToTrash: Bool {
         didSet { defaults.set(moveToTrash, forKey: Keys.moveToTrash) }
@@ -45,11 +54,20 @@ final class AppSettings {
     }
     /// Projects the user asked never to suggest for cleanup (still listed, still cleanable by hand).
     var ignoredProjects: Set<String> {
-        didSet { defaults.set(ignoredProjects.sorted(), forKey: Keys.ignoredProjects) }
+        didSet {
+            defaults.set(ignoredProjects.sorted(), forKey: Keys.ignoredProjects)
+            didChangeProjectCriteria?()
+        }
     }
+    /// Lets the Projects page rebuild what it shows (idle days, sizes, ignored projects, language).
+    @ObservationIgnored var didChangeProjectCriteria: (() -> Void)?
     /// Interface language (English / Tiếng Việt / follow macOS).
     var language: AppLanguage {
-        didSet { defaults.set(language.rawValue, forKey: AppLanguage.defaultsKey) }
+        didSet {
+            defaults.set(language.rawValue, forKey: AppLanguage.defaultsKey)
+            AppLanguage.invalidate()
+            didChangeProjectCriteria?()
+        }
     }
     /// How small a change the Overview "What changed" list, the abnormal mark and live alerts report.
     var growthSensitivity: GrowthSensitivity {
@@ -146,6 +164,12 @@ final class AppSettings {
     /// cache catalog, so build it once per scan).
     func scanScope() -> HomeScanScope {
         HomeScanScope(userExcluded: excludedFolders, privacyRoots: privacyScanRoots)
+    }
+
+    /// `scanScope()` built off the main thread (it reads shell config files and probes Full Disk Access).
+    func scanScopeInBackground() async -> HomeScanScope {
+        let excluded = excludedFolders, privacy = privacyScanRoots
+        return await Task.detached(priority: .userInitiated) { HomeScanScope(userExcluded: excluded, privacyRoots: privacy) }.value
     }
 
     private enum Keys {

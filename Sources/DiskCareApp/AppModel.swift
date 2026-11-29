@@ -20,23 +20,48 @@ final class AppModel {
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
-    private(set) var report: ScanReport? {
-        // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
-        didSet {
-            planCache = nil; manualCache = nil; worktreeCache = nil
-            pruneSelections()
+    /// The latest project scan. Assigning an equal report changes nothing (no re-render); any other one,
+    /// including worktree discovery and the cleanup's local patch (same `scannedAt`), bumps `reportRevision`
+    /// and rebuilds `projects` off the main thread.
+    var report: ScanReport? {
+        get { scanReport }
+        set {
+            guard newValue != scanReport else { return }
+            scanReport = newValue
+            reportRevision += 1
+            refreshProjects()
         }
     }
+    private var scanReport: ScanReport?
+    @ObservationIgnored private(set) var reportRevision = 0
+    /// Everything the Projects page and project cleanups derive from the report (`ProjectsSnapshot`).
+    var projects = ProjectsSnapshot()
+    @ObservationIgnored var pendingProjectsKey: ProjectsSnapshot.Key?
+    @ObservationIgnored var projectsTask: Task<Void, Never>?
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
-    private(set) var dockerReport: DockerReport?
+    var dockerReport: DockerReport?
     private(set) var space: VolumeSpace?
     /// Trend of the periodic free-space samples (nil until there are enough).
     private(set) var forecast: SpaceForecast?
     private(set) var lastScanAt: Date?
     private(set) var isScanning = false
+    /// Stored rather than derived from `cleanupProgress`, so views that only disable buttons do not
+    /// re-render with every progress update.
     private(set) var isCleaning = false
-    private(set) var lastCleanupMessage: String?
+    /// The cleanup running now: what is done, what is being deleted, what was freed (`CleanupRun.swift`).
+    var cleanupProgress: CleanupProgress? {
+        didSet { if (cleanupProgress != nil) != isCleaning { isCleaning = cleanupProgress != nil } }
+    }
+    /// How the last cleanup ended, shown at the bottom of the window until dismissed.
+    var cleanupResult: CleanupResult?
+    @ObservationIgnored var cleanupControls: [CleanupControl] = []
+    /// The last cleanup's project outcomes and when its deletions ended: re-applied to the report of a scan
+    /// that started before then (`performScan`).
+    @ObservationIgnored var lastCleanup: (endedAt: Date, outcomes: [CleanupOutcome])?
+    /// Project paths the last cleanup removed, shown as deleted until the projects snapshot that no longer
+    /// lists them is applied (it is built in the background).
+    var recentlyCleaned: (paths: Set<String>, revision: Int)?
     /// Build folders ticked on the Projects page (artifact paths), kept across rescans by path.
     var selectedPlanPaths: Set<String> = []
     /// Worktrees ticked on the Projects page (paths).
@@ -87,11 +112,20 @@ final class AppModel {
             return (caches.report, await satisfiedChecks())
         }
         settings.didChangeGrowthSensitivity = { [weak self] in self?.growth.sensitivity = $0 }
+        settings.didChangeProjectCriteria = { [weak self] in self?.refreshProjects() }
         growth.notificationsEnabled = settings.notifyGrowth
         settings.didChangeNotifyGrowth = { [weak self] in self?.growth.notificationsEnabled = $0 }
         // Persist the FSEvents position so changes made while the app is closed are replayed next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.growth.stopWatching() }
+        }
+        // "System" language follows the macOS preferred languages.
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                AppLanguage.invalidate()
+                // Row wording is part of the projects snapshot.
+                self?.refreshProjects()
+            }
         }
         // A Mac that sleeps a lot misses scheduled scans: catch up after wake.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -102,53 +136,10 @@ final class AppModel {
         }
     }
 
-    /// Memoized: SwiftUI reads the plan many times per render (lists, totals, sidebar badges).
-    var plan: [CleanupCandidate] {
-        guard let report else { return [] }
-        let key = PlanKey(scannedAt: report.scannedAt, idleDays: settings.idleDays,
-                          minimumMB: settings.minimumArtifactMB, worktrees: settings.removeMergedWorktrees,
-                          ignored: settings.ignoredProjects)
-        if let cached = planCache, cached.key == key { return cached.plan }
-        let plan = CleanupPlanner.plan(report, criteria: settings.criteria)
-        planCache = (key, plan)
-        return plan
-    }
-
-    private struct PlanKey: Equatable {
-        let scannedAt: Date
-        let idleDays: Int
-        let minimumMB: Int
-        let worktrees: Bool
-        let ignored: Set<String>
-    }
-
-    @ObservationIgnored private var planCache: (key: PlanKey, plan: [CleanupCandidate])?
-
-    /// What can be cleaned by hand in each workspace (project list), memoized per scan.
-    var manualCandidates: [String: [CleanupCandidate]] {
-        guard let report else { return [:] }
-        if let cached = manualCache, cached.scannedAt == report.scannedAt { return cached.candidates }
-        let candidates = CleanupPlanner.manualCandidates(report)
-        manualCache = (report.scannedAt, candidates)
-        return candidates
-    }
-
-    @ObservationIgnored private var manualCache: (scannedAt: Date, candidates: [String: [CleanupCandidate]])?
-
-    /// Suggested items first, then stale-worktree actions, then anything picked by hand from the project list.
-    var selectableCandidates: [CleanupCandidate] {
-        var known = Set(plan.map(\.path))
-        let worktree = worktreeCandidates.all.filter { known.insert($0.path).inserted }
-        return plan + worktree + manualCandidates.values.joined().filter { !known.contains($0.path) }
-    }
-
-    @ObservationIgnored var worktreeCache: (key: WorktreeKey, value: WorktreeCandidates)?
-    @ObservationIgnored var duplicationCache: (scannedAt: Date, findings: [WorktreeDuplicationCheck.Finding])?
-
     // MARK: Snapshot
 
     /// Last results, restored at launch so the UI is useful immediately without a full rescan.
-    private struct Snapshot: Codable {
+    private struct Snapshot: Codable, Sendable {
         var report: ScanReport?
         var docker: DockerReport?
         var caches: CacheReport?
@@ -159,7 +150,7 @@ final class AppModel {
             .appendingPathComponent("Library/Application Support/DiskCare/last-scan.json")
     }
 
-    private func saveSnapshot() {
+    func saveSnapshot() {
         let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report)
         let url = Self.snapshotURL
         Task.detached(priority: .background) {
@@ -168,44 +159,38 @@ final class AppModel {
         }
     }
 
-    /// Returns the age of the restored data, or nil when nothing was saved.
+    /// Returns the age of the restored data, or nil when nothing was saved. Reads and decodes off the main
+    /// thread; the projects snapshot is built in the background too.
     @discardableResult
-    func restoreSnapshot() -> TimeInterval? {
-        guard let data = try? Data(contentsOf: Self.snapshotURL),
-              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
-        report = snapshot.report
-        dockerReport = snapshot.docker
+    func restoreSnapshot() async -> TimeInterval? {
+        let url = Self.snapshotURL
+        let restored = await Task.detached(priority: .userInitiated) { () -> Snapshot? in
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? JSONDecoder().decode(Snapshot.self, from: data)
+        }.value
+        guard let snapshot = restored else { return nil }
+        // A scan that finished meanwhile is newer.
+        if report == nil { report = snapshot.report }
+        if dockerReport == nil { dockerReport = snapshot.docker }
         if let caches = snapshot.caches { self.caches.restore(caches) }
         preselectSafe()
         doctor.refreshIfNeeded(report: report, caches: self.caches.report)
-        lastScanAt = snapshot.report?.scannedAt
-        if let report { growth.startWatching(report, excludedPaths: settings.scanScope().excludedPaths) }
+        if lastScanAt == nil { lastScanAt = snapshot.report?.scannedAt }
+        let scope = await settings.scanScopeInBackground()
+        if let report { growth.startWatching(report, excludedPaths: scope.excludedPaths) }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }
     }
 
     /// Docker build cache: rebuilt on the next build, so it counts as safe.
-    var dockerBuildCacheBytes: Int64 { dockerReport.map { $0.available ? $0.buildCache.reclaimableBytes : 0 } ?? 0 }
-
-    /// Unused images and stopped containers: pulled or recreated when needed.
-    var dockerImagesBytes: Int64 {
-        guard let report = dockerReport, report.available else { return 0 }
-        return report.unusedImages.reduce(0) { $0 + $1.uniqueBytes } + report.stoppedContainers.reduce(0) { $0 + $1.bytes }
-    }
-
-    /// "3 unused Docker images + 2 stopped containers": the same words on the Docker page and in the review.
-    var dockerImagesTitle: String {
-        let images = dockerReport?.unusedImages.count ?? 0, containers = dockerReport?.stoppedContainers.count ?? 0
-        let imageText = L("\(images) unused images", "\(images) image không dùng")
-        guard containers > 0 else { return imageText }
-        return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
-    }
+    var dockerBuildCacheBytes: Int64 { dockerReport?.buildCacheBytes ?? 0 }
+    var dockerImagesBytes: Int64 { dockerReport?.imagesBytes ?? 0 }
+    var dockerImagesTitle: String { dockerReport?.imagesTitle ?? DockerReport.imagesTitle(images: 0, containers: 0) }
 
     /// What "Quick clean" cleans: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
 
-    func dismissCleanupMessage() { lastCleanupMessage = nil }
 
     /// `df` free space; alerts use this.
     var freeBytes: Int64? { space?.availableBytes }
@@ -240,9 +225,7 @@ final class AppModel {
     /// "Last full scan: 3 days ago".
     var lastScanText: String {
         guard let lastScanAt else { return L("No full scan yet", "Chưa quét lần nào") }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = AppLanguage.resolved.locale
-        let age = formatter.localizedString(for: lastScanAt, relativeTo: Date())
+        let age = Formatters.relative(lastScanAt)
         return L("Last full scan \(age)", "Quét gần nhất \(age)")
     }
 
@@ -270,20 +253,24 @@ final class AppModel {
     }
 
     private(set) var scanStatus: ScanStatus?
+    /// Views showing `scanStatus` on screen (`followsScanProgress`); the detail is not refreshed without one.
+    @ObservationIgnored var scanProgressViewers = 0
 
     /// Scans step by step — the home folder, then Docker, then caches — never several at once.
     func performScan(priority: ScanPriority) async {
         guard !isScanning, !isCleaning else { return }
         isScanning = true
+        let startedAt = Date()
         // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
         growth.hold()
-        let scope = settings.scanScope()
+        let scope = await settings.scanScopeInBackground()
         let totalSteps = 3
         let progress = ScanProgress()
+        // The file and repository counts, once a second and only while a window or the popover shows them.
         let ticker = Task { [weak self] in
             while !Task.isCancelled {
-                self?.refreshStatusDetail(progress)
-                try? await Task.sleep(for: .milliseconds(500))
+                if let self, scanProgressViewers > 0 { refreshStatusDetail(progress) }
+                try? await Task.sleep(for: .seconds(1))
             }
         }
         defer {
@@ -298,22 +285,28 @@ final class AppModel {
         // Worktrees of the scanned repositories: the ones the home scan skipped (outside home, or in an
         // excluded folder) are measured on their own.
         scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
-        report = await WorktreeDiscovery.discover(
+        var discovered = await WorktreeDiscovery.discover(
             homeReport, skippedPaths: scope.excludedPaths, unreadablePaths: scope.unreadableForWorktrees,
             userExcluded: scope.userExcluded, squashCache: SquashMergeCache(), priority: priority, progress: progress
         )
+        // A scan that started before the last cleanup ended may have measured what it deleted: drop it
+        // again, and keep the cleaned rows out of the growth list.
+        let measuredBeforeCleanup = lastCleanup.map { startedAt < $0.endedAt } ?? false
+        if measuredBeforeCleanup, let last = lastCleanup { discovered = discovered.applyingCleanup(last.outcomes) }
+        report = discovered
         scanScope = scope
 
         scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
-        self.dockerReport = dockerReport
+        // Unchanged reports are not assigned: every assignment re-renders what shows them.
+        if dockerReport != self.dockerReport { self.dockerReport = dockerReport }
         growth.didScanDocker(dockerReport)
         lastScanAt = Date()
         refreshFreeSpace()
         if let report {
             // `scans.free_bytes` keeps its original meaning: free space for important usage.
             growth.didScan(report, freeBytes: space?.importantAvailableBytes, dockerBytes: dockerReport.available ? dockerReport.totalBytes : nil,
-                           excludedPaths: scope.excludedPaths)
+                           excludedPaths: scope.excludedPaths, forgetCleaned: !measuredBeforeCleanup)
         }
         evaluateSpaceAlerts()
 
@@ -350,7 +343,8 @@ final class AppModel {
     }
 
     func refreshFreeSpace() {
-        space = VolumeSpace.measure(at: NSHomeDirectory())
+        let measured = VolumeSpace.measure(at: NSHomeDirectory())
+        if measured != space { space = measured }
     }
 
     /// Checks free space every 15 minutes, independently of scans: records a sample, updates the
@@ -368,7 +362,8 @@ final class AppModel {
     func checkSpace() async {
         refreshFreeSpace()
         guard let space else { return }
-        forecast = await growth.record(FreeSample(date: Date(), space: space))
+        let forecast = await growth.record(FreeSample(date: Date(), space: space))
+        if forecast != self.forecast { self.forecast = forecast }
         evaluateSpaceAlerts()
         postDailySummaryIfDue()
         await exploreIfUnexplained(space)
@@ -486,52 +481,6 @@ final class AppModel {
     }
 
     // MARK: Cleaning
-
-    /// Cleans the reviewed projects, caches and Docker parts, then rescans. They run one after the
-    /// other so the free-space delta and the message cover all of them.
-    /// - Parameter dockerPlan: built when the review opened, so exactly what was shown is removed.
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil) {
-        let socketPath = dockerReport?.socketPath
-        let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
-        guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
-        isCleaning = true
-        lastCleanupMessage = nil
-        let roots = report?.cleanupRoots ?? [NSHomeDirectory()]
-        let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
-        let before = freeBytes
-        Task {
-            let (outcomes, cacheResult, dockerOutcomes) = await Task.detached(priority: .userInitiated) {
-                let docker = socketPath.flatMap { path in dockerPlan.map { DockerCleaner(socketPath: path).execute($0) } } ?? []
-                return (Cleaner.execute(projects, roots: roots, mode: mode), CacheCleaner.clean(targets, mode: mode), docker)
-            }.value
-            refreshFreeSpace()
-            let failures = outcomes.filter { !$0.succeeded }.map { (URL(fileURLWithPath: $0.candidate.path).lastPathComponent, $0.error ?? "error") }
-                + cacheResult.outcomes.filter { !$0.succeeded }.map { ($0.target.title, $0.error ?? "error") }
-                + dockerOutcomes.filter { !$0.succeeded }.map { ($0.item.label, $0.error ?? "error") }
-            let total = outcomes.count + cacheResult.outcomes.count + dockerOutcomes.count
-            var message = L("Cleaned \(total - failures.count) of \(total)", "Đã dọn \(total - failures.count)/\(total) mục")
-            if let before, let after = freeBytes, after > before {
-                message += L(", +\(ByteFormat.string(after - before)) free", ", trống thêm \(ByteFormat.string(after - before))")
-            }
-            if mode == .trash { message += L(" (empty the Trash to reclaim)", " (dọn Thùng rác để lấy lại chỗ)") }
-            if let first = failures.first { message += L(". Failed: \(first.0) – \(first.1)", ". Lỗi: \(first.0) – \(first.1)") }
-            lastCleanupMessage = message
-            isCleaning = false
-            // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
-            if !projects.isEmpty {
-                selectedPlanPaths.removeAll()
-                worktreeSelection.removeAll()
-            }
-            let cleanedCaches = Set(targets.map(\.id))
-            caches.selection.subtract(cleanedCaches)
-            seenSafeCacheIDs.subtract(cleanedCaches)
-            if !dockerItems.isEmpty {
-                dockerSelection = DockerCleanupSelection()
-                sawDockerBuildCache = false
-            }
-            scan(priority: .background)
-        }
-    }
 
     // MARK: Notifications
 

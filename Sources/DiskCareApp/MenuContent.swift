@@ -2,6 +2,18 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
+/// The running scan in the popover; only this view follows its progress.
+private struct MenuScanStatus: View {
+    let model: AppModel
+
+    var body: some View {
+        if let status = model.scanStatus {
+            ScanStatusView(status: status, compact: true)
+                .followsScanProgress(model)
+        }
+    }
+}
+
 /// Glanceable popover: disk state and trend, one verdict, the top changes and one safe primary action.
 /// Anything that needs a decision opens the main window, where the user reviews each item.
 struct MenuContent: View {
@@ -13,9 +25,8 @@ struct MenuContent: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             Text(model.verdict).font(.callout).fixedSize(horizontal: false, vertical: true)
-            if let status = model.scanStatus {
-                ScanStatusView(status: status, compact: true)
-            }
+            MenuScanStatus(model: model)
+            CleanupStatusLine(model: model)
             abnormal
             VStack(spacing: 4) {
                 Button {

@@ -49,6 +49,14 @@ enum ArtifactRules {
         vendoredSegments.contains { path.contains($0) }
     }
 
+    private static let vendoredNames: Set<String> = ["third_party", "third-party", "thirdparty", "external"]
+
+    /// Whether a directory with this name starts vendored code: the scanner inherits the flag from the
+    /// parent instead of searching every path (same result as `isVendored` on the path).
+    static func isVendoredName(_ name: String) -> Bool {
+        vendoredNames.contains(name)
+    }
+
     /// Classifies a child directory using the markers of its parent directory.
     /// Ambiguous names (build, dist, target, vendor, venv…) require a matching marker
     /// and are never matched inside vendored third-party code.

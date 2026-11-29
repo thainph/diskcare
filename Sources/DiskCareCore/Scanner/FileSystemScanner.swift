@@ -84,7 +84,8 @@ public enum FileSystemScanner {
         for root in options.roots {
             var info = stat()
             guard lstat(root, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { continue }
-            seeds.append(Job(path: root, parent: -1, artifact: nil, rollup: -1, device: info.st_dev, needsNode: true))
+            seeds.append(Job(path: root, parent: -1, artifact: nil, rollup: -1, device: info.st_dev, needsNode: true,
+                             vendored: ArtifactRules.isVendored(root + "/")))
         }
         queue.push(seeds)
 
@@ -148,6 +149,8 @@ struct Job {
     var rollup: Int32
     var device: dev_t
     var needsNode: Bool
+    /// Inside bundled third-party code (`ArtifactRules.isVendored`), inherited from the parent.
+    var vendored = false
 }
 
 /// LIFO job stack shared by workers. Depth-first order keeps the pending set small.
@@ -312,7 +315,6 @@ final class Worker: @unchecked Sendable {
 
     private func children(of job: Job, names: [String], markers: ProjectMarkers) -> [Job] {
         let prefix = job.path == "/" ? "/" : job.path + "/"
-        let vendored = job.rollup < 0 && ArtifactRules.isVendored(prefix)
         var jobs: [Job] = []
         jobs.reserveCapacity(names.count)
         for name in names {
@@ -321,8 +323,9 @@ final class Worker: @unchecked Sendable {
             if job.rollup >= 0 {
                 jobs.append(Job(path: path, parent: -1, artifact: nil, rollup: job.rollup, device: job.device, needsNode: false))
             } else {
-                let kind = ArtifactRules.classify(directoryName: name, parentMarkers: markers, vendored: vendored)
-                jobs.append(Job(path: path, parent: job.id, artifact: kind, rollup: -1, device: job.device, needsNode: true))
+                let kind = ArtifactRules.classify(directoryName: name, parentMarkers: markers, vendored: job.vendored)
+                jobs.append(Job(path: path, parent: job.id, artifact: kind, rollup: -1, device: job.device, needsNode: true,
+                                vendored: job.vendored || ArtifactRules.isVendoredName(name)))
             }
         }
         return jobs

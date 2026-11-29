@@ -10,6 +10,9 @@ import UserNotifications
 final class GrowthModel {
     let days: Int
     private(set) var errorMessage: String?
+    /// Folders DiskCare deleted since the last recorded scan: their rows are left out of the feed (not of the
+    /// history) until the next full scan measures the result.
+    @ObservationIgnored private var cleanedPaths: Set<String> = []
     /// Growth notifications (abnormal growth, new worktrees); the feed and alerts are recorded either way.
     var notificationsEnabled = true
     /// Everything that changed over `days`, reconciled with free space; nil until history has been read.
@@ -34,6 +37,11 @@ final class GrowthModel {
     /// New linked worktrees of every scanned repository (their `.git` directories, wherever they are).
     @ObservationIgnored private var worktreeWatcher: WorktreeWatcher?
     @ObservationIgnored private var watched: (report: ScanReport, excludedPaths: Set<String>)?
+    /// Bumped by every stop or restart: a watcher that finishes starting late is discarded.
+    @ObservationIgnored private var watcherGeneration = 0
+    @ObservationIgnored private var worktreeWatcherGeneration = 0
+    /// Repositories the worktree watcher was (or is being) started for.
+    @ObservationIgnored private var worktreeWatcherRepositories: Set<String> = []
     /// Holds (a running scan) plus history writes in flight: rebuilds wait until it drops to zero, so a
     /// scan that records projects, Docker and caches rebuilds the feed once.
     @ObservationIgnored private var holds = 0
@@ -57,7 +65,10 @@ final class GrowthModel {
 
     /// Call after every completed scan: records it, refreshes the growth list and
     /// (re)starts live watching of the scanned roots.
-    func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = []) {
+    /// - Parameter forgetCleaned: false for a scan that started before the last cleanup ended (it may have
+    ///   measured the deleted folders): their rows stay hidden.
+    func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = [], forgetCleaned: Bool = true) {
+        if forgetCleaned { cleanedPaths.removeAll() }
         record(L("scan", "lần quét")) { _ = try $0.record(report: report, freeBytes: freeBytes, dockerBytes: dockerBytes) }
         startWatching(report, excludedPaths: excludedPaths)
     }
@@ -133,7 +144,9 @@ final class GrowthModel {
         rebuildFeed()
     }
 
-    /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
+    /// Starts FSEvents watching, or refreshes baselines when the roots did not change. The watchers are
+    /// created and started off the main thread (starting a stream with a replay and checking every
+    /// repository's `.git` takes tens of milliseconds).
     func startWatching(_ report: ScanReport, excludedPaths: Set<String> = [], replay: Bool = true) {
         watched = (report, excludedPaths)
         startWatchingWorktrees(report)
@@ -141,35 +154,62 @@ final class GrowthModel {
             watcher.update(report: report)
             return
         }
-        stopWatching()
+        stopGrowthWatcher()
         var configuration = GrowthWatcher.Configuration(sensitivity: sensitivity)
         configuration.replayFromLastRun = replay
-        let watcher = GrowthWatcher(
-            report: report, configuration: configuration, excludedPaths: excludedPaths, history: store
-        ) { [weak self] alert in
+        let generation = watcherGeneration, store = store, settings = configuration
+        let onAlert: @Sendable (GrowthWatcher.Alert) -> Void = { [weak self] alert in
             Task { @MainActor in self?.handle(alert) }
         }
-        if watcher.start() { self.watcher = watcher }
+        Task {
+            let started = await Task.detached(priority: .utility) { () -> GrowthWatcher? in
+                let watcher = GrowthWatcher(report: report, configuration: settings, excludedPaths: excludedPaths, history: store, onAlert: onAlert)
+                return watcher.start() ? watcher : nil
+            }.value
+            // Stopped or restarted meanwhile.
+            guard generation == watcherGeneration else { started?.stop(); return }
+            watcher = started
+        }
     }
 
     func stopWatching() {
-        watcher?.stop()
-        watcher = nil
+        stopGrowthWatcher()
+        worktreeWatcherGeneration += 1
+        worktreeWatcherRepositories = []
         worktreeWatcher?.stop()
         worktreeWatcher = nil
+    }
+
+    private func stopGrowthWatcher() {
+        watcherGeneration += 1
+        watcher?.stop()
+        watcher = nil
     }
 
     /// Watches the main checkout of every scanned repository for new worktrees (restarted when the set changes).
     private func startWatchingWorktrees(_ report: ScanReport) {
         let mains = Set(report.workspaces.filter { $0.kind == .repository }.map(\.path) + (report.repositories ?? []).map(\.mainPath))
-        guard Set(worktreeWatcher?.repositories ?? []) != Set(mains.map(ScanOptions.normalize)) else { return }
+        let normalized = Set(mains.map(ScanOptions.normalize))
+        guard normalized != worktreeWatcherRepositories else { return }
+        worktreeWatcherRepositories = normalized
+        worktreeWatcherGeneration += 1
         worktreeWatcher?.stop()
         worktreeWatcher = nil
         guard !mains.isEmpty else { return }
-        let watcher = WorktreeWatcher(repositories: Array(mains)) { [weak self] event in
+        let generation = worktreeWatcherGeneration
+        let onAdded: @Sendable (WorktreeWatcher.Event) -> Void = { [weak self] event in
             Task { @MainActor in self?.handle(event) }
         }
-        if watcher.start() { worktreeWatcher = watcher }
+        Task {
+            let started = await Task.detached(priority: .utility) { () -> WorktreeWatcher? in
+                let watcher = WorktreeWatcher(repositories: Array(mains), onAdded: onAdded)
+                return watcher.start() ? watcher : nil
+            }.value
+            guard generation == worktreeWatcherGeneration else { started?.stop(); return }
+            worktreeWatcher = started
+            // Not started (no readable .git yet…): the next scan or restart tries again.
+            if started == nil { worktreeWatcherRepositories = [] }
+        }
     }
 
     /// A worktree settled: worth a row and a notification when it is as large as a listed change.
@@ -179,6 +219,13 @@ final class GrowthModel {
     }
 
     // MARK: Feed
+
+    /// After a cleanup: rows of these deleted folders go, repository rows shrink (badge, verdict and menu bar follow).
+    func didClean(paths: Set<String>) {
+        guard !paths.isEmpty else { return }
+        cleanedPaths.formUnion(paths)
+        feed = feed?.removing(paths: paths)
+    }
 
     /// Hides an item until it grows by the sensitivity's list minimum again.
     func acknowledge(_ item: GrowthFeedItem) {
@@ -251,7 +298,7 @@ final class GrowthModel {
                 let feed = try await Task.detached(priority: .utility) {
                     try GrowthFeedBuilder.build(store, days: days, cacheReport: inputs.caches, satisfiedChecks: inputs.satisfiedChecks)
                 }.value
-                if !Task.isCancelled { self.feed = feed }
+                if !Task.isCancelled { self.feed = feed.removing(paths: cleanedPaths) }
             } catch {
                 errorMessage = L("Could not build the growth list: \(error)", "Không dựng được danh sách biến động: \(error)")
             }

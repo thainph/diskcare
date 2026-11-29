@@ -43,6 +43,28 @@ enum SnapshotDebug {
             model.worktreeSelection.removeAll()
             model.expandedRepositories.removeAll()
         }
+        // A cleanup half done and its result (simulated: nothing is deleted).
+        if let group = model.repositories.first(where: { !$0.staleWorktrees(idleDays: model.settings.idleDays).isEmpty }) {
+            let stale = group.staleWorktrees(idleDays: model.settings.idleDays).map(\.path)
+            var items: [String: (title: String, bytes: Int64)] = [:]
+            for path in stale { items[path] = ((path as NSString).lastPathComponent, 500_000_000) }
+            var progress = CleanupProgress(total: items.count, items: items)
+            progress.succeeded = Set(stale.prefix(1))
+            progress.freedBytes = 500_000_000
+            progress.running = Array(stale.dropFirst().prefix(1))
+            model.cleanupProgress = progress
+            model.showProjects(focus: group.id)
+            try? await Task.sleep(for: .seconds(3))
+            save(window: window(), to: "\(directory)/cleanup-progress.png")
+            model.cleanupProgress = nil
+            model.cleanupResult = CleanupResult(cleaned: items.count - 1, total: items.count, skipped: 0, freedBytes: 1_400_000_000, movedToTrash: false,
+                                                failures: [(title: "perm-inline", error: "1 uncommitted changes")])
+            model.selectedSection = .overview
+            try? await Task.sleep(for: .seconds(2))
+            save(window: window(), to: "\(directory)/cleanup-result.png")
+            model.cleanupResult = nil
+            model.expandedRepositories.removeAll()
+        }
         let settings = NSHostingView(rootView: SettingsView(settings: model.settings, onChange: {}))
         settings.frame = NSRect(origin: .zero, size: settings.fittingSize)
         settings.layoutSubtreeIfNeeded()

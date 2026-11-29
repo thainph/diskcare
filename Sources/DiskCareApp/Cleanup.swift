@@ -57,6 +57,7 @@ extension AppModel {
 
     /// Build folders of the picked worktrees plus build folders picked in repositories without worktrees.
     func reviewProjectBuilds(_ candidates: [CleanupCandidate]? = nil) {
+        projectsNow()
         let items = candidates ?? (selectedWorktreeBuilds + selectedRepositoryBuilds)
         let worktrees = Set(items.compactMap(\.workspacePath)).count
         review(ReviewRequest(
@@ -69,6 +70,7 @@ extension AppModel {
 
     /// `git worktree remove` of the picked worktrees that allow it; the others are counted as skipped.
     func reviewWorktreeRemovals(_ candidates: [CleanupCandidate]? = nil) {
+        projectsNow()
         let items = candidates ?? selectedWorktreeRemovals
         let blocked = candidates == nil ? selectedWorktrees.count - items.count : 0
         var request = ReviewRequest(
@@ -329,13 +331,8 @@ struct SelectionBar: View {
         }
         .disabled(model.isCleaning || model.isScanning)
         .foregroundStyle(.white)
-        .padding(.vertical, 12)
-        .padding(.horizontal, 16)
         // Opaque: the bar floats over the list and must stay readable (glass renders poorly here).
-        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.25), radius: 15, y: 8)
-        .padding(.horizontal, Metrics.pagePadding)
-        .padding(.bottom, 16)
+        .bottomBarSurface()
     }
 }
 
@@ -438,7 +435,7 @@ struct ReviewSheet: View {
     }
 
     private var lines: [(name: String, what: String, size: String)] {
-        let worktrees = Dictionary(model.repositories.flatMap(\.linkedWorktrees).map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let worktrees = model.projects.linkedByPath
         let projectLines = request.projects.map { candidate -> (String, String, String) in
             let owner = URL(fileURLWithPath: candidate.workspacePath ?? candidate.path).lastPathComponent
             switch candidate.action {
@@ -473,7 +470,7 @@ struct ReviewSheet: View {
 
     private var warnings: [String] {
         var warnings: [String] = []
-        let worktrees = Dictionary(model.repositories.flatMap(\.linkedWorktrees).map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        let worktrees = model.projects.linkedByPath
         let removed = request.projects.filter { $0.action == .removeWorktree }.compactMap { worktrees[$0.path] }
         let unmerged = removed.filter { !$0.isFinished }
         if !unmerged.isEmpty {

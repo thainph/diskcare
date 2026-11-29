@@ -39,6 +39,7 @@ public enum Cleaner {
         roots: [String],
         mode: CleanupMode,
         log: DeletionLog = .standard,
+        control: CleanupControl? = nil,
         progress: (@Sendable (CleanupOutcome) -> Void)? = nil
     ) -> [CleanupOutcome] {
         let artifacts = candidates.filter { $0.action == .deleteArtifact }
@@ -70,16 +71,20 @@ public enum Cleaner {
         }
 
         // Artifacts are independent directories: delete in parallel.
+        // A cancelled run skips what has not started yet (no outcome); started items always finish.
         DispatchQueue.concurrentPerform(iterations: artifacts.count) { index in
+            guard control?.begin(artifacts[index].path) ?? true else { return }
             let candidate = start(artifacts[index], mode: mode.rawValue)
             results[index] = finish(deleteArtifact(candidate, guardrail: guardrail, mode: mode), mode: mode.rawValue)
         }
         // Worktrees of one repository share git locks: remove sequentially.
         for (offset, candidate) in worktrees.enumerated() {
+            guard control?.begin(candidate.path) ?? true else { break }
             _ = start(candidate, mode: "git worktree remove")
             results[artifacts.count + offset] = finish(removeWorktree(candidate, guardrail: worktreeGuard), mode: "git worktree remove")
         }
         for (offset, candidate) in prunes.enumerated() {
+            guard control?.begin(candidate.path) ?? true else { break }
             _ = start(candidate, mode: "git worktree prune")
             results[artifacts.count + worktrees.count + offset] = finish(pruneWorktrees(candidate), mode: "git worktree prune")
         }

@@ -10,7 +10,7 @@ public enum CacheCleanMethod: String, Sendable, Codable {
 }
 
 /// A separately cleanable part of a cache: one browser revision, one DerivedData project…
-public struct CacheItem: Sendable, Codable, Identifiable {
+public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     /// `<entry id>/<directory name>`, e.g. `playwright/chromium-1228`.
     public let id: String
     public let entryID: String
@@ -87,7 +87,7 @@ extension Array where Element == CacheItem {
     }
 }
 
-public struct CacheEntry: Sendable, Codable, Identifiable {
+public struct CacheEntry: Sendable, Codable, Identifiable, Equatable {
     public let id: String
     public let title: String
     public let category: CacheCategory
@@ -116,7 +116,7 @@ public struct CacheEntry: Sendable, Codable, Identifiable {
     }
 }
 
-public struct CacheReport: Sendable, Codable {
+public struct CacheReport: Sendable, Codable, Equatable {
     public let scannedAt: Date
     public let durationSeconds: Double
     /// Existing caches only, largest first.
@@ -130,6 +130,16 @@ public struct CacheReport: Sendable, Codable {
     }
 
     public func entry(id: String) -> CacheEntry? { entries.first { $0.id == id } }
+
+    /// This report with the entries `measured` taken from `fresh` (a scan of just those, e.g. after cleaning
+    /// them); a measured entry absent from `fresh` is gone (emptied). Dated like `fresh`.
+    public func merging(_ fresh: CacheReport, measured: Set<String>) -> CacheReport {
+        let kept = entries.filter { !measured.contains($0.id) }
+        return CacheReport(
+            scannedAt: fresh.scannedAt, durationSeconds: fresh.durationSeconds,
+            entries: (kept + fresh.entries.filter { measured.contains($0.id) }).sorted { $0.bytes > $1.bytes }
+        )
+    }
 
     public func item(id: String) -> CacheItem? {
         let entryID = id.split(separator: "/", maxSplits: 1).first.map(String.init) ?? id

@@ -10,13 +10,8 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let status = model.scanStatus {
-                    Card { ScanStatusView(status: status) }
-                }
-                if let message = model.lastCleanupMessage {
-                    StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-                }
-                StatusCard(model: model)
+                ScanStatusCard(model: model)
+                ShownValue(read: { OverviewInputs(model) }) { StatusCard(model: model, inputs: $0) }
             }
             .padding(Metrics.pagePadding)
             .frame(maxWidth: 1120, alignment: .leading)
@@ -25,23 +20,85 @@ struct OverviewView: View {
     }
 }
 
+/// The running scan, step by step; only this view follows its progress.
+private struct ScanStatusCard: View {
+    let model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
+
+    var body: some View {
+        if isVisible, let status = model.scanStatus {
+            Card { ScanStatusView(status: status) }
+                .followsScanProgress(model)
+        }
+    }
+}
+
+/// Everything the status card shows, read in one place so a hidden Overview stops following it
+/// (`ShownValue`); the card's views only use these values.
+private struct OverviewInputs {
+    let status: DiskStatus
+    let thresholdText: String?
+    let shortTrendText: String?
+    let trendText: String?
+    let isFillingUp: Bool
+    let freeBytes: Int64?
+    let totalBytes: Int64?
+    let purgeableBytes: Int64?
+    let verdict: String
+    let showsCleanup: Bool
+    let abnormalRows: [AppModel.AbnormalRow]
+    let safeCleanBytes: Int64
+    let cachesMeasured: Bool
+    let isCleaning: Bool
+    /// Breakdown bar parts (a page, or nil for free space); nil while the disk is not measured.
+    let parts: [(MainSection?, Int64)]?
+
+    @MainActor
+    init(_ model: AppModel) {
+        status = model.diskStatus
+        thresholdText = model.thresholdText
+        shortTrendText = model.shortTrendText
+        trendText = model.trendText
+        isFillingUp = model.isFillingUp
+        freeBytes = model.freeBytes
+        totalBytes = model.totalBytes
+        purgeableBytes = model.purgeableBytes
+        verdict = model.verdict
+        showsCleanup = model.isCleaning || model.cleanupResult != nil
+        abnormalRows = model.abnormalRows
+        safeCleanBytes = model.safeCleanBytes
+        cachesMeasured = model.caches.report != nil
+        isCleaning = model.isCleaning
+        if let total = model.totalBytes, total > 0, model.spaceBreakdown != nil {
+            parts = [MainSection.projects, .caches, .docker, .rest].map { ($0, model.size(of: $0) ?? 0) } + [(nil, model.freeBytes ?? 0)]
+        } else {
+            parts = nil
+        }
+    }
+}
+
 private struct StatusCard: View {
     let model: AppModel
+    let inputs: OverviewInputs
     @ScaledMetric(relativeTo: .largeTitle) private var heroSize: CGFloat = 52
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .center, spacing: 24) {
                 summary.frame(maxWidth: .infinity, alignment: .leading)
-                QuickCleanButton(model: model).frame(width: 260)
+                QuickCleanButton(model: model, bytes: inputs.safeCleanBytes, cachesMeasured: inputs.cachesMeasured, isCleaning: inputs.isCleaning)
+                    .frame(width: 260)
             }
-            let rows = model.abnormalRows
+            if inputs.showsCleanup {
+                CleanupStatusLine(model: model)
+            }
+            let rows = inputs.abnormalRows
             if !rows.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(rows) { AbnormalRowView(model: model, row: $0) }
                 }
             }
-            BreakdownBar(model: model)
+            BreakdownBar(model: model, total: inputs.totalBytes ?? 0, parts: inputs.parts)
         }
         .padding(28)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -53,24 +110,24 @@ private struct StatusCard: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                StatusPill(status: model.diskStatus).help(model.thresholdText ?? "")
-                if let trend = model.shortTrendText {
+                StatusPill(status: inputs.status).help(inputs.thresholdText ?? "")
+                if let trend = inputs.shortTrendText {
                     Text(trend).font(.callout).monospacedDigit()
-                        .foregroundStyle(model.isFillingUp ? Color.orange : .secondary)
-                        .help(model.trendText ?? "")
+                        .foregroundStyle(inputs.isFillingUp ? Color.orange : .secondary)
+                        .help(inputs.trendText ?? "")
                 }
             }
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(model.freeBytes.map(ByteFormat.string) ?? "–")
+                Text(inputs.freeBytes.map(ByteFormat.string) ?? "–")
                     .font(.system(size: heroSize, weight: .bold))
                     .monospacedDigit()
-                if let total = model.totalBytes {
+                if let total = inputs.totalBytes {
                     Text(L("free / \(ByteFormat.string(total))", "trống / \(ByteFormat.string(total))"))
                         .font(.title3).foregroundStyle(.secondary)
                 }
             }
-            .help(model.purgeableBytes.map { L("+\(ByteFormat.string($0)) purgeable (not counted as free)", "+\(ByteFormat.string($0)) có thể giải phóng (không tính là trống)") } ?? "")
-            Text(model.verdict).font(.title3.weight(.regular)).fixedSize(horizontal: false, vertical: true)
+            .help(inputs.purgeableBytes.map { L("+\(ByteFormat.string($0)) purgeable (not counted as free)", "+\(ByteFormat.string($0)) có thể giải phóng (không tính là trống)") } ?? "")
+            Text(inputs.verdict).font(.title3.weight(.regular)).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -78,21 +135,23 @@ private struct StatusCard: View {
 /// "Quick clean X GB": only Safe items (safe caches and the Docker build cache), always reviewed first.
 struct QuickCleanButton: View {
     let model: AppModel
+    let bytes: Int64
+    let cachesMeasured: Bool
+    let isCleaning: Bool
 
     var body: some View {
-        let bytes = model.safeCleanBytes
         VStack(spacing: 6) {
             Button {
                 model.reviewQuickClean()
             } label: {
                 Text(bytes > 0 ? L("Quick clean \(ByteFormat.string(bytes))", "Dọn nhanh \(ByteFormat.string(bytes))")
-                               : (model.caches.report == nil ? L("Measuring caches…", "Đang đo cache…") : L("Nothing to clean", "Không có gì cần dọn")))
+                               : (!cachesMeasured ? L("Measuring caches…", "Đang đo cache…") : L("Nothing to clean", "Không có gì cần dọn")))
                     .font(.title3.weight(.bold))
                     .frame(maxWidth: .infinity, minHeight: 40)
             }
             .primaryActionStyle()
             .controlSize(.large)
-            .disabled(bytes == 0 || model.isCleaning)
+            .disabled(bytes == 0 || isCleaning)
             Text(bytes > 0 ? L("Safe caches only · always reviewed before deleting", "Chỉ cache an toàn · luôn xem lại trước khi xoá")
                            : L("Everything safe has been cleaned", "Đã dọn hết phần an toàn"))
                 .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
@@ -137,12 +196,12 @@ struct AbnormalRowView: View {
 /// opens its page.
 private struct BreakdownBar: View {
     let model: AppModel
+    let total: Int64
+    let parts: [(MainSection?, Int64)]?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let total = model.totalBytes, total > 0, model.spaceBreakdown != nil {
-                let parts: [(MainSection?, Int64)] = [MainSection.projects, .caches, .docker, .rest].map { ($0, model.size(of: $0) ?? 0) }
-                    + [(nil, model.freeBytes ?? 0)]
+            if let parts {
                 GeometryReader { geometry in
                     let visible = parts.filter { $0.1 > 0 }
                     let width = geometry.size.width - CGFloat(max(0, visible.count - 1)) * 2

@@ -14,7 +14,7 @@ public enum DockerCategory: String, Sendable, Codable, CaseIterable {
 }
 
 /// One row of `docker system df`.
-public struct DockerCategorySummary: Sendable, Codable, Identifiable {
+public struct DockerCategorySummary: Sendable, Codable, Identifiable, Equatable {
     public var id: DockerCategory { category }
     public let category: DockerCategory
     public let totalCount: Int
@@ -23,7 +23,7 @@ public struct DockerCategorySummary: Sendable, Codable, Identifiable {
     public let reclaimableBytes: Int64
 }
 
-public struct DockerEngineInfo: Sendable, Codable {
+public struct DockerEngineInfo: Sendable, Codable, Equatable {
     public let version: String?
     public let apiVersion: String?
     public let platform: String?
@@ -31,7 +31,7 @@ public struct DockerEngineInfo: Sendable, Codable {
     public let arch: String?
 }
 
-public struct DockerImageEntry: Sendable, Codable, Identifiable {
+public struct DockerImageEntry: Sendable, Codable, Identifiable, Equatable {
     public let id: String
     /// Empty for dangling images.
     public let tags: [String]
@@ -44,7 +44,7 @@ public struct DockerImageEntry: Sendable, Codable, Identifiable {
     public var shortID: String { String(id.replacingOccurrences(of: "sha256:", with: "").prefix(12)) }
 }
 
-public struct DockerContainerEntry: Sendable, Codable, Identifiable {
+public struct DockerContainerEntry: Sendable, Codable, Identifiable, Equatable {
     public let id: String
     public let name: String
     public let image: String
@@ -59,7 +59,7 @@ public struct DockerContainerEntry: Sendable, Codable, Identifiable {
     public var shortID: String { String(id.prefix(12)) }
 }
 
-public struct DockerVolumeEntry: Sendable, Codable, Identifiable {
+public struct DockerVolumeEntry: Sendable, Codable, Identifiable, Equatable {
     public var id: String { name }
     public let name: String
     public let driver: String
@@ -75,7 +75,7 @@ public struct DockerVolumeEntry: Sendable, Codable, Identifiable {
 }
 
 /// Unused volumes sharing a compose project (or the anonymous / no-project buckets).
-public struct DockerVolumeGroup: Sendable, Codable, Identifiable {
+public struct DockerVolumeGroup: Sendable, Codable, Identifiable, Equatable {
     public var id: String { "\(isAnonymous ? "anonymous" : "named"):\(composeProject ?? "")" }
     public let composeProject: String?
     public let isAnonymous: Bool
@@ -83,14 +83,14 @@ public struct DockerVolumeGroup: Sendable, Codable, Identifiable {
     public var bytes: Int64 { volumes.reduce(0) { $0 + ($1.bytes ?? 0) } }
 }
 
-public struct DockerBuildCacheSummary: Sendable, Codable {
+public struct DockerBuildCacheSummary: Sendable, Codable, Equatable {
     public let records: Int
     public let inUse: Int
     public let reclaimableBytes: Int64
     public let lastUsedAt: Date?
 }
 
-public struct DockerReport: Sendable, Codable {
+public struct DockerReport: Sendable, Codable, Equatable {
     public let scannedAt: Date
     public let socketPath: String?
     public let available: Bool

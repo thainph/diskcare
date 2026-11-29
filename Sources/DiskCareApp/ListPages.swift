@@ -38,10 +38,17 @@ struct ListItemRow: View {
     let detail: String
     let bytes: Int64?
     let actionTitle: String
-    var isDisabled = false
+    /// Read here, not by the page (`isCleaning` flips at the start and end of every cleanup).
+    var isDisabled: @MainActor () -> Bool = { false }
+    /// Part of the running cleanup: shown instead of the action. Read here, not by the page, so a progress
+    /// update re-renders the rows only (and not at all on a hidden page).
+    var cleanupState: @MainActor () -> RowCleanupState? = { nil }
     let action: () -> Void
+    @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
+        let cleanupState = isVisible ? cleanupState() : nil
+        let isDisabled = isVisible && isDisabled()
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {
@@ -57,10 +64,14 @@ struct ListItemRow: View {
                 }
                 Spacer(minLength: 8)
                 Text(bytes.map(ByteFormat.string) ?? "—").fontWeight(.bold).monospacedDigit().frame(minWidth: 76, alignment: .trailing)
-                Button(actionTitle, action: action)
-                    .controlSize(.small)
-                    .secondaryActionStyle()
-                    .disabled(isDisabled)
+                if let cleanupState {
+                    RowCleanupBadge(state: cleanupState)
+                } else {
+                    Button(actionTitle, action: action)
+                        .controlSize(.small)
+                        .secondaryActionStyle()
+                        .disabled(isDisabled)
+                }
             }
             .padding(.vertical, 10)
         }
@@ -78,17 +89,18 @@ struct CachesPage: View {
     @Bindable var model: AppModel
 
     var body: some View {
+        ShownValue(read: { model.caches.report }) { content(report: $0) }
+    }
+
+    private func content(report: CacheReport?) -> some View {
         @Bindable var caches = model.caches
-        Page(title: MainSection.caches.title, subtitle: model.size(of: .caches).map(ByteFormat.string)) {
+        return Page(model: model, section: .caches) {
             Text(L("Package manager, browser and Xcode caches. Safe items are preselected.",
                    "Cache của trình quản lý gói, trình duyệt và Xcode. Mục An toàn được chọn sẵn."))
-            if let message = model.lastCleanupMessage {
-                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-            }
             ForEach(model.pageHints(.caches), id: \.checkID) { hint in
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
-            if let report = caches.report {
+            if let report {
                 group(.safe, report: report, caches: caches)
                 group(.rebuild, report: report, caches: caches)
                 let reportOnly = entries(.reportOnly, report).filter { $0.id != AppModel.appDataEntryID }
@@ -137,7 +149,8 @@ struct CachesPage: View {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
                     ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(cacheIDs: ids) }) {
                         model.reviewCaches(ids)
                     }
                 }
@@ -164,11 +177,12 @@ struct DockerPage: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        Page(title: MainSection.docker.title, subtitle: model.size(of: .docker).map(ByteFormat.string)) {
-            if let message = model.lastCleanupMessage {
-                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-            }
-            if let report = model.dockerReport {
+        ShownValue(read: { model.dockerReport }) { content(report: $0) }
+    }
+
+    private func content(report: DockerReport?) -> some View {
+        Page(model: model, section: .docker) {
+            if let report {
                 if report.available {
                     Text(intro(report))
                     ForEach(model.pageHints(.docker), id: \.checkID) { hint in
@@ -187,7 +201,7 @@ struct DockerPage: View {
                     }
                 }
             } else {
-                Card { ProgressView(L("Checking Docker…", "Đang kiểm tra Docker…")) }
+                Card { Label { Text(L("Checking Docker…", "Đang kiểm tra Docker…")) } icon: { PageSpinner() } }
             }
         }
     }
@@ -203,25 +217,27 @@ struct DockerPage: View {
         let anonymous = report.unusedVolumeGroups.filter(\.isAnonymous)
         let anonymousBytes = anonymous.reduce(Int64(0)) { $0 + $1.bytes }
         let named = report.unusedVolumeGroups.filter { !$0.isAnonymous }.flatMap(\.volumes)
-        if model.dockerBuildCacheBytes > 0 {
+        if report.buildCacheBytes > 0 {
             ListGroupCard(tier: L("Safe", "An toàn"), style: .ok, note: L("re-created on the next build", "tạo lại khi build"),
                           selectAll: { model.dockerBuildCacheSelected = true }) {
                 ListItemRow(isSelected: $model.dockerBuildCacheSelected, name: L("Build cache", "Build cache"),
-                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                            detail: "docker builder prune", bytes: report.buildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                            cleanupState: { model.cleanupState(dockerPrefix: "pruneBuildCache:") }) {
                     model.reviewDocker(DockerCleanupSelection(buildCache: true))
                 }
             }
         }
-        if model.dockerImagesBytes > 0 || anonymousBytes > 0 {
+        if report.imagesBytes > 0 || anonymousBytes > 0 {
             ListGroupCard(tier: L("Re-download", "Cần tải lại"), style: .info, note: L("no container uses them", "không container nào đang dùng"),
                           selectAll: {
-                              if model.dockerImagesBytes > 0 { model.dockerImagesSelected = true }
+                              if report.imagesBytes > 0 { model.dockerImagesSelected = true }
                               if anonymousBytes > 0 { model.dockerAnonymousVolumesSelected = true }
                           }) {
-                if model.dockerImagesBytes > 0 {
-                    ListItemRow(isSelected: $model.dockerImagesSelected, name: model.dockerImagesTitle,
+                if report.imagesBytes > 0 {
+                    ListItemRow(isSelected: $model.dockerImagesSelected, name: report.imagesTitle,
                                 detail: AppModel.shortList(report.unusedImages.map { $0.tags.first ?? $0.shortID }, limit: 4),
-                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: report.imagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:") }) {
                         model.reviewDocker(DockerCleanupSelection(images: true, containers: true))
                     }
                 }
@@ -229,7 +245,7 @@ struct DockerPage: View {
                     ListItemRow(isSelected: $model.dockerAnonymousVolumesSelected,
                                 name: L("\(anonymous.flatMap(\.volumes).count) anonymous volumes", "\(anonymous.flatMap(\.volumes).count) volume ẩn danh"),
                                 detail: L("scratch data of removed containers", "dữ liệu tạm của container đã xoá"),
-                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning }) {
                         model.reviewDocker(DockerCleanupSelection(anonymousVolumes: true))
                     }
                 }
@@ -242,13 +258,14 @@ struct DockerPage: View {
                 ForEach(named, id: \.name) { volume in
                     ListItemRow(isSelected: $model[dockerVolume: volume.name], name: L("Volume \(volume.name)", "Volume \(volume.name)"),
                                 detail: L("no container uses it · may hold a database", "không container nào dùng · có thể chứa database"),
-                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: model.isCleaning) {
+                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeVolume:" + volume.name) }) {
                         model.reviewDocker(DockerCleanupSelection(volumes: [volume.name]))
                     }
                 }
             }
         }
-        if model.dockerBuildCacheBytes == 0 && model.dockerImagesBytes == 0 && anonymousBytes == 0 && named.isEmpty {
+        if report.buildCacheBytes == 0 && report.imagesBytes == 0 && anonymousBytes == 0 && named.isEmpty {
             Card { Label(L("Nothing unused in Docker right now.", "Hiện không có gì thừa trong Docker."), systemImage: "checkmark.seal").foregroundStyle(.secondary) }
         }
     }
@@ -261,8 +278,15 @@ struct RestPage: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        let explanation = model.explain.explanation
-        Page(title: MainSection.rest.title, subtitle: model.size(of: .rest).map(ByteFormat.string)) {
+        ShownValue(read: {
+            (explanation: model.explain.explanation, apps: appData, systemBytes: model.spaceBreakdown?.first { $0.kind == .system }?.bytes)
+        }) { shown in
+            content(explanation: shown.explanation, apps: shown.apps, systemBytes: shown.systemBytes)
+        }
+    }
+
+    private func content(explanation: DiskExplanation?, apps: [CacheItem], systemBytes: Int64?) -> some View {
+        Page(model: model, section: .rest) {
             Text(L("DiskCare never deletes these: they may be your data. Each row says where to clean it properly.",
                    "DiskCare không tự xoá những thứ này vì có thể là dữ liệu của bạn. Mỗi dòng chỉ ra cách dọn đúng chỗ."))
             ExplainerBar(model: model)
@@ -274,7 +298,6 @@ struct RestPage: View {
             ForEach(model.pageHints(.rest), id: \.checkID) { hint in
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
-            let apps = appData
             if !apps.isEmpty {
                 ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
                     ForEach(apps, id: \.id) { item in
@@ -295,8 +318,8 @@ struct RestPage: View {
                 }
                 ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
                             detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
-                            bytes: model.spaceBreakdown?.first { $0.kind == .system }?.bytes, actionTitle: L("Explain", "Giải thích"),
-                            isDisabled: model.explain.isRunning) { model.explainTheRest() }
+                            bytes: systemBytes, actionTitle: L("Explain", "Giải thích"),
+                            isDisabled: { model.explain.isRunning }) { model.explainTheRest() }
             }
         }
     }
@@ -315,7 +338,7 @@ private struct ExplainerBar: View {
         let explain = model.explain
         HStack(spacing: 10) {
             if explain.isRunning {
-                ProgressView().controlSize(.small)
+                PageSpinner()
                 Text(L("Reading your home folder outside projects and caches…", "Đang đọc thư mục nhà, ngoài dự án và cache…"))
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()

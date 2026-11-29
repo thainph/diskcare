@@ -147,15 +147,17 @@ extension AppModel {
         let cacheReport = caches.report
         let appData = cacheReport?.entry(id: Self.appDataEntryID)?.bytes ?? 0
         let explanation = explain.explanation
+        // From the projects snapshot: computed once per report off the main thread.
+        let projectBytes = projects.projectBytes
         var measured: [SpaceSegment] = [
             SpaceSegment(kind: .applications, bytes: explanation?.outsideHome.reduce(0) { $0 + $1.bytes } ?? 0),
-            SpaceSegment(kind: .projects, bytes: report?.projectBytes ?? 0),
+            SpaceSegment(kind: .projects, bytes: projectBytes),
             SpaceSegment(kind: .appData, bytes: appData),
             SpaceSegment(kind: .caches, bytes: max(0, (cacheReport?.totalBytes ?? 0) - appData)),
             SpaceSegment(kind: .docker, bytes: dockerReport.map { $0.available ? $0.totalBytes : 0 } ?? 0),
             // The project scan reads all of home; what is not in a project is ordinary home content,
             // as is what the explorer reads outside the scan (~/Library, media folders).
-            SpaceSegment(kind: .otherInHome, bytes: (report.map { $0.stats.bytes - $0.projectBytes } ?? 0) + (explanation?.exploredBytes ?? 0)),
+            SpaceSegment(kind: .otherInHome, bytes: (projects.scannedBytes - projectBytes) + (explanation?.exploredBytes ?? 0)),
         ].filter { $0.bytes > 0 }
         // Never let measurements overlapping each other overflow the used space.
         var remaining = used
