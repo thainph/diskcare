@@ -35,9 +35,13 @@ final class AppModel {
     private(set) var forecast: SpaceForecast?
     private(set) var lastScanAt: Date?
     private(set) var isScanning = false
-    var isCleaning: Bool { cleanupProgress != nil }
+    /// Stored rather than derived from `cleanupProgress`, so views that only disable buttons do not
+    /// re-render with every progress update.
+    private(set) var isCleaning = false
     /// The cleanup running now: what is done, what is being deleted, what was freed (`CleanupRun.swift`).
-    var cleanupProgress: CleanupProgress?
+    var cleanupProgress: CleanupProgress? {
+        didSet { if (cleanupProgress != nil) != isCleaning { isCleaning = cleanupProgress != nil } }
+    }
     /// How the last cleanup ended, shown at the bottom of the window until dismissed.
     var cleanupResult: CleanupResult?
     @ObservationIgnored var cleanupControls: [CleanupControl] = []

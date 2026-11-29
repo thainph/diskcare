@@ -16,6 +16,22 @@ struct CleanupProgress {
     var stopping = false
 
     var done: Int { succeeded.count + failed.count }
+
+    /// A start (`error == .none`) or a finish (`.some(nil)` = succeeded, `.some(text)` = failed).
+    mutating func apply(_ key: String, error: String??) {
+        switch error {
+        case .none:
+            running.append(key)
+        case .some(let failure):
+            running.removeAll { $0 == key }
+            if let failure {
+                failed[key] = failure
+            } else {
+                succeeded.insert(key)
+                freedBytes += items[key]?.bytes ?? 0
+            }
+        }
+    }
     var fraction: Double { total == 0 ? 0 : Double(done) / Double(total) }
     var currentTitle: String? { running.first.flatMap { items[$0]?.title } }
 
@@ -82,10 +98,14 @@ extension AppModel {
         for item in dockerItems { items["docker:" + item.id] = (item.label, item.estimatedBytes ?? 0) }
         cleanupProgress = CleanupProgress(total: items.count, items: items)
 
-        // Callbacks arrive on cleaner threads; the main queue keeps their order.
-        let emit: @Sendable (_ key: String, _ error: String??) -> Void = { [weak self] key, error in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.cleanupEvent(key, error: error) } }
+        // Callbacks arrive on cleaner threads, possibly thousands a second (many small caches): they are
+        // buffered in order and applied on the main thread at most ten times a second.
+        let events = CleanupEventBuffer { [weak self] batch in
+            guard let self, var progress = cleanupProgress else { return }
+            for (key, error) in batch { progress.apply(key, error: error) }
+            cleanupProgress = progress
         }
+        let emit: @Sendable (_ key: String, _ error: String??) -> Void = { key, error in events.add(key, error) }
         let controls = ["", "cache:", "docker:"].map { prefix in CleanupControl { emit(prefix + $0, .none) } }
         cleanupControls = controls
         let roots = report?.cleanupRoots ?? [NSHomeDirectory()]
@@ -104,26 +124,9 @@ extension AppModel {
                 }
                 return (projects, caches, docker)
             }.value
+            events.flush()
             await finishCleanup(projects: outcomes, caches: cacheResult.outcomes, docker: dockerOutcomes, total: items.count, mode: mode, freeBefore: before)
         }
-    }
-
-    /// A start (`error == .none`) or a finish (`.some(nil)` = succeeded, `.some(text)` = failed).
-    private func cleanupEvent(_ key: String, error: String??) {
-        guard var progress = cleanupProgress else { return }
-        switch error {
-        case .none:
-            progress.running.append(key)
-        case .some(let failure):
-            progress.running.removeAll { $0 == key }
-            if let failure {
-                progress.failed[key] = failure
-            } else {
-                progress.succeeded.insert(key)
-                progress.freedBytes += progress.items[key]?.bytes ?? 0
-            }
-        }
-        cleanupProgress = progress
     }
 
     /// "Stop": finishes the items being deleted, skips the rest.
@@ -212,6 +215,43 @@ extension AppModel {
         if keys.contains(where: { progress.failed[$0] != nil }) { return .failed }
         if keys.contains(where: progress.succeeded.contains) { return .done }
         return nil
+    }
+}
+
+/// Cleaner callbacks, from any thread, delivered to the main thread in order and at most every 100 ms.
+final class CleanupEventBuffer: @unchecked Sendable {
+    typealias Event = (key: String, error: String??)
+
+    private let lock = NSLock()
+    private var events: [Event] = []
+    private var scheduled = false
+    private let deliver: @MainActor ([Event]) -> Void
+
+    init(deliver: @escaping @MainActor ([Event]) -> Void) {
+        self.deliver = deliver
+    }
+
+    func add(_ key: String, _ error: String??) {
+        let schedule = lock.withLock {
+            events.append((key, error))
+            defer { scheduled = true }
+            return !scheduled
+        }
+        guard schedule else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { self.drain() } }
+    }
+
+    /// Delivers what is buffered now (the cleaners finished).
+    @MainActor
+    func flush() { drain() }
+
+    @MainActor
+    private func drain() {
+        let batch = lock.withLock {
+            defer { events.removeAll(); scheduled = false }
+            return events
+        }
+        if !batch.isEmpty { deliver(batch) }
     }
 }
 
