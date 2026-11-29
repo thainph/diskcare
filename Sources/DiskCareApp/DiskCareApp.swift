@@ -90,8 +90,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationDidFinishLaunching(_ notification: Notification) {
         // UserNotifications throws outside an app bundle (`swift run`, `--snapshot` from .build/debug).
         if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
-        // Menu bar only: no Dock icon even when launched as a bare executable.
+        // Menu bar only until a window opens: then the app shows in the Dock and ⌘-Tab.
         NSApp.setActivationPolicy(.accessory)
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didDeminiaturizeNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { Self.updateActivationPolicy() }
+            }
+        }
+        center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { note in
+            let closing = note.object as? NSWindow
+            // The closing window is still listed until the next run loop turn.
+            DispatchQueue.main.async { MainActor.assumeIsolated { Self.updateActivationPolicy(ignoring: closing) } }
+        }
         if CommandLine.arguments.contains("--show") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 NotificationCenter.default.post(name: .showMainWindow, object: nil)
@@ -107,6 +118,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Dock icon while a real window (main, Settings, Welcome) is open or minimized; menu bar only otherwise.
+    /// The menu bar popover is an `NSPanel` and does not count.
+    @MainActor
+    static func updateActivationPolicy(ignoring closing: NSWindow? = nil) {
+        let hasWindow = NSApp.windows.contains { window in
+            window !== closing && !(window is NSPanel) && window.styleMask.contains(.titled)
+                && (window.isVisible || window.isMiniaturized)
+        }
+        let policy: NSApplication.ActivationPolicy = hasWindow ? .regular : .accessory
+        guard NSApp.activationPolicy() != policy else { return }
+        NSApp.setActivationPolicy(policy)
+        if hasWindow { NSApp.activate() }
     }
 
     /// DiskCare notifications open the Overview; "free space went somewhere new" opens Everything else.
