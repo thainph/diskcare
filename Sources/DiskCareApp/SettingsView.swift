@@ -2,6 +2,7 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
+/// Five groups: sensitivity, scan scope, cleanup, notifications, general. Everything else keeps its default.
 struct SettingsView: View {
     static let windowID = "settings"
 
@@ -11,100 +12,148 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                LanguagePicker(language: $settings.language)
-            }
-
-            GrowthSensitivitySection(settings: settings)
-
+            SensitivitySection(settings: settings)
             ScanScopeSection(settings: settings)
 
-            Section(L("Cleanup suggestions", "Gợi ý dọn dẹp")) {
-                Stepper(L("Idle for at least \(settings.idleDays) days", "Không dùng ít nhất \(settings.idleDays) ngày"), value: $settings.idleDays, in: 1...365)
-                Stepper(L("Ignore artifacts under \(settings.minimumArtifactMB) MB", "Bỏ qua mục dưới \(settings.minimumArtifactMB) MB"), value: $settings.minimumArtifactMB, in: 1...10_000, step: 50)
-                Toggle(L("Suggest removing merged, clean worktrees", "Gợi ý xoá worktree đã merge và không có thay đổi"), isOn: $settings.removeMergedWorktrees)
-                Toggle(L("Move to Trash instead of deleting", "Chuyển vào Thùng rác thay vì xoá hẳn"), isOn: $settings.moveToTrash)
+            Section(L("Cleanup", "Dọn dẹp")) {
+                Picker(L("Stale when untouched for (projects, worktrees)", "Coi là cũ khi không đụng tới (dự án, worktree)"), selection: $settings.idleDays) {
+                    ForEach(Array(Set([7, 14, 30, 60, settings.idleDays])).sorted(), id: \.self) { days in
+                        Text(L("\(days) days", "\(days) ngày")).tag(days)
+                    }
+                }
+                Picker(L("When deleting", "Khi xoá"), selection: $settings.moveToTrash) {
+                    Text(L("Move to Trash", "Vào Thùng rác")).tag(true)
+                    Text(L("Delete now", "Xoá hẳn")).tag(false)
+                }
+                .pickerStyle(.segmented)
             }
 
-            Section(L("Background", "Chạy nền")) {
-                Stepper(L("Scan every \(settings.scanIntervalHours) hours", "Quét mỗi \(settings.scanIntervalHours) giờ"), value: $settings.scanIntervalHours, in: 1...48)
-                Toggle(L("Launch at login", "Mở cùng máy"), isOn: Bindable(launchAtLogin).isOn)
-                if let loginError = launchAtLogin.lastError {
-                    Text(loginError).font(.caption).foregroundStyle(.red)
+            Section(L("Notifications", "Thông báo")) {
+                Toggle(L("When something grows abnormally or a new worktree appears (by sensitivity)",
+                         "Khi có mục tăng bất thường hoặc worktree mới (theo độ nhạy)"), isOn: $settings.notifyGrowth)
+                Toggle(L("Daily summary at 9:00", "Tóm tắt mỗi ngày lúc 9:00"), isOn: $settings.dailyGrowthSummary)
+                HStack {
+                    Toggle(L("When free space is below", "Khi dung lượng trống dưới"), isOn: $settings.notifyLowSpace)
+                    Spacer()
+                    Picker(L("Warning level", "Ngưỡng cảnh báo"), selection: $settings.lowSpacePercent) {
+                        ForEach(Array(Set([10, 15, 20, settings.lowSpacePercent])).sorted(), id: \.self) { percent in
+                            Text(percentLabel(percent)).tag(percent)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .disabled(!settings.notifyLowSpace)
                 }
             }
 
-            Section {
-                Stepper(L("At least \(settings.lowSpaceThresholdGB) GB", "Tối thiểu \(settings.lowSpaceThresholdGB) GB"), value: $settings.lowSpaceThresholdGB, in: 5...500, step: 5)
-                Stepper(L("Or \(settings.lowSpacePercent)% of the disk, if larger", "Hoặc \(settings.lowSpacePercent)% dung lượng ổ, nếu lớn hơn"), value: $settings.lowSpacePercent, in: 1...50)
-                Stepper(L("Critical below \(settings.criticalSpacePercent)% of the disk", "Nguy cấp khi dưới \(settings.criticalSpacePercent)% dung lượng ổ"), value: $settings.criticalSpacePercent, in: 1...max(1, settings.lowSpacePercent))
-            } header: {
-                Text(L("Warn when free space is low", "Cảnh báo khi sắp hết dung lượng"))
-            } footer: {
-                Text(L("Free space is checked every 15 minutes. Warnings repeat at most daily, critical alerts every 6 hours.",
-                       "Dung lượng trống được kiểm tra mỗi 15 phút. Cảnh báo lặp lại tối đa mỗi ngày một lần, cảnh báo nguy cấp mỗi 6 giờ."))
-                    .font(.caption).foregroundStyle(.secondary)
+            Section(L("General", "Chung")) {
+                Toggle(L("Launch at login (to keep monitoring)", "Mở cùng máy (để theo dõi liên tục)"), isOn: Bindable(launchAtLogin).isOn)
+                if let loginError = launchAtLogin.lastError {
+                    Text(loginError).font(.caption).foregroundStyle(.red)
+                }
+                Picker(L("Language", "Ngôn ngữ"), selection: $settings.language) {
+                    ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
+                }
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460)
+        .frame(width: 620)
         .id(settings.language)
         .onAppear { launchAtLogin.refresh() }
-        .onChange(of: settings.scanIntervalHours) { onChange() }
+        .onChange(of: settings.lowSpacePercent) {
+            // The critical level stays below the warning level.
+            settings.criticalSpacePercent = min(settings.criticalSpacePercent, max(1, settings.lowSpacePercent - 5))
+        }
+    }
+
+    /// "15% (74 GB)" for this disk.
+    private func percentLabel(_ percent: Int) -> String {
+        guard let total = VolumeSpace.measure(at: NSHomeDirectory())?.totalBytes else { return "\(percent)%" }
+        return "\(percent)% (\(ByteFormat.string(total * Int64(percent) / 100)))"
     }
 }
 
-/// "What DiskCare scans": the whole home folder, the Full Disk Access hint and the user's exclusions.
+/// One slider from small to large changes, with what the chosen level reports.
+private struct SensitivitySection: View {
+    @Bindable var settings: AppSettings
+
+    var body: some View {
+        Section(L("Abnormal growth sensitivity", "Độ nhạy cảnh báo tăng bất thường")) {
+            VStack(alignment: .leading, spacing: 4) {
+                Slider(value: $settings.sensitivityLevel, in: 1...5, step: 1) {
+                    Text(L("Sensitivity", "Độ nhạy"))
+                }
+                .labelsHidden()
+                .accessibilityValue(settings.growthSensitivity.title)
+                HStack {
+                    ForEach(GrowthSensitivity.allCases, id: \.self) { level in
+                        Text(level.title)
+                            .font(.caption2)
+                            .fontWeight(level == settings.growthSensitivity ? .semibold : .regular)
+                            .foregroundStyle(level == settings.growthSensitivity ? .primary : .secondary)
+                            .frame(maxWidth: .infinity, alignment: level == .verySensitive ? .leading : level == .largeOnly ? .trailing : .center)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+            Text(settings.growthSensitivity.explanation)
+                .font(.callout)
+                .foregroundStyle(Color(red: 0.04, green: 0.29, blue: 0.6))
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// The whole home folder, the Full Disk Access warning and the user's exclusions.
 private struct ScanScopeSection: View {
     @Bindable var settings: AppSettings
     @State private var fullDiskAccess = DiskExplorer.hasFullDiskAccess()
 
     var body: some View {
-        Section {
-            Text(L("DiskCare scans your whole home folder for projects, build folders and worktrees, wherever they are. ~/Library, the Trash, media folders and known caches are measured separately.",
-                   "DiskCare quét toàn bộ thư mục nhà để tìm dự án, thư mục build và worktree, dù chúng nằm ở đâu. ~/Library, Thùng rác, thư mục ảnh/nhạc/phim và các cache đã biết được đo riêng."))
-                .font(.callout).fixedSize(horizontal: false, vertical: true)
+        Section(L("Scan scope", "Phạm vi quét")) {
+            Text(L("DiskCare scans your whole home folder, except ~/Library, the Trash and the folders below.",
+                   "DiskCare quét toàn bộ thư mục nhà, trừ ~/Library, Thùng rác và các thư mục bên dưới."))
+                .fixedSize(horizontal: false, vertical: true)
             if !fullDiskAccess {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(L("Desktop, Documents and Downloads are skipped until DiskCare has Full Disk Access.",
-                           "Desktop, Documents và Downloads bị bỏ qua cho đến khi DiskCare có quyền Truy cập toàn bộ ổ đĩa."))
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Text(L("No Full Disk Access: Desktop, Documents and Downloads are skipped.",
+                           "Chưa có Full Disk Access: Desktop, Documents, Downloads đang bị bỏ qua."))
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer()
-                    Button(L("Open Privacy Settings", "Mở cài đặt Quyền riêng tư")) { NSWorkspace.shared.open(FullDiskAccessHint.settingsURL) }
+                    Button(L("Open System Settings", "Mở cài đặt hệ thống")) { NSWorkspace.shared.open(FullDiskAccessHint.settingsURL) }
                         .controlSize(.small)
                 }
-            }
-            let unreadable = fullDiskAccess ? [] : settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
-            if !unreadable.isEmpty {
-                Text(L("Not scanned until DiskCare has Full Disk Access (macOS does not let it read them): ",
-                       "Chưa được quét cho tới khi DiskCare có quyền Truy cập toàn bộ ổ đĩa (macOS không cho đọc): ")
-                     + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
-                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
+                .padding(8)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                let unreadable = settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
+                if !unreadable.isEmpty {
+                    Text(L("Not scanned until then: ", "Chưa được quét cho tới khi có quyền: ") + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
             if !settings.droppedScanRoots.isEmpty {
                 Text(L("No longer scanned (outside your home folder): ", "Không còn được quét (ngoài thư mục nhà): ")
                      + settings.droppedScanRoots.joined(separator: ", "))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            DisclosureGroup(L("Exclude folders (\(settings.excludedFolders.count))", "Loại trừ thư mục (\(settings.excludedFolders.count))")) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Excluded folders", "Loại trừ thư mục")).fontWeight(.semibold)
                 ForEach(settings.excludedFolders, id: \.self) { folder in
                     HStack {
-                        Text(folder.abbreviatingHome)
+                        Text(folder.abbreviatingHome).font(.system(.caption, design: .monospaced))
                         Spacer()
-                        Button(role: .destructive) {
-                            settings.excludedFolders.removeAll { $0 == folder }
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .help(L("Scan this folder again", "Quét lại thư mục này"))
-                        .accessibilityLabel(L("Stop excluding \(folder.abbreviatingHome)", "Thôi loại trừ \(folder.abbreviatingHome)"))
+                        Button(L("Remove", "Bỏ")) { settings.excludedFolders.removeAll { $0 == folder } }
+                            .buttonStyle(.borderless)
+                            .foregroundStyle(.red)
+                            .accessibilityLabel(L("Stop excluding \(folder.abbreviatingHome)", "Bỏ loại trừ \(folder.abbreviatingHome)"))
                     }
                 }
-                Button(L("Add folder…", "Thêm thư mục…"), action: addFolder)
+                Button(L("+ Add folder…", "+ Thêm thư mục…"), action: addFolder).buttonStyle(.link)
             }
-        } header: {
-            Text(L("What DiskCare scans", "DiskCare quét gì"))
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             fullDiskAccess = DiskExplorer.hasFullDiskAccess()
@@ -127,59 +176,24 @@ private struct ScanScopeSection: View {
     }
 }
 
-/// "Growth sensitivity": one slider from small to large changes, with what the chosen level means.
-private struct GrowthSensitivitySection: View {
-    @Bindable var settings: AppSettings
-
-    var body: some View {
-        Section {
-            VStack(alignment: .leading, spacing: 4) {
-                Slider(value: level, in: 1...5, step: 1) {
-                    Text(L("Growth sensitivity", "Độ nhạy biến động"))
-                }
-                .labelsHidden()
-                .accessibilityValue(settings.growthSensitivity.title)
-                HStack {
-                    ForEach(GrowthSensitivity.allCases, id: \.self) { level in
-                        Text(level.title)
-                            .font(.caption2)
-                            .fontWeight(level == settings.growthSensitivity ? .semibold : .regular)
-                            .foregroundStyle(level == settings.growthSensitivity ? .primary : .secondary)
-                            .frame(maxWidth: .infinity, alignment: level == .verySensitive ? .leading : level == .largeOnly ? .trailing : .center)
-                    }
-                }
-                .accessibilityHidden(true)
-            }
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                row(L("Listed when it grows (7 days)", "Hiện trong danh sách khi tăng (7 ngày)"), "≥ \(ByteFormat.string(sensitivity.listMinimumBytes))")
-                row(L("Abnormal when faster than usual", "Bất thường khi nhanh hơn thường lệ"),
-                    "× \(sensitivity.rateMultiplier.formatted(.number.precision(.fractionLength(0...1))))")
-                row(L("New items", "Mục mới xuất hiện"), "≥ \(ByteFormat.string(sensitivity.newItemBytes))")
-                row(L("Notify at once when it grows within 1 hour", "Thông báo ngay khi tăng trong 1 giờ"), "≥ \(ByteFormat.string(sensitivity.liveWindowBytes))")
-            }
-            .font(.callout)
-            Toggle(L("Daily summary at 9:00", "Tóm tắt biến động mỗi ngày lúc 9:00"), isOn: $settings.dailyGrowthSummary)
-        } header: {
-            Text(L("Growth sensitivity", "Độ nhạy biến động"))
-        } footer: {
-            Text(L("At every level, the “Unknown source” row and the overall reconciliation are always shown.",
-                   "Ở mọi mức, dòng “Không rõ nguồn” và đối soát tổng luôn hiện."))
-                .font(.caption).foregroundStyle(.secondary)
+extension GrowthSensitivity {
+    var title: String {
+        switch self {
+        case .verySensitive: L("Very sensitive", "Rất nhạy")
+        case .sensitive: L("Sensitive", "Nhạy")
+        case .balanced: L("Balanced", "Cân bằng")
+        case .low: L("Low", "Ít")
+        case .largeOnly: L("Large only", "Chỉ mức lớn")
         }
     }
 
-    private var sensitivity: GrowthSensitivity { settings.growthSensitivity }
-
-    /// The slider works on a Double; the setting stays an enum.
-    private var level: Binding<Double> {
-        $settings.sensitivityLevel
-    }
-
-    private func row(_ title: String, _ value: String) -> some View {
-        GridRow {
-            Text(title).foregroundStyle(.secondary)
-            Text(value).fontWeight(.semibold).monospacedDigit().gridColumnAlignment(.trailing)
-        }
+    /// What the level reports, in one sentence (the Settings description).
+    var explanation: String {
+        let list = ByteFormat.string(listMinimumBytes), new = ByteFormat.string(newItemBytes), live = ByteFormat.string(liveWindowBytes)
+        let rate = rateMultiplier.formatted(.number.precision(.fractionLength(0...1)))
+        let name = self == .default ? L("\(title) (default)", "\(title) (mặc định)") : title
+        return L("\(name): reports items growing from \(list), \(rate)× faster than usual, new worktrees or items from \(new); notifies at once when something grows \(live) within 1 hour.",
+                 "\(name): báo mục tăng từ \(list), nhanh gấp \(rate) lần thường lệ, worktree hoặc mục mới từ \(new); báo ngay khi tăng \(live) trong 1 giờ.")
     }
 }
 

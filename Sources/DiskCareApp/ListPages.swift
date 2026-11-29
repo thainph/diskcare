@@ -1,0 +1,339 @@
+import AppKit
+import DiskCareCore
+import SwiftUI
+
+// MARK: Shared group and row
+
+/// A tier of items: chip, note, "Select the group", then its rows.
+struct ListGroupCard<Rows: View>: View {
+    let tier: String
+    let style: ChipStyle
+    let note: String
+    var selectAll: (() -> Void)?
+    @ViewBuilder var rows: () -> Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Chip(text: tier, style: style)
+                Text(note).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if let selectAll {
+                    Button(L("Select the group", "Chọn cả nhóm"), action: selectAll)
+                        .buttonStyle(.link).font(.caption)
+                }
+            }
+            .padding(.top, 10).padding(.bottom, 6)
+            rows()
+        }
+        .padding(.horizontal, 16).padding(.bottom, 6)
+        .contentSurface(cornerRadius: 14)
+    }
+}
+
+/// Checkbox (when it can be cleaned), name, detail, size and one action.
+struct ListItemRow: View {
+    var isSelected: Binding<Bool>?
+    let name: String
+    let detail: String
+    let bytes: Int64?
+    let actionTitle: String
+    var isDisabled = false
+    let action: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                if let isSelected {
+                    Toggle(isOn: isSelected) { EmptyView() }
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        .accessibilityLabel(name)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Text(bytes.map(ByteFormat.string) ?? "—").fontWeight(.bold).monospacedDigit().frame(minWidth: 76, alignment: .trailing)
+                Button(actionTitle, action: action)
+                    .controlSize(.small)
+                    .secondaryActionStyle()
+                    .disabled(isDisabled)
+            }
+            .padding(.vertical, 10)
+        }
+    }
+}
+
+/// Opens a folder in Finder.
+func revealInFinder(_ path: String) {
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+}
+
+// MARK: Developer caches
+
+struct CachesPage: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        @Bindable var caches = model.caches
+        Page(title: MainSection.caches.title, subtitle: model.size(of: .caches).map(ByteFormat.string)) {
+            Text(L("Package manager, browser and Xcode caches. Safe items are preselected.",
+                   "Cache của trình quản lý gói, trình duyệt và Xcode. Mục An toàn được chọn sẵn."))
+            if let message = model.lastCleanupMessage {
+                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
+            }
+            PreventionHint(model: model,
+                           text: L("Each .terraform folder downloads its own providers. A shared plugin cache stores each version once.",
+                                   "Mỗi thư mục .terraform tải provider riêng. Plugin cache dùng chung chỉ lưu mỗi phiên bản một lần."),
+                           checkID: "terraform-plugin-cache", fallbackTitle: L("Turn on plugin cache", "Bật plugin cache"))
+            if let report = caches.report {
+                group(.safe, report: report, caches: caches)
+                group(.rebuild, report: report, caches: caches)
+                let reportOnly = entries(.reportOnly, report).filter { $0.id != AppModel.appDataEntryID }
+                if !reportOnly.isEmpty {
+                    ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
+                        ForEach(reportOnly) { entry in
+                            ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
+                                        actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(entry.paths.first ?? "") }
+                        }
+                    }
+                }
+            } else {
+                Card {
+                    Label(model.isScanning ? L("Measuring caches…", "Đang đo cache…") : L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."),
+                          systemImage: "hourglass")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func entries(_ tier: SafetyTier, _ report: CacheReport) -> [CacheEntry] {
+        report.entries.filter { $0.bytes > 0 && $0.tier == tier && (tier == .reportOnly || !ids($0, tier: tier).isEmpty) }
+            .sorted { size($0, tier: tier) > size($1, tier: tier) }
+    }
+
+    /// What ticking the row cleans: the whole cache, or its recommended parts (old versions…).
+    private func ids(_ entry: CacheEntry, tier: SafetyTier) -> [String] {
+        tier == .safe && entry.isCleanable ? [entry.id] : entry.recommendedItems.filter(\.isCleanable).map(\.id)
+    }
+
+    private func size(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
+        tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.bytes }
+    }
+
+    @ViewBuilder
+    private func group(_ tier: SafetyTier, report: CacheReport, caches: CachesModel) -> some View {
+        @Bindable var caches = caches
+        let rows = entries(tier, report)
+        if !rows.isEmpty {
+            ListGroupCard(
+                tier: tier == .safe ? L("Safe", "An toàn") : L("Re-download", "Cần tải lại"), style: tier == .safe ? .ok : .info,
+                note: tier == .safe ? L("re-created when needed", "tự tạo lại khi cần") : L("downloaded again the next time it is used", "tải lại ở lần dùng sau"),
+                selectAll: { caches.selection.formUnion(rows.flatMap { ids($0, tier: tier) }) }
+            ) {
+                ForEach(rows) { entry in
+                    let ids = ids(entry, tier: tier)
+                    ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
+                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                        model.reviewCaches(ids)
+                    }
+                }
+            }
+        }
+    }
+
+    private func detail(_ entry: CacheEntry, tier: SafetyTier) -> String {
+        if !(tier == .safe && entry.isCleanable) {
+            let items = entry.recommendedItems.filter(\.isCleanable)
+            return L("\(items.count) unused: ", "\(items.count) mục không dùng: ") + AppModel.shortList(items.map(\.name), limit: 3)
+        }
+        switch entry.method {
+        case .native: return entry.command ?? L("its own cleanup command", "lệnh dọn của công cụ")
+        case .deleteContents: return entry.paths.first?.abbreviatingHome ?? ""
+        case .reportOnly: return entry.note ?? ""
+        }
+    }
+}
+
+// MARK: Docker
+
+struct DockerPage: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        Page(title: MainSection.docker.title, subtitle: model.size(of: .docker).map(ByteFormat.string)) {
+            if let message = model.lastCleanupMessage {
+                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
+            }
+            if let report = model.dockerReport {
+                if report.available {
+                    Text(intro(report))
+                    PreventionHint(model: model,
+                                   text: L("The build cache grows without limit. A garbage-collection cap keeps it at 20 GB.",
+                                           "Build cache tăng không giới hạn. Đặt giới hạn dọn tự động để giữ ở mức 20 GB."),
+                                   checkID: "docker-build-cache-gc", fallbackTitle: L("Set the cap", "Đặt giới hạn"))
+                    groups(report)
+                } else {
+                    Card {
+                        ContentUnavailableView {
+                            Label(L("Docker isn't running", "Docker chưa chạy"), systemImage: "shippingbox")
+                        } description: {
+                            Text(L("Start Docker Desktop or OrbStack, then scan again.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét lại."))
+                        } actions: {
+                            Button(L("Scan again", "Quét lại")) { model.scan() }
+                        }
+                    }
+                }
+            } else {
+                Card { ProgressView(L("Checking Docker…", "Đang kiểm tra Docker…")) }
+            }
+        }
+    }
+
+    private func intro(_ report: DockerReport) -> String {
+        let engine = (report.socketPath ?? "").lowercased().contains("orbstack") ? "OrbStack" : "Docker"
+        return L("Read from \(engine). Named volumes are backed up to ~/DiskCareBackups before deletion.",
+                 "Đọc từ \(engine). Volume có tên được sao lưu vào ~/DiskCareBackups trước khi xoá.")
+    }
+
+    @ViewBuilder
+    private func groups(_ report: DockerReport) -> some View {
+        let anonymous = report.unusedVolumeGroups.filter(\.isAnonymous)
+        let anonymousBytes = anonymous.reduce(Int64(0)) { $0 + $1.bytes }
+        let named = report.unusedVolumeGroups.filter { !$0.isAnonymous }.flatMap(\.volumes)
+        if model.dockerBuildCacheBytes > 0 {
+            ListGroupCard(tier: L("Safe", "An toàn"), style: .ok, note: L("re-created on the next build", "tạo lại khi build"),
+                          selectAll: { model.dockerBuildCacheSelected = true }) {
+                ListItemRow(isSelected: $model.dockerBuildCacheSelected, name: L("Build cache", "Build cache"),
+                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                    model.reviewDocker(DockerCleanupSelection(buildCache: true))
+                }
+            }
+        }
+        if model.dockerImagesBytes > 0 || anonymousBytes > 0 {
+            ListGroupCard(tier: L("Re-download", "Cần tải lại"), style: .info, note: L("no container uses them", "không container nào đang dùng"),
+                          selectAll: {
+                              if model.dockerImagesBytes > 0 { model.dockerImagesSelected = true }
+                              if anonymousBytes > 0 { model.dockerAnonymousVolumesSelected = true }
+                          }) {
+                if model.dockerImagesBytes > 0 {
+                    ListItemRow(isSelected: $model.dockerImagesSelected, name: model.dockerImagesTitle,
+                                detail: AppModel.shortList(report.unusedImages.map { $0.tags.first ?? $0.shortID }, limit: 4),
+                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                        model.reviewDocker(DockerCleanupSelection(images: true, containers: true))
+                    }
+                }
+                if anonymousBytes > 0 {
+                    ListItemRow(isSelected: $model.dockerAnonymousVolumesSelected,
+                                name: L("\(anonymous.flatMap(\.volumes).count) anonymous volumes", "\(anonymous.flatMap(\.volumes).count) volume ẩn danh"),
+                                detail: L("scratch data of removed containers", "dữ liệu tạm của container đã xoá"),
+                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                        model.reviewDocker(DockerCleanupSelection(anonymousVolumes: true))
+                    }
+                }
+            }
+        }
+        if !named.isEmpty {
+            ListGroupCard(tier: L("Named volumes", "Volume có tên"), style: .stale,
+                          note: L("backed up to ~/DiskCareBackups, then deleted · can be restored", "sao lưu rồi xoá · khôi phục được"),
+                          selectAll: { for volume in named { model[dockerVolume: volume.name] = true } }) {
+                ForEach(named, id: \.name) { volume in
+                    ListItemRow(isSelected: $model[dockerVolume: volume.name], name: L("Volume \(volume.name)", "Volume \(volume.name)"),
+                                detail: L("no container uses it · may hold a database", "không container nào dùng · có thể chứa database"),
+                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: model.isCleaning) {
+                        model.reviewDocker(DockerCleanupSelection(volumes: [volume.name]))
+                    }
+                }
+            }
+        }
+        if model.dockerBuildCacheBytes == 0 && model.dockerImagesBytes == 0 && anonymousBytes == 0 && named.isEmpty {
+            Card { Label(L("Nothing unused in Docker right now.", "Hiện không có gì thừa trong Docker."), systemImage: "checkmark.seal").foregroundStyle(.secondary) }
+        }
+    }
+}
+
+// MARK: Everything else
+
+/// Report only: app data, large folders the explorer found, and the system share nobody can measure.
+struct RestPage: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        let explanation = model.explain.explanation
+        Page(title: MainSection.rest.title, subtitle: model.size(of: .rest).map(ByteFormat.string)) {
+            Text(L("DiskCare never deletes these: they may be your data. Each row says where to clean it properly.",
+                   "DiskCare không tự xoá những thứ này vì có thể là dữ liệu của bạn. Mỗi dòng chỉ ra cách dọn đúng chỗ."))
+            ExplainerBar(model: model)
+            if let explanation, !explanation.notReadWithoutFullDiskAccess.isEmpty {
+                FullDiskAccessHint(folders: explanation.notReadWithoutFullDiskAccess) {
+                    Task { await model.explainDiskUsage(priority: .userInitiated) }
+                }
+            }
+            PreventionHint(model: model,
+                           text: L("Local Time Machine snapshots keep space of deleted files until macOS thins them.",
+                                   "Snapshot Time Machine cục bộ giữ chỗ của file đã xoá cho tới khi macOS dọn chúng."),
+                           checkID: "time-machine-local-snapshots")
+            let apps = appData
+            if !apps.isEmpty {
+                ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
+                    ForEach(apps, id: \.id) { item in
+                        ListItemRow(name: item.name, detail: item.reason ?? item.path.abbreviatingHome, bytes: item.bytes,
+                                    actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(item.path) }
+                    }
+                }
+            }
+            ListGroupCard(tier: L("Other large folders", "Thư mục lớn khác"), style: .muted, note: L("look and delete yourself", "tự xem và xoá")) {
+                ForEach(explanation?.unexplained ?? [], id: \.path) { folder in
+                    ListItemRow(name: folder.path.abbreviatingHome + (folder.isRemainder ? L(" (other files)", " (các file khác)") : ""),
+                                detail: folder.containsProjects ? L("contains git repositories", "có kho git bên trong") : L("not a project or a known cache", "không phải dự án hay cache đã biết"),
+                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(folder.path) }
+                }
+                ForEach((explanation?.outsideHome ?? []).filter { $0.bytes > 0 }, id: \.name) { source in
+                    ListItemRow(name: source.name, detail: L("apps and tools outside your home folder", "ứng dụng và công cụ ngoài thư mục nhà"),
+                                bytes: source.bytes, actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(source.name) }
+                }
+                ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
+                            detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
+                            bytes: model.spaceBreakdown?.first { $0.kind == .system }?.bytes, actionTitle: L("Explain", "Giải thích"),
+                            isDisabled: model.explain.isRunning) { model.explainTheRest() }
+            }
+        }
+    }
+
+    /// Apps in Application Support, largest first.
+    private var appData: [CacheItem] {
+        (model.caches.report?.entry(id: AppModel.appDataEntryID)?.items ?? []).sorted { $0.bytes > $1.bytes }.prefix(12).map { $0 }
+    }
+}
+
+/// Runs the explainer ("where is the rest?") and says when it last read the disk.
+private struct ExplainerBar: View {
+    let model: AppModel
+
+    var body: some View {
+        let explain = model.explain
+        HStack(spacing: 10) {
+            if explain.isRunning {
+                ProgressView().controlSize(.small)
+                Text(L("Reading your home folder outside projects and caches…", "Đang đọc thư mục nhà, ngoài dự án và cache…"))
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button(L("Stop", "Dừng")) { explain.cancel() }.secondaryActionStyle()
+            } else {
+                Text(explain.explanation.map { L("Read \(relative($0.exploredAt)).", "Đã đọc \(relative($0.exploredAt)).") }
+                     ?? L("Find the large folders outside your projects and known caches. Nothing is deleted.",
+                          "Tìm các thư mục lớn ngoài dự án và cache đã biết. Không xoá gì cả."))
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button(explain.explanation == nil ? L("Explain disk usage", "Phân tích dung lượng") : L("Explain again", "Phân tích lại")) {
+                    Task { await model.explainDiskUsage(priority: .userInitiated) }
+                }
+                .secondaryActionStyle()
+            }
+        }
+    }
+}

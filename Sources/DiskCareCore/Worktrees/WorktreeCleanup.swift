@@ -57,6 +57,11 @@ public enum WorktreeCleanup {
         public var removal: CleanupCandidate?
 
         public var artifactBytes: Int64 { artifacts.reduce(0) { $0 + $1.bytes } }
+
+        public init(artifacts: [CleanupCandidate] = [], removal: CleanupCandidate? = nil) {
+            self.artifacts = artifacts
+            self.removal = removal
+        }
     }
 
     /// Every linked worktree's build folders and, where safe, its removal, keyed by worktree path. Nothing

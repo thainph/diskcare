@@ -102,6 +102,8 @@ final class DoctorModel {
         }
     }
 
+    func dismissMessage() { message = nil }
+
     func show(_ text: String, isError: Bool = false) {
         message = text
         messageIsError = isError
@@ -157,96 +159,51 @@ extension CheckAction {
     }
 }
 
-/// Prevention advisor: config checks with estimated savings and one-click actions.
-/// Self-contained: pass the latest scan report; the view owns its model.
-struct DoctorView: View {
-    let report: ScanReport?
-    var caches: CacheReport?
-    var showsHeader = true
-    /// nil = no inner scroll view (the host page scrolls).
-    var listMaxHeight: CGFloat? = 260
-    /// Check to mark (and let the host scroll to, rows carry their check id).
-    var highlightedCheck: String?
-    /// Called once results are on screen, so the host can scroll to `highlightedCheck`.
-    var onResultsShown: (() -> Void)?
-    /// Opens the cleanup review for build folders of these kinds; returns how many were selected.
-    var onCleanArtifacts: ((Set<ArtifactKind>, Int) -> Int)?
-    @State private var model = DoctorModel()
+/// A prevention check shown where it helps (a repository card, the Caches or Docker page): what to change
+/// and the check's first action (fix config, install, open a guide), confirmed by `doctorDialogs`.
+struct PreventionHint: View {
+    let model: AppModel
+    let text: String
+    let checkID: String
+    /// Button label when the check offers no action of its own.
+    var fallbackTitle: String?
+    /// Shown instead, without a button, when the check is already satisfied; nil hides the hint then.
+    var okText: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if showsHeader { HStack {
-                Text(L("Doctor", "Kiểm tra cấu hình")).font(.headline)
-                Spacer()
-                if model.isRunning { ProgressView().controlSize(.small) }
-                Button {
-                    model.run(report: report, caches: caches)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .disabled(model.isRunning)
-                .help(L("Run checks again", "Kiểm tra lại"))
-                .accessibilityLabel(L("Run checks again", "Kiểm tra lại"))
-            } }
-            if let message = model.message {
-                StatusBanner(message: message, isError: model.messageIsError)
-            }
-            if model.results.isEmpty {
-                HStack(spacing: 8) {
-                    if model.isRunning { ProgressView().controlSize(.small) }
-                    Text(model.isRunning ? L("Checking…", "Đang kiểm tra…") : L("No results yet", "Chưa có kết quả"))
-                }
-                .font(.callout).foregroundStyle(.secondary)
-            } else {
-                let list = VStack(alignment: .leading, spacing: 0) {
-                    ForEach(sortedResults) { result in
-                        if result.id != sortedResults.first?.id { Divider() }
-                        CheckRow(result: result, runningActionID: model.runningActionID, isBusy: model.isRunning) { perform($0, for: result) }
-                            .padding(.vertical, 12)
-                            .padding(.horizontal, result.id == highlightedCheck ? 8 : 0)
-                            .background(result.id == highlightedCheck ? Color.accentColor.opacity(0.1) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .id(result.id)
+        let result = model.doctor.results.first { $0.id == checkID }
+        let isOK = result?.status == .ok
+        if !isOK || okText != nil {
+            HStack(spacing: 10) {
+                Image(systemName: "lightbulb").foregroundStyle(Color.accentColor)
+                Text(isOK ? okText ?? "" : text).font(.callout).foregroundStyle(Color(red: 0.04, green: 0.29, blue: 0.6))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !isOK, let action = result?.actions.first {
+                    Button(action == .applyFix ? (fallbackTitle ?? action.label) : action.label) {
+                        model.doctor.perform(action, checkID: checkID, model: model)
                     }
-                }
-                if let listMaxHeight {
-                    ScrollView { list }.frame(maxHeight: listMaxHeight)
-                } else {
-                    list
+                    .controlSize(.small)
+                    .secondaryActionStyle()
+                    .disabled(model.doctor.runningActionID != nil)
                 }
             }
-        }
-        .task(id: report?.scannedAt) { model.refreshIfNeeded(report: report, caches: caches) }
-        .onChange(of: model.results.count) { onResultsShown?() }
-        .onAppear { if !model.results.isEmpty { onResultsShown?() } }
-        .confirmationDialog(
-            L("Edit \(model.pendingChange?.change.path.abbreviatingHome ?? "config")?",
-              "Sửa \(model.pendingChange?.change.path.abbreviatingHome ?? "cấu hình")?"),
-            isPresented: $model.isConfirmingFix
-        ) {
-            Button(L("Write config", "Ghi cấu hình")) { model.applyPendingFix(report: report) }
-        } message: {
-            Text(confirmMessage)
-        }
-        .confirmationDialog(
-            model.pendingCommand?.label ?? "",
-            isPresented: $model.isConfirmingCommand
-        ) {
-            Button(L("Run", "Chạy")) { model.runPendingCommand(report: report) }
-        } message: {
-            Text((model.pendingCommand?.explanation ?? "") + "\n\n" + (model.pendingCommand?.commandLine ?? ""))
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
+}
 
-    private func perform(_ action: CheckAction, for result: CheckResult) {
+extension DoctorModel {
+    /// Runs a check's action: config fixes and commands are confirmed first (`doctorDialogs`).
+    func perform(_ action: CheckAction, checkID: String, model: AppModel) {
         switch action {
         case .applyFix:
-            model.proposeFix(result.id)
+            proposeFix(checkID)
         case .run:
-            model.pendingCommand = action
+            pendingCommand = action
         case .recheck:
-            model.run(report: report, caches: caches)
+            run(report: model.report, caches: model.caches.report)
         case .open(_, _, let target):
             let url = target.hasPrefix("http") ? URL(string: target) : URL(fileURLWithPath: target)
             guard let url else { return }
@@ -257,30 +214,16 @@ struct DoctorView: View {
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             }
         case .cleanArtifacts(let kinds, let days):
-            let count = onCleanArtifacts?(Set(kinds), days) ?? 0
-            if count == 0 {
-                model.show(L("Nothing to clean: no \(kinds.map(\.displayName).joined(separator: ", ")) idle for \(days) days.",
-                             "Không có gì để dọn: không có \(kinds.map(\.displayName).joined(separator: ", ")) nào bỏ ≥ \(days) ngày."))
+            let builds = (model.plan + model.manualCandidates.values.joined()).filter { candidate in
+                candidate.action == .deleteArtifact && candidate.kind.map(kinds.contains) == true && (candidate.idleDays ?? 0) >= days
             }
+            var seen = Set<String>()
+            model.reviewProjectBuilds(builds.filter { seen.insert($0.path).inserted })
         }
     }
 
-    /// Actionable items first: warnings, then suggestions with savings, then OK.
-    private var sortedResults: [CheckResult] {
-        func rank(_ status: CheckStatus) -> Int {
-            switch status {
-            case .warning: 0
-            case .info: 1
-            case .ok: 2
-            }
-        }
-        return model.results.sorted {
-            (rank($0.status), -($0.estimatedSavingsBytes ?? 0)) < (rank($1.status), -($1.estimatedSavingsBytes ?? 0))
-        }
-    }
-
-    private var confirmMessage: String {
-        guard let change = model.pendingChange?.change else { return "" }
+    var confirmMessage: String {
+        guard let change = pendingChange?.change else { return "" }
         let backup = change.originalContents == nil
             ? L("The file will be created.", "File sẽ được tạo mới.")
             : L("The current file is backed up first.", "File hiện tại sẽ được sao lưu trước.")
@@ -290,99 +233,38 @@ struct DoctorView: View {
     }
 }
 
-/// One check: status, finding, savings, its action buttons and expandable details.
-private struct CheckRow: View {
-    let result: CheckResult
-    let runningActionID: String?
-    let isBusy: Bool
-    let perform: (CheckAction) -> Void
-    @State private var expanded = false
+extension View {
+    /// Confirmations for prevention fixes and commands, attached once to the window.
+    func doctorDialogs(_ doctor: DoctorModel, report: ScanReport?) -> some View {
+        modifier(DoctorDialogs(doctor: doctor, report: report))
+    }
+}
 
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: icon).foregroundStyle(color)
-                .accessibilityLabel(statusText)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(result.title).fontWeight(.medium)
-                    Spacer()
-                    if let savings = result.estimatedSavingsBytes, savings > 0, result.status != .ok {
-                        Text(L("saves ~\(ByteFormat.string(savings))", "tiết kiệm ~\(ByteFormat.string(savings))"))
-                            .monospacedDigit().foregroundStyle(.secondary)
-                    }
-                }
-                Text(result.finding).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if result.status != .ok, !result.actions.isEmpty {
-                    actionButtons.padding(.top, 2)
-                }
-                if hasDetails {
-                    DisclosureGroup(isExpanded: $expanded) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let fix = result.fix, result.status != .ok {
-                                Text(fix).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                            }
-                            if !result.details.isEmpty {
-                                Text(result.details.joined(separator: "\n"))
-                                    .font(.caption.monospaced()).foregroundStyle(.secondary)
-                                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .padding(.top, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } label: {
-                        Text(L("Details", "Chi tiết")).font(.caption).foregroundStyle(.secondary)
-                    }
+private struct DoctorDialogs: ViewModifier {
+    @Bindable var doctor: DoctorModel
+    let report: ScanReport?
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog(
+                L("Edit \(doctor.pendingChange?.change.path.abbreviatingHome ?? "config")?",
+                  "Sửa \(doctor.pendingChange?.change.path.abbreviatingHome ?? "cấu hình")?"),
+                isPresented: $doctor.isConfirmingFix
+            ) {
+                Button(L("Write config", "Ghi cấu hình")) { doctor.applyPendingFix(report: report) }
+            } message: {
+                Text(doctor.confirmMessage)
+            }
+            .confirmationDialog(doctor.pendingCommand?.label ?? "", isPresented: $doctor.isConfirmingCommand) {
+                Button(L("Run", "Chạy")) { doctor.runPendingCommand(report: report) }
+            } message: {
+                Text((doctor.pendingCommand?.explanation ?? "") + "\n\n" + (doctor.pendingCommand?.commandLine ?? ""))
+            }
+            .overlay(alignment: .top) {
+                if let message = doctor.message {
+                    StatusBanner(message: message, isError: doctor.messageIsError) { doctor.dismissMessage() }
+                        .padding(.horizontal, Metrics.pagePadding).padding(.top, 8)
                 }
             }
-        }
-        .font(.callout)
-    }
-
-    private var hasDetails: Bool { !result.details.isEmpty || (result.fix != nil && result.status != .ok) }
-
-    private var actionButtons: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(result.actions.enumerated()), id: \.element.id) { index, action in
-                let button = Button {
-                    perform(action)
-                } label: {
-                    HStack(spacing: 5) {
-                        if runningActionID == action.id { ProgressView().controlSize(.mini) }
-                        Text(action.label)
-                    }
-                }
-                .controlSize(.small)
-                .disabled(runningActionID != nil || isBusy)
-                if index == 0 {
-                    button.primaryActionStyle()
-                } else {
-                    button.secondaryActionStyle()
-                }
-            }
-        }
-    }
-
-    private var statusText: String {
-        switch result.status {
-        case .ok: L("OK", "Ổn")
-        case .warning: L("Warning", "Cảnh báo")
-        case .info: L("Suggestion", "Gợi ý")
-        }
-    }
-
-    private var icon: String {
-        switch result.status {
-        case .ok: "checkmark.circle.fill"
-        case .warning: "exclamationmark.triangle.fill"
-        case .info: "info.circle.fill"
-        }
-    }
-
-    private var color: Color {
-        switch result.status {
-        case .ok: .green
-        case .warning: .orange
-        case .info: .blue
-        }
     }
 }

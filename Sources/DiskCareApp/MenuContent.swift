@@ -16,11 +16,11 @@ struct MenuContent: View {
             if let status = model.scanStatus {
                 ScanStatusView(status: status, compact: true)
             }
-            changes
+            abnormal
             VStack(spacing: 4) {
                 Button {
-                    model.reviewSafeClean()
                     showMain()
+                    model.reviewQuickClean()
                 } label: {
                     Text(safeCleanLabel).frame(maxWidth: .infinity)
                 }
@@ -67,43 +67,32 @@ struct MenuContent: View {
     }
 
     private var safeCleanLabel: String {
-        if model.safeCleanBytes > 0 { return model.safeCleanTitle }
+        if model.safeCleanBytes > 0 { return L("Quick clean \(ByteFormat.string(model.safeCleanBytes))", "Dọn nhanh \(ByteFormat.string(model.safeCleanBytes))") }
         return model.caches.report == nil ? L("Measuring caches…", "Đang đo cache…") : L("Nothing safe to clean", "Không có gì cần dọn")
     }
 
-    /// The top three shown rows, abnormal first; each opens the Overview.
+    /// Abnormal rows (up to three), each opening its page; the rest are on the Overview.
     @ViewBuilder
-    private var changes: some View {
-        let sensitivity = model.settings.growthSensitivity
-        if let visible = model.growth.visible(at: sensitivity) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
-                    Text(L("What changed · \(model.growth.days) days", "Biến động \(model.growth.days) ngày"))
-                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-                    Spacer()
-                    if let feed = model.growth.feed, feed.freeSpaceCoversBaseline, case let unexplained = feed.unexplainedBytes, unexplained >= 1_000_000_000 {
-                        Text(L("\(ByteFormat.string(unexplained)) unknown", "\(ByteFormat.string(unexplained)) chưa rõ"))
-                            .font(.caption).foregroundStyle(.secondary)
+    private var abnormal: some View {
+        let rows = model.abnormalRows
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("Abnormal · \(model.growth.days) days", "Tăng bất thường · \(model.growth.days) ngày"))
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+                ForEach(rows.prefix(3)) { row in
+                    Button {
+                        model.show(row)
+                        showMain()
+                    } label: {
+                        AbnormalRowView(model: model, row: row, compact: true)
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 8).padding(.vertical, 2)
-                if visible.shown.isEmpty {
-                    Text(L("Nothing grew above the threshold.", "Không có mục nào tăng quá ngưỡng."))
-                        .font(.callout).foregroundStyle(.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 6)
-                }
-                ForEach(visible.shown.prefix(3)) { item in
-                    ChangeRow(item: item, abnormal: item.isAbnormal(at: sensitivity)) { openMain(.overview) }
-                }
-                if visible.shown.count > 3 {
-                    Button(L("+\(visible.shown.count - 3) more · see all", "+\(visible.shown.count - 3) mục khác · xem tất cả")) { openMain(.overview) }
+                if rows.count > 3 {
+                    Button(L("+\(rows.count - 3) more · see all", "+\(rows.count - 3) mục khác · xem tất cả")) { openMain(.overview) }
                         .buttonStyle(.link).font(.caption)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
                 }
             }
-            .padding(6)
-            .contentSurface(cornerRadius: 14)
         }
     }
 
@@ -151,42 +140,5 @@ struct MenuContent: View {
         openWindow(id: MainWindow.windowID)
         NSApp.activate()
         dismiss()
-    }
-}
-
-/// A change as a menu row: warning icon (with a label, not just color), title, reason, delta.
-private struct ChangeRow: View {
-    let item: GrowthFeedItem
-    let abnormal: Bool
-    let action: () -> Void
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .opacity(abnormal ? 1 : 0)
-                    .frame(width: 16)
-                    .accessibilityLabel(abnormal ? L("Abnormal", "Bất thường") : "")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(item.displayTitle).lineLimit(1).truncationMode(.middle)
-                    Text(item.reasonText ?? item.category.title).font(.caption)
-                        .foregroundStyle(abnormal ? Color.orange : .secondary)
-                }
-                Spacer(minLength: 8)
-                Text(signedBytes(item.delta)).fontWeight(abnormal ? .bold : .semibold).monospacedDigit()
-                    .foregroundStyle(abnormal ? Color.orange : .primary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .background(isHovered ? Color.primary.opacity(0.08) : abnormal ? Color.orange.opacity(0.08) : .clear,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(item.displayDetail)
-        .accessibilityElement(children: .combine)
     }
 }
