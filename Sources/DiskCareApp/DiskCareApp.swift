@@ -67,6 +67,7 @@ private struct MenuBarLabel: View {
                     openWindow(id: WelcomeView.windowID)
                     NSApp.activate()
                 }
+                MeasureDebug.start(model: model)
                 await SnapshotDebug.run(model: model) { openWindow(id: MainWindow.windowID) }
             }
             .onReceive(NotificationCenter.default.publisher(for: .showMainWindow)) { _ in
@@ -152,13 +153,15 @@ extension AppModel {
     func startOnce() {
         guard !didStart else { return }
         didStart = true
-        if settings.hasCompletedWelcome { requestNotificationPermission() }
+        // A measured copy runs under its own bundle id: no permission prompt for it.
+        if settings.hasCompletedWelcome && !MeasureDebug.isEnabled { requestNotificationPermission() }
         startSchedule()
         startSpaceMonitor()
         // Show the previous results instantly; refresh in the background only when they are stale.
         Task {
             await restoreSnapshot()
-            scanIfDue()
+            // Measurement starts scans itself so the idle state stays idle.
+            if !MeasureDebug.isEnabled { scanIfDue() }
         }
     }
 }

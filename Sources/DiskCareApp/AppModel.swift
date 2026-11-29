@@ -150,8 +150,7 @@ final class AppModel {
     }
 
     private static var snapshotURL: URL {
-        URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Library/Application Support/DiskCare/last-scan.json")
+        URL(fileURLWithPath: SupportDirectory.path).appendingPathComponent("last-scan.json")
     }
 
     func saveSnapshot() {
