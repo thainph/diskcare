@@ -453,7 +453,7 @@ final class AppModel {
         scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
         report = await WorktreeDiscovery.discover(
             homeReport, skippedPaths: scope.excludedPaths, unreadablePaths: scope.unreadableForWorktrees,
-            priority: priority, progress: progress
+            userExcluded: scope.userExcluded, squashCache: SquashMergeCache(), priority: priority, progress: progress
         )
         scanScope = scope
 

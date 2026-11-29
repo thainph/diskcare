@@ -29,8 +29,9 @@ public enum WorktreeCleanup {
         return candidates.sorted { $0.bytes > $1.bytes }
     }
 
-    /// `git worktree remove` (no `--force`) of stale worktrees that lose nothing by it: clean, unlocked,
-    /// on a branch. The branch is kept.
+    /// `git worktree remove` (no `--force`) of stale worktrees that lose nothing by it: finished branch
+    /// (merged, squash-merged, upstream gone), clean, unlocked, no ignored files beyond build folders, on a
+    /// branch (`WorktreeInfo.isRemovable`). The branch is kept. Idle-only worktrees get build cleanup only.
     public static func removalCandidates(
         _ report: ScanReport, idleDays: Int, excludedWorkspaces: Set<String> = [], now: Date = Date()
     ) -> [CleanupCandidate] {
@@ -48,8 +49,9 @@ public enum WorktreeCleanup {
         .sorted { $0.bytes > $1.bytes }
     }
 
-    /// `git worktree prune` for repositories with entries whose directory is gone. Frees no space, only
-    /// git's bookkeeping, so it is the one worktree action safe to preselect.
+    /// Forgetting worktree entries whose directory is gone, per repository. Each entry is checked again and
+    /// removed on its own (`WorktreeGit.prunableEntries`); entries on unmounted drives are never included.
+    /// Frees no space; picked by hand like everything else.
     public static func pruneCandidates(_ report: ScanReport) -> [CleanupCandidate] {
         (report.repositories ?? []).compactMap { group in
             let prunable = group.linkedWorktrees.filter(\.isPrunable)

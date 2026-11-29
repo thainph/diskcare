@@ -15,6 +15,9 @@ final class AppSettings {
     /// Scan folders from before DiskCare scanned all of home that lie outside it (other volumes):
     /// no longer scanned, listed in Settings so the change is not silent.
     private(set) var droppedScanRoots: [String]
+    /// Scan folders from before inside Desktop, Documents or Downloads: still scanned where macOS lets
+    /// DiskCare read them, otherwise listed in Settings until Full Disk Access is granted.
+    private(set) var privacyScanRoots: [String]
     var idleDays: Int {
         didSet { defaults.set(idleDays, forKey: Keys.idleDays) }
     }
@@ -82,6 +85,7 @@ final class AppSettings {
         ])
         excludedFolders = defaults.stringArray(forKey: Keys.excludedFolders) ?? []
         droppedScanRoots = defaults.stringArray(forKey: Keys.droppedScanRoots) ?? []
+        privacyScanRoots = defaults.stringArray(forKey: Keys.privacyScanRoots) ?? []
         idleDays = defaults.integer(forKey: Keys.idleDays)
         minimumArtifactMB = defaults.integer(forKey: Keys.minimumArtifactMB)
         removeMergedWorktrees = defaults.bool(forKey: Keys.removeMergedWorktrees)
@@ -99,6 +103,8 @@ final class AppSettings {
         if let legacy = defaults.stringArray(forKey: Keys.legacyRoots) {
             droppedScanRoots = HomeScanScope.rootsOutsideHome(legacy)
             defaults.set(droppedScanRoots, forKey: Keys.droppedScanRoots)
+            privacyScanRoots = HomeScanScope.rootsInPrivacyFolders(legacy)
+            defaults.set(privacyScanRoots, forKey: Keys.privacyScanRoots)
             defaults.removeObject(forKey: Keys.legacyRoots)
         }
     }
@@ -123,13 +129,14 @@ final class AppSettings {
     /// What the project scan reads: all of home minus the exclusions (checks Full Disk Access and the
     /// cache catalog, so build it once per scan).
     func scanScope() -> HomeScanScope {
-        HomeScanScope(userExcluded: excludedFolders)
+        HomeScanScope(userExcluded: excludedFolders, privacyRoots: privacyScanRoots)
     }
 
     private enum Keys {
         static let legacyRoots = "roots"
         static let excludedFolders = "excludedFolders"
         static let droppedScanRoots = "droppedScanRoots"
+        static let privacyScanRoots = "privacyScanRoots"
         static let idleDays = "idleDays"
         static let minimumArtifactMB = "minimumArtifactMB"
         static let removeMergedWorktrees = "removeMergedWorktrees"

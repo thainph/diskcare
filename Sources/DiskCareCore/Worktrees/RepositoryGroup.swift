@@ -54,11 +54,17 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
     /// `git status` lines, nil when unknown (prunable, or git inspection skipped).
     public let uncommittedChanges: Int?
     public let branchState: WorktreeBranchState
+    /// Why DiskCare leaves this checkout alone (not measured, never cleaned): in a folder the user excluded,
+    /// or gone from a volume that may just be unmounted. Nil for normal checkouts.
+    public let unavailableReason: String?
+    /// Ignored files `git worktree remove` would delete and no tool rebuilds (`.env.local`, a dev database),
+    /// read for finished, clean worktrees only; nil when not read. Any of them blocks whole-worktree removal.
+    public let ignoredUserFiles: [String]?
 
     public init(
         path: String, isMain: Bool, branch: String?, head: String?, isDetached: Bool, locked: String?, isPrunable: Bool,
         isOutsideScanRoots: Bool, totalBytes: Int64, artifactBytes: Int64, artifactCount: Int, lastActivityAt: Date?,
-        uncommittedChanges: Int?, branchState: WorktreeBranchState
+        uncommittedChanges: Int?, branchState: WorktreeBranchState, unavailableReason: String? = nil, ignoredUserFiles: [String]? = nil
     ) {
         self.path = path
         self.isMain = isMain
@@ -74,6 +80,8 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
         self.lastActivityAt = lastActivityAt
         self.uncommittedChanges = uncommittedChanges
         self.branchState = branchState
+        self.unavailableReason = unavailableReason
+        self.ignoredUserFiles = ignoredUserFiles
     }
 
     public var isDirty: Bool { (uncommittedChanges ?? 0) > 0 }
@@ -90,6 +98,7 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
     /// Stale when prunable, idle for `idleDays`, or finished (merged, squash-merged, upstream gone) and
     /// idle for `mergedGraceDays`. The main checkout is never stale.
     public func staleness(idleDays: Int, now: Date = Date()) -> WorktreeStaleness {
+        if unavailableReason != nil { return WorktreeStaleness(reasons: [], isStale: false) }
         if isPrunable { return WorktreeStaleness(reasons: [.prunable], isStale: !isMain) }
         var reasons: [WorktreeStaleReason] = []
         if let base = branchState.mergedInto { reasons.append(.merged(into: base)) }
@@ -102,11 +111,24 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
         return WorktreeStaleness(reasons: reasons, isStale: idle >= idleDays || (finished && idle >= Self.mergedGraceDays))
     }
 
-    /// `git worktree remove` without `--force` succeeds and loses nothing: clean, unlocked, on a branch
-    /// (a detached HEAD's commits would only be reachable from the removed worktree).
+    /// The branch is finished: merged, squash-merged or its upstream was deleted.
+    public var isFinished: Bool {
+        branchState.mergedInto != nil || branchState.squashMergedInto != nil || branchState.upstreamGone != nil
+    }
+
+    /// `git worktree remove` without `--force` loses nothing: the branch is finished (an idle-only worktree
+    /// gets its build folders cleaned, never removed), the worktree is clean and unlocked, it holds no ignored
+    /// file a tool cannot rebuild (git deletes those, bypassing the Trash), and it is on a branch (a detached
+    /// HEAD's commits would only be reachable from the removed worktree).
     public var isRemovable: Bool {
-        !isMain && !isPrunable && !isLocked && uncommittedChanges == 0
+        !isMain && !isPrunable && !isLocked && unavailableReason == nil && uncommittedChanges == 0 && isFinished
+            && ignoredUserFiles?.isEmpty == true
             && (!isDetached || branchState.mergedInto != nil || branchState.squashMergedInto != nil)
+    }
+
+    /// Finished and clean, but holding ignored files nobody can rebuild: shown with them, not offered for removal.
+    public var isBlockedByIgnoredFiles: Bool {
+        !isMain && isFinished && uncommittedChanges == 0 && !(ignoredUserFiles?.isEmpty ?? true)
     }
 }
 

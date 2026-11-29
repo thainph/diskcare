@@ -40,9 +40,7 @@ struct DoctorCommand: ParsableCommand {
         }
         let options = scan.options
         // Worktree groups (no branch state needed) for the worktree duplication check.
-        let report = noScan ? nil : WorktreeDiscovery.discover(
-            DiskAnalyzer.analyze(options, inspectGit: false), skippedPaths: options.excludedPaths, inspectGit: false
-        )
+        let report = noScan ? nil : scan.discoverWorktrees(DiskAnalyzer.analyze(options, inspectGit: false), inspectGit: false)
         let results = Doctor.run(DoctorContext(report: report)) + [scanFreshness()]
         if json {
             try printJSON(results)

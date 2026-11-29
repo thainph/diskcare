@@ -7,14 +7,17 @@ import Foundation
 /// are measured with an extra scan at the same priority and merged into the report (`externalPaths`).
 public enum WorktreeDiscovery {
     /// - Parameters:
-    ///   - skippedPaths: what the scan skipped inside its roots (excluded folders). Checkouts there were not
-    ///     measured, so they are, like checkouts outside the roots.
+    ///   - skippedPaths: what the scan skipped inside its roots (catalogued caches, media folders…). Checkouts
+    ///     there were not measured, so they are, like checkouts outside the roots.
     ///   - unreadablePaths: never read, not even for a worktree (privacy folders without Full Disk Access
     ///     would prompt or hang; the Trash). Defaults to `defaultUnreadablePaths`.
+    ///   - userExcluded: folders the user excluded: checkouts there are listed but never measured or cleaned.
+    ///   - squashCache: squash-merge verdicts kept between scans (saved at the end).
     ///   - inspectGit: also read branch state (merged, squash-merged, upstream gone) of linked worktrees.
     public static func discover(
-        _ report: ScanReport, skippedPaths: Set<String> = [], unreadablePaths: [String]? = nil,
-        priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil, inspectGit: Bool = true
+        _ report: ScanReport, skippedPaths: Set<String> = [], unreadablePaths: [String]? = nil, userExcluded: [String] = [],
+        squashCache: SquashMergeCache? = nil, priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil,
+        inspectGit: Bool = true
     ) -> ScanReport {
         let lists = worktreeLists(of: report)
         guard !lists.isEmpty else {
@@ -26,24 +29,23 @@ public enum WorktreeDiscovery {
 
         // Checkouts the scan did not measure (outside the roots or in a skipped folder): measure them now.
         // Each lies wholly outside what the scan read, so nothing is measured twice.
-        let skipped = Array(Set(skippedPaths.map(ScanOptions.normalize)))
-        let unreadable = (unreadablePaths ?? Self.defaultUnreadablePaths()).map(ScanOptions.normalize).filter { path in
-            // A protected folder the user scans on purpose is fine to measure in.
-            !report.roots.contains { covered($0, by: [path]) }
-        }
-        // git prints real paths (/private/var/…); the scan keeps the caller's spelling (/var/…).
-        let roots = report.roots + report.roots.map(resolve)
+        let scope = Scope(
+            roots: report.roots + report.roots.map(resolve),  // git prints real paths (/private/var/…)
+            skipped: skippedPaths.map(ScanOptions.normalize),
+            unreadable: (unreadablePaths ?? Self.defaultUnreadablePaths()).map(ScanOptions.normalize),
+            userExcluded: userExcluded.map(ScanOptions.normalize)
+        )
         let candidates = lists.values.flatMap { $0 }.filter { !$0.isBare && $0.prunable == nil }.map(\.path)
         let external = outermost(candidates.map(ScanOptions.normalize).filter { path in
-            let scanned = covered(path, by: roots) && !covered(path, by: skipped)
-            return !scanned && !covered(path, by: unreadable)
-                && !roots.contains { covered($0, by: [path]) } && path != ScanOptions.normalize(NSHomeDirectory()) && path != "/"
+            !scope.wasScanned(path) && scope.mayMeasure(path)
+                && !scope.roots.contains { covered($0, by: [path]) } && path != ScanOptions.normalize(NSHomeDirectory()) && path != "/"
                 && FileManager.default.fileExists(atPath: path)
         })
         var merged = report
         if !external.isEmpty {
             let extra = DiskAnalyzer.analyze(
-                ScanOptions(roots: external, excludedPaths: Set(skipped + unreadable), priority: priority, progress: progress),
+                ScanOptions(roots: external, excludedPaths: Set(scope.skipped + scope.unreadable + scope.userExcluded),
+                            priority: priority, progress: progress),
                 inspectGit: inspectGit
             )
             merged = ScanReport(
@@ -54,8 +56,38 @@ public enum WorktreeDiscovery {
             )
         }
         merged.externalPaths = external
-        merged.repositories = groups(lists: lists, report: merged, external: external, priority: priority, inspectGit: inspectGit)
+        merged.repositories = groups(
+            lists: lists, report: merged, external: external, scope: scope, squashCache: squashCache, priority: priority, inspectGit: inspectGit
+        )
+        squashCache?.save()
         return merged
+    }
+
+    /// What the scan read, and what may be read for a worktree. The deepest matching folder decides: an
+    /// old scan root inside ~/Documents is read although ~/Documents is skipped.
+    struct Scope {
+        let roots: [String]
+        let skipped: [String]
+        let unreadable: [String]
+        let userExcluded: [String]
+
+        func wasScanned(_ path: String) -> Bool {
+            depth(path, roots) > max(depth(path, skipped), depth(path, unreadable), depth(path, userExcluded))
+        }
+
+        /// Readable and not excluded by the user (a scan root deeper inside a protected folder lifts it).
+        func mayMeasure(_ path: String) -> Bool {
+            depth(path, userExcluded) < 0 && depth(path, unreadable) <= depth(path, roots)
+        }
+
+        func isUserExcluded(_ path: String) -> Bool { depth(path, userExcluded) > depth(path, roots) }
+
+        func isUnreadable(_ path: String) -> Bool { depth(path, unreadable) > depth(path, roots) }
+
+        /// Length of the deepest folder in `folders` containing `path`, or -1.
+        private func depth(_ path: String, _ folders: [String]) -> Int {
+            folders.filter { covered(path, by: [$0]) }.map(\.count).max() ?? -1
+        }
     }
 
     /// Never read for a worktree: the Trash, and the privacy folders macOS guards without Full Disk Access.
@@ -89,7 +121,8 @@ public enum WorktreeDiscovery {
     }
 
     static func groups(
-        lists: [String: [WorktreeListEntry]], report: ScanReport, external: [String], priority: ScanPriority, inspectGit: Bool
+        lists: [String: [WorktreeListEntry]], report: ScanReport, external: [String], scope: Scope, squashCache: SquashMergeCache?,
+        priority: ScanPriority, inspectGit: Bool
     ) -> [RepositoryGroup] {
         var workspaces = Dictionary(report.workspaces.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
         for workspace in report.workspaces where workspaces[resolve(workspace.path)] == nil {
@@ -97,15 +130,35 @@ public enum WorktreeDiscovery {
         }
         let entries = lists.sorted { $0.key < $1.key }.flatMap { main, list in list.enumerated().map { (main, $0.offset == 0, $0.element) } }
 
+        // Entries git calls prunable that are safe to forget; the others (unmounted drives) are left alone.
+        var prunable = Set<String>()
+        for main in lists.keys {
+            for entry in WorktreeGit.prunableEntries(repository: main) { prunable.insert(ScanOptions.normalize(entry.worktreePath)) }
+        }
+        func unavailable(_ path: String, _ entry: WorktreeListEntry) -> String? {
+            if scope.isUserExcluded(path) { return "excluded" }
+            if entry.prunable != nil, !prunable.contains(path) { return "unreachable" }
+            if entry.prunable == nil, scope.isUnreadable(path) { return "unreadable" }
+            return nil
+        }
+
         let states = LockedArray<WorktreeBranchState>(repeating: WorktreeBranchState(), count: entries.count)
+        let ignored = LockedArray<[String]?>(repeating: nil, count: entries.count)
         if inspectGit {
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = priority == .background ? 1 : 4
             queue.qualityOfService = priority.qualityOfService
-            for (index, entry) in entries.enumerated() where !entry.1 && entry.2.prunable == nil {
+            for (index, (_, isMain, entry)) in entries.enumerated() where !isMain && entry.prunable == nil {
+                let path = workspaces[entry.path]?.path ?? ScanOptions.normalize(entry.path)
+                guard unavailable(path, entry) == nil else { continue }
+                let clean = workspaces[entry.path]?.git?.uncommittedChanges == 0
                 queue.addOperation {
                     priority.applyToCurrentThread()
-                    states[index] = WorktreeGit.branchState(entry.2.path, branch: entry.2.branch)
+                    let state = WorktreeGit.branchState(entry.path, branch: entry.branch, squashCache: squashCache)
+                    states[index] = state
+                    // Only a finished, clean worktree can be offered for removal: read what removal would lose.
+                    let finished = state.mergedInto != nil || state.squashMergedInto != nil || state.upstreamGone != nil
+                    if finished, clean { ignored[index] = WorktreeGit.ignoredUserFiles(entry.path) }
                 }
             }
             queue.waitUntilAllOperationsAreFinished()
@@ -113,15 +166,19 @@ public enum WorktreeDiscovery {
 
         var byMain: [String: [WorktreeInfo]] = [:]
         for (index, (main, isMain, entry)) in entries.enumerated() {
-            let workspace = workspaces[entry.path]
-            let path = workspace?.path ?? ScanOptions.normalize(entry.path)
+            let path = workspaces[entry.path]?.path ?? ScanOptions.normalize(entry.path)
+            let reason = unavailable(path, entry)
+            // Never use sizes or state of a checkout the user excluded.
+            let workspace = reason == nil ? workspaces[entry.path] : nil
             byMain[main, default: []].append(WorktreeInfo(
                 path: path, isMain: isMain, branch: entry.branch ?? workspace?.git?.branch.flatMap { $0 == "HEAD" ? nil : $0 },
-                head: entry.head, isDetached: entry.isDetached, locked: entry.locked, isPrunable: entry.prunable != nil,
+                head: entry.head, isDetached: entry.isDetached, locked: entry.locked,
+                isPrunable: entry.prunable != nil && reason == nil,
                 isOutsideScanRoots: covered(path, by: external),
                 totalBytes: workspace?.totals.bytes ?? 0, artifactBytes: workspace?.artifactBytes ?? 0,
                 artifactCount: workspace?.artifactCount ?? 0, lastActivityAt: workspace?.lastActivityAt,
-                uncommittedChanges: workspace?.git?.uncommittedChanges, branchState: states[index]
+                uncommittedChanges: workspace?.git?.uncommittedChanges, branchState: states[index],
+                unavailableReason: reason, ignoredUserFiles: ignored[index]
             ))
         }
         return byMain.map { main, worktrees in
@@ -151,7 +208,8 @@ public enum WorktreeDiscovery {
                 path: w.path, isMain: w.isMain, branch: w.branch, head: w.head, isDetached: w.isDetached, locked: w.locked,
                 isPrunable: w.isPrunable, isOutsideScanRoots: w.isOutsideScanRoots, totalBytes: max(0, bytes[index]),
                 artifactBytes: max(0, artifacts[index]), artifactCount: max(0, counts[index]), lastActivityAt: w.lastActivityAt,
-                uncommittedChanges: w.uncommittedChanges, branchState: w.branchState
+                uncommittedChanges: w.uncommittedChanges, branchState: w.branchState,
+                unavailableReason: w.unavailableReason, ignoredUserFiles: w.ignoredUserFiles
             )
         }
     }
@@ -177,15 +235,16 @@ public enum WorktreeDiscovery {
 extension WorktreeDiscovery {
     /// Runs discovery on a dedicated thread at the scan's priority (blocking git and I/O stay off the pool).
     public static func discover(
-        _ report: ScanReport, skippedPaths: Set<String> = [], unreadablePaths: [String]? = nil,
-        priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil, inspectGit: Bool = true
+        _ report: ScanReport, skippedPaths: Set<String> = [], unreadablePaths: [String]? = nil, userExcluded: [String] = [],
+        squashCache: SquashMergeCache? = nil, priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil,
+        inspectGit: Bool = true
     ) async -> ScanReport {
         await withCheckedContinuation { continuation in
             Thread.detachNewThread {
                 priority.applyToCurrentThread()
                 continuation.resume(returning: discover(
-                    report, skippedPaths: skippedPaths, unreadablePaths: unreadablePaths, priority: priority, progress: progress,
-                    inspectGit: inspectGit
+                    report, skippedPaths: skippedPaths, unreadablePaths: unreadablePaths, userExcluded: userExcluded,
+                    squashCache: squashCache, priority: priority, progress: progress, inspectGit: inspectGit
                 ))
             }
         }

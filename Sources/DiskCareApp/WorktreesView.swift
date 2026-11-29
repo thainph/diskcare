@@ -209,13 +209,13 @@ private struct RepositoryCard: View {
                         .secondaryActionStyle()
                     }
                     if !removals.isEmpty {
-                        Button(L("Remove \(removals.count) clean stale worktrees", "Xoá \(removals.count) worktree cũ đã sạch")) {
+                        Button(L("Remove \(removals.count) finished worktrees", "Xoá \(removals.count) worktree đã xong")) {
                             model.reviewProjects(removals.map(\.path))
                         }
                         .controlSize(.small)
                         .secondaryActionStyle()
-                        .help(L("git worktree remove (never --force): the branch and its commits stay.",
-                                "git worktree remove (không --force): nhánh và commit được giữ."))
+                        .help(L("Merged, squash-merged or upstream gone, clean, no ignored files beyond build folders. git worktree remove (never --force): the branch and its commits stay.",
+                                "Đã merge, squash-merge hoặc mất upstream, sạch, không có file bị ignore ngoài thư mục build. git worktree remove (không --force): nhánh và commit được giữ."))
                     }
                     Spacer(minLength: 0)
                 }
@@ -300,6 +300,16 @@ private struct WorktreeRow: View {
         }
         if worktree.isDirty { chips.append((L("uncommitted changes", "có thay đổi chưa commit"), .blue)) }
         if worktree.isLocked { chips.append((L("locked", "bị khoá"), .secondary)) }
+        switch worktree.unavailableReason {
+        case "excluded": chips.append((L("excluded by you", "bạn đã loại trừ"), .secondary))
+        case "unreachable": chips.append((L("missing: drive unplugged?", "không thấy: ổ ngoài chưa cắm?"), .secondary))
+        case "unreadable": chips.append((L("needs Full Disk Access", "cần quyền Truy cập toàn bộ ổ đĩa"), .secondary))
+        default: break
+        }
+        if worktree.isBlockedByIgnoredFiles, let files = worktree.ignoredUserFiles {
+            let shown = files.prefix(2).joined(separator: ", ") + (files.count > 2 ? "…" : "")
+            chips.append((L("kept: ignored files \(shown)", "giữ lại: file bị ignore \(shown)"), .purple))
+        }
         if worktree.isOutsideScanRoots { chips.append((L("outside the home scan", "ngoài phạm vi quét"), .secondary)) }
         return chips
     }

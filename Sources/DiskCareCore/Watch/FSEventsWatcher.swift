@@ -79,6 +79,8 @@ public final class FSEventsWatcher: @unchecked Sendable {
         var seen = Set<String>()
         return normalized.filter { path in
             roots.contains { root in path != root && path.hasPrefix(root == "/" ? "/" : root + "/") }
+                // Excluding ~/Documents would silence a watched root inside it (~/Documents/Code).
+                && !roots.contains { $0.hasPrefix(path + "/") }
                 && !normalized.contains { $0 != path && path.hasPrefix($0 + "/") }
                 && seen.insert(path).inserted
         }

@@ -68,7 +68,7 @@ struct Clean: ParsableCommand {
         var report = DiskAnalyzer.analyze(options)
         let plan: [CleanupCandidate]
         if staleWorktreeArtifacts {
-            report = WorktreeDiscovery.discover(report, skippedPaths: options.excludedPaths)
+            report = scan.discoverWorktrees(report)
             plan = WorktreeCleanup.staleArtifactCandidates(report, idleDays: idleDays)
                 .filter { kinds?.contains($0.kind ?? .gitMetadata) ?? true }
         } else {

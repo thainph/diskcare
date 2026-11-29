@@ -27,6 +27,15 @@ struct ScanArguments: ParsableArguments {
     @Flag(name: .long, help: "Scan like the app's automatic scans: one thread, background QoS, throttled I/O.")
     var background = false
 
+    /// Worktree groups for a report scanned with `options`: checkouts in `--exclude` folders are listed but
+    /// never measured or cleaned; squash-merge verdicts are shared with the app's cache.
+    func discoverWorktrees(_ report: ScanReport, inspectGit: Bool = true) -> ScanReport {
+        WorktreeDiscovery.discover(
+            report, skippedPaths: options.excludedPaths, userExcluded: exclude,
+            squashCache: inspectGit ? SquashMergeCache() : nil, inspectGit: inspectGit
+        )
+    }
+
     var options: ScanOptions {
         let priority: ScanPriority = background ? .background : .userInitiated
         var options = paths.isEmpty

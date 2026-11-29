@@ -22,14 +22,19 @@ public enum DiskAnalyzer {
     ) -> ScanReport {
         let nodes = tree.nodes
         // A dotfiles repository at home would make the whole home folder one project (and `git status` walk
-        // all of it). Hidden folders directly in home hold tool installs (`~/.nvm`, `~/.pyenv`, `~/.vscode`):
-        // even when they are git checkouts they are not projects, and their `node_modules` or `dist` is the
-        // tool itself. Projects nested inside them still count (`~/.codex/worktrees/…`).
+        // all of it). Hidden folders in home hold tool installs (`~/.nvm`, `~/.pyenv`, `~/.vscode`) and the
+        // plugins tools clone (`~/.local/share/nvim/lazy/<plugin>`, `~/.oh-my-zsh/custom/plugins/…`): their
+        // `node_modules` or `dist` is the tool itself. Inside them only worktrees count as projects (agents'
+        // folders like `~/.codex/worktrees`, or any repository with linked worktrees).
         let home = ScanOptions.normalize(home)
         let toolFolders = home + "/."
-        let isToolFolder = { (path: String) in path.hasPrefix(toolFolders) && (path as NSString).deletingLastPathComponent == home }
+        let agentFolders = Self.agentWorktreeFolders.map { home + "/" + $0 }
         let isWorkspace = { (node: DirectoryNode) in
-            node.path != home && !isToolFolder(node.path) && Self.isWorkspace(node)
+            guard node.path != home, Self.isWorkspace(node) else { return false }
+            guard node.path.hasPrefix(toolFolders) else { return true }
+            return agentFolders.contains { node.path.hasPrefix($0 + "/") }
+                || (node.markers.contains(.gitFile) && GitInspector.mainRepository(ofWorktree: node.path) != nil)  // not a submodule
+                || WorktreeDiscovery.hasLinkedWorktrees(node.path)
         }
         // Nearest enclosing workspace for every node; parents come first, so one forward pass suffices.
         var workspaceOf = [Int32](repeating: -1, count: nodes.count)
@@ -105,6 +110,9 @@ public enum DiskAnalyzer {
             return workspace.artifactCount > 0 || workspace.kind == .worktree || mains.contains(workspace.path)
         }
     }
+
+    /// Hidden folders in home where coding agents keep their checkouts: repositories there are projects.
+    static let agentWorktreeFolders = [".codex/worktrees", ".claude/worktrees", ".cursor/worktrees", ".devdy", ".conductor"]
 
     private static func isWorkspace(_ node: DirectoryNode) -> Bool {
         node.artifact == nil && !node.markers.isDisjoint(with: .anyGit)

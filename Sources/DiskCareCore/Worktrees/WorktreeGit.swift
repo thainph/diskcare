@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// One entry of `git worktree list --porcelain`.
@@ -92,16 +93,23 @@ public enum WorktreeGit {
 
     /// Merged (ancestor), squash/rebase merged (same patch already on a base branch) and upstream-gone
     /// state of the worktree's HEAD. Base branches themselves report nothing.
-    public static func branchState(_ path: String, branch: String?) -> WorktreeBranchState {
+    /// - Parameter squashCache: squash-merge verdicts by (HEAD, base) commit, reused across scans.
+    public static func branchState(_ path: String, branch: String?, squashCache: SquashMergeCache? = nil) -> WorktreeBranchState {
         var state = WorktreeBranchState()
         if let branch, baseBranchNames.contains(branch) { return state }
-        let bases = existingBaseRefs(path).filter { short($0) != branch }
-        state.mergedInto = bases.first { GitInspector.run(path, ["merge-base", "--is-ancestor", "HEAD", $0]) != nil }.map(short)
+        let bases = existingBaseCommits(path).filter { short($0.ref) != branch }
+        state.mergedInto = bases.first { GitInspector.run(path, ["merge-base", "--is-ancestor", "HEAD", $0.ref]) != nil }.map { short($0.ref) }
         if let first = bases.first {
-            state.commitsAhead = GitInspector.run(path, ["rev-list", "--count", "\(first)..HEAD"]).flatMap { Int($0) }
+            state.commitsAhead = GitInspector.run(path, ["rev-list", "--count", "\(first.ref)..HEAD"]).flatMap { Int($0) }
         }
-        if state.mergedInto == nil {
-            state.squashMergedInto = bases.first { isSquashMerged(path, into: $0) }.map(short)
+        if state.mergedInto == nil, let head = GitInspector.run(path, ["rev-parse", "HEAD"]) {
+            state.squashMergedInto = bases.first { base in
+                squashCache?.verdict(head: head, base: base.commit) ?? {
+                    let merged = isSquashMerged(path, into: base.ref)
+                    squashCache?.store(merged, head: head, base: base.commit)
+                    return merged
+                }()
+            }.map { short($0.ref) }
         }
         if let branch {
             let track = GitInspector.run(path, ["for-each-ref", "--format=%(upstream:short)\t%(upstream:track)", "refs/heads/" + branch])
@@ -114,14 +122,16 @@ public enum WorktreeGit {
 
     /// Base refs that exist in the repository, in preference order, one per commit (`origin/main` and
     /// an up-to-date `main` are checked once).
-    static func existingBaseRefs(_ path: String) -> [String] {
+    static func existingBaseRefs(_ path: String) -> [String] { existingBaseCommits(path).map(\.ref) }
+
+    static func existingBaseCommits(_ path: String) -> [(ref: String, commit: String)] {
         var commits: [String: String] = [:]
         for line in (GitInspector.run(path, ["for-each-ref", "--format=%(refname) %(objectname)"] + baseRefs) ?? "").split(separator: "\n") {
             let parts = line.split(separator: " ")
             if parts.count == 2 { commits[String(parts[0])] = String(parts[1]) }
         }
         var seen = Set<String>()
-        return baseRefs.filter { ref in commits[ref].map { seen.insert($0).inserted } ?? false }
+        return baseRefs.compactMap { ref in commits[ref].flatMap { seen.insert($0).inserted ? (ref, $0) : nil } }
     }
 
     /// Whether `base` already holds HEAD's changes as other commits: every commit replayed one by one
@@ -135,10 +145,11 @@ public enum WorktreeGit {
         }
         guard let diff = GitInspector.run(path, ["diff", "--no-color", "--no-ext-diff", mergeBase, "HEAD"]), !diff.isEmpty,
               let branchID = patchIDs(path, Data((diff + "\n").utf8)).first else { return false }
+        // Bounded: a long-diverged base would otherwise stream hundreds of MB through patch-id.
         guard let log = GitInspector.run(path, [
             "log", "-p", "--no-color", "--no-ext-diff", "--no-merges", "--format=commit %H",
             "--max-count=\(squashSearchDepth)", "\(mergeBase)..\(base)",
-        ]), !log.isEmpty else { return false }
+        ], timeout: 30, maxOutputBytes: 64 << 20), !log.isEmpty else { return false }
         return patchIDs(path, Data((log + "\n").utf8)).contains(branchID)
     }
 
@@ -159,9 +170,110 @@ public enum WorktreeGit {
         runReportingError(repository, ["worktree", "remove", worktree])
     }
 
-    /// `git worktree prune`: drops administrative entries whose worktree directory is gone.
-    public static func prune(repository: String) -> String? {
-        runReportingError(repository, ["worktree", "prune"])
+    // MARK: Ignored files
+
+    /// Ignored files `git worktree remove` would delete although nobody can rebuild them (`.env.local`, a dev
+    /// database, notes): every ignored path except build folders and dependencies (`ArtifactRules`) and
+    /// Finder litter. Relative to the worktree; nil when git could not tell.
+    public static func ignoredUserFiles(_ worktree: String) -> [String]? {
+        guard let status = GitInspector.run(worktree, ["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=normal"])
+        else { return nil }
+        return status.split(separator: "\0").compactMap { entry -> String? in
+            guard entry.hasPrefix("!! ") else { return nil }
+            let relative = String(entry.dropFirst(3))
+            return isRegenerable(relative, in: worktree) ? nil : relative
+        }
+    }
+
+    static let litter: Set<String> = [".DS_Store", "Thumbs.db", ".localized"]
+
+    /// Ignored path a tool rebuilds: a regenerable artifact directory (classified like the scanner), or inside one.
+    static func isRegenerable(_ relative: String, in worktree: String) -> Bool {
+        let trimmed = relative.hasSuffix("/") ? String(relative.dropLast()) : relative
+        let components = trimmed.split(separator: "/").map(String.init)
+        guard let last = components.last else { return false }
+        if litter.contains(last) { return true }
+        var parent = worktree
+        for name in components {
+            let parentPath = parent
+            parent += "/" + name
+            let vendored = ArtifactRules.isVendored(parentPath + "/")
+            if let kind = ArtifactRules.classify(directoryName: name, parentMarkers: markers(of: parentPath), vendored: vendored),
+               kind.isRegenerable, isDirectory(parent) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    private static func markers(of directory: String) -> ProjectMarkers {
+        var markers: ProjectMarkers = []
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [] where !isDirectory(directory + "/" + name) {
+            markers.formUnion(Array(name.utf8).withUnsafeBufferPointer(ProjectMarkers.match))
+        }
+        return markers
+    }
+
+    // MARK: Prune
+
+    /// A worktree entry whose directory is gone, as git keeps it in `<repo>/.git/worktrees/<name>`.
+    public struct PrunableEntry: Sendable, Equatable {
+        /// `.git/worktrees/<name>`: what pruning removes.
+        public let adminDirectory: String
+        /// Where the worktree was.
+        public let worktreePath: String
+    }
+
+    /// Entries safe to forget one by one: the worktree directory is gone, the entry is not locked, and the
+    /// place it lived is reachable now. Entries under `/Volumes/` or on a volume that is not mounted are
+    /// never included: the worktree may be on a drive that is just unplugged.
+    public static func prunableEntries(repository: String) -> [PrunableEntry] {
+        let admin = [repository + "/.git/worktrees", repository + "/worktrees"].first { isDirectory($0) }
+        guard let admin else { return [] }
+        let repositoryDevice = device(of: repository)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: admin)) ?? []).sorted().compactMap { name in
+            let entry = admin + "/" + name
+            guard !FileManager.default.fileExists(atPath: entry + "/locked"),
+                  let gitdir = try? String(contentsOfFile: entry + "/gitdir", encoding: .utf8) else { return nil }
+            let gitFile = gitdir.trimmingCharacters(in: .whitespacesAndNewlines)
+            let worktree = (gitFile as NSString).deletingLastPathComponent
+            guard gitFile.hasPrefix("/"), !FileManager.default.fileExists(atPath: gitFile), !FileManager.default.fileExists(atPath: worktree),
+                  isOnMountedVolume(worktree, repositoryDevice: repositoryDevice) else { return nil }
+            return PrunableEntry(adminDirectory: entry, worktreePath: worktree)
+        }
+    }
+
+    /// Not under `/Volumes/`, and the nearest existing ancestor is on the repository's volume (an unmounted
+    /// drive leaves only its mount point's parent behind, on another device).
+    static func isOnMountedVolume(_ path: String, repositoryDevice: dev_t?) -> Bool {
+        let resolved = ScanOptions.normalize(path)
+        guard !resolved.hasPrefix("/Volumes/"), let repositoryDevice else { return false }
+        var ancestor = (resolved as NSString).deletingLastPathComponent
+        while !FileManager.default.fileExists(atPath: ancestor), ancestor != "/" {
+            ancestor = (ancestor as NSString).deletingLastPathComponent
+        }
+        return ancestor != "/" && device(of: ancestor) == repositoryDevice
+    }
+
+    private static func device(of path: String) -> dev_t? {
+        var info = stat()
+        return stat(path, &info) == 0 ? info.st_dev : nil
+    }
+
+    /// Forgets one entry after checking it again (`prunableEntries`); returns an error text on failure.
+    public static func prune(_ entry: PrunableEntry, repository: String) -> String? {
+        guard prunableEntries(repository: repository).contains(entry) else { return "worktree entry changed since scan" }
+        do {
+            try FileManager.default.removeItem(atPath: entry.adminDirectory)
+            return nil
+        } catch {
+            return "\(error)"
+        }
     }
 
     /// Runs a git command that changes the repository; returns git's error text on failure, nil on success.
@@ -184,5 +296,58 @@ public enum WorktreeGit {
         guard process.terminationStatus != 0 else { return nil }
         let text = String(decoding: message, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "git exited with status \(process.terminationStatus)" : text
+    }
+}
+
+/// Squash-merge verdicts by (HEAD commit, base commit): they never change, and computing one costs a
+/// `git log -p` of the base. Kept in a small JSON file between scans.
+public final class SquashMergeCache: @unchecked Sendable {
+    public static var defaultPath: String {
+        (HistoryStore.defaultPath as NSString).deletingLastPathComponent + "/squash-merge-cache.json"
+    }
+
+    /// Entries kept; older ones are dropped first.
+    static let capacity = 5_000
+
+    private let path: String?
+    private let lock = NSLock()
+    private var verdicts: [String: Bool]
+    private var order: [String]
+    private var changed = false
+
+    public init(path: String? = SquashMergeCache.defaultPath) {
+        self.path = path
+        let stored = path.flatMap { FileManager.default.contents(atPath: $0) }
+            .flatMap { try? JSONDecoder().decode([[String]].self, from: $0) } ?? []
+        order = stored.compactMap { $0.count == 2 ? $0[0] : nil }
+        verdicts = Dictionary(stored.compactMap { $0.count == 2 ? ($0[0], $0[1] == "1") : nil }, uniquingKeysWith: { $1 })
+    }
+
+    public func verdict(head: String, base: String) -> Bool? {
+        lock.withLock { verdicts[head + ":" + base] }
+    }
+
+    public func store(_ merged: Bool, head: String, base: String) {
+        lock.withLock {
+            let key = head + ":" + base
+            if verdicts.updateValue(merged, forKey: key) == nil { order.append(key) }
+            if order.count > Self.capacity {
+                for old in order.prefix(order.count - Self.capacity) { verdicts[old] = nil }
+                order.removeFirst(order.count - Self.capacity)
+            }
+            changed = true
+        }
+    }
+
+    /// Writes the file when something was added.
+    public func save() {
+        let snapshot: [[String]]? = lock.withLock {
+            guard changed else { return nil }
+            changed = false
+            return order.compactMap { key in verdicts[key].map { [key, $0 ? "1" : "0"] } }
+        }
+        guard let path, let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
     }
 }

@@ -298,7 +298,8 @@ private struct ChangesCard: View {
                                       ignore: { model.growth.acknowledge(item) })
                         Divider()
                     }
-                    UnexplainedRow(bytes: feed.freeSpaceCoversBaseline ? feed.unexplainedBytes : nil) { model.explainTheRest() }
+                    UnexplainedRow(bytes: feed.freeSpaceCoversBaseline ? feed.unexplainedBytes : nil,
+                                   excludedFolders: settings.excludedFolders.count) { model.explainTheRest() }
                 }
                 footer(visible)
             } else {
@@ -535,6 +536,8 @@ struct GrowthFeedRow: View {
 private struct UnexplainedRow: View {
     /// nil when free space is not known over the whole window: the remainder cannot be computed.
     let bytes: Int64?
+    /// Folders the user excluded from scanning: what changes there lands here.
+    var excludedFolders = 0
     let explain: () -> Void
 
     var body: some View {
@@ -544,7 +547,10 @@ private struct UnexplainedRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("Unknown source", "Không rõ nguồn")).font(.body.weight(.semibold))
                 Text(L("Free space lost that no scanned item accounts for: files outside projects and caches, system data, snapshots.",
-                       "Dung lượng trống bị mất mà không mục đã quét nào giải thích: file ngoài dự án và cache, dữ liệu hệ thống, snapshot."))
+                       "Dung lượng trống bị mất mà không mục đã quét nào giải thích: file ngoài dự án và cache, dữ liệu hệ thống, snapshot.")
+                     + (excludedFolders > 0
+                        ? L(" Includes the \(excludedFolders) folders you excluded from scanning.", " Gồm cả \(excludedFolders) thư mục bạn đã loại trừ khỏi việc quét.")
+                        : ""))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

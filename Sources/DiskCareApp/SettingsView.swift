@@ -74,6 +74,13 @@ private struct ScanScopeSection: View {
                         .controlSize(.small)
                 }
             }
+            let unreadable = fullDiskAccess ? [] : settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
+            if !unreadable.isEmpty {
+                Text(L("Not scanned until DiskCare has Full Disk Access (macOS does not let it read them): ",
+                       "Chưa được quét cho tới khi DiskCare có quyền Truy cập toàn bộ ổ đĩa (macOS không cho đọc): ")
+                     + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
             if !settings.droppedScanRoots.isEmpty {
                 Text(L("No longer scanned (outside your home folder): ", "Không còn được quét (ngoài thư mục nhà): ")
                      + settings.droppedScanRoots.joined(separator: ", "))

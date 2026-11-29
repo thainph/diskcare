@@ -622,7 +622,7 @@ struct ReviewSheet: View {
                 switch candidate.action {
                 case .removeWorktree:
                     return (L("\(name): whole worktree", "\(name): cả worktree"),
-                            L("git worktree remove · branch kept", "git worktree remove · giữ nhánh"), candidate.bytes)
+                            L("git worktree remove · branch kept · not via Trash", "git worktree remove · giữ nhánh · không qua Thùng rác"), candidate.bytes)
                 case .pruneWorktrees:
                     return (L("\(name): forget missing worktrees", "\(name): bỏ worktree đã mất thư mục"),
                             "git worktree prune", candidate.bytes)

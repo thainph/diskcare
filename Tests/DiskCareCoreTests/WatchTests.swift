@@ -147,5 +147,7 @@ private func write(_ path: String, bytes: Int) throws {
         #expect(Array(ordered.prefix(6)) == ["Library", ".Trash", "OrbStack", "Pictures", "Movies", "Music"].map { home + "/" + $0 })
         #expect(!ordered.contains(home + "/Library/Caches"), "nested in ~/Library already")
         #expect(FSEventsWatcher.exclusions(from: ["/elsewhere/x", home], under: [home]).isEmpty, "outside or equal to the root")
+        #expect(FSEventsWatcher.exclusions(from: [home + "/Documents", home + "/Library"], under: [home, home + "/Documents/Code"])
+                == [home + "/Library"], "never the parent of another watched root")
     }
 }

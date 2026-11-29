@@ -13,6 +13,13 @@ public struct HomeScanScope: Sendable, Equatable {
     public var cachePaths: [String]
     /// Desktop, Documents and Downloads are read only with Full Disk Access (no permission prompts).
     public var fullDiskAccess: Bool
+    /// Old scan folders inside Desktop/Documents/Downloads (`rootsInPrivacyFolders`). Without Full Disk Access
+    /// the user may still have allowed DiskCare into them one by one: the readable ones stay extra roots.
+    public var privacyRoots: [String]
+    /// `privacyRoots` read as extra roots (none with Full Disk Access: home covers them).
+    public let readablePrivacyRoots: [String]
+    /// `privacyRoots` macOS does not let DiskCare read: shown in Settings as not scanned.
+    public let unreadablePrivacyRoots: [String]
 
     /// Never read by the project scan (relative to home).
     public static let skippedInHome = ["Library", ".Trash", "OrbStack"]
@@ -23,17 +30,32 @@ public struct HomeScanScope: Sendable, Equatable {
     public static let privacyFolders = ["Desktop", "Documents", "Downloads"]
 
     public init(
-        home: String = NSHomeDirectory(), userExcluded: [String] = [], cachePaths: [String]? = nil, fullDiskAccess: Bool? = nil
+        home: String = NSHomeDirectory(), userExcluded: [String] = [], cachePaths: [String]? = nil, fullDiskAccess: Bool? = nil,
+        privacyRoots: [String] = [], isReadable: (String) -> Bool = HomeScanScope.isReadable
     ) {
         let home = ScanOptions.normalize(home)
         self.home = home
         self.userExcluded = userExcluded.map(ScanOptions.normalize)
         self.cachePaths = (cachePaths ?? CacheCatalog.locationPaths(home: home))
             .map(ScanOptions.normalize)
-        self.fullDiskAccess = fullDiskAccess ?? DiskExplorer.hasFullDiskAccess(home: home)
+        let fullDiskAccess = fullDiskAccess ?? DiskExplorer.hasFullDiskAccess(home: home)
+        self.fullDiskAccess = fullDiskAccess
+        let privacyRoots = Self.rootsInPrivacyFolders(privacyRoots, home: home)
+        self.privacyRoots = privacyRoots
+        let readable = fullDiskAccess ? [] : privacyRoots.filter(isReadable)
+        readablePrivacyRoots = readable
+        unreadablePrivacyRoots = fullDiskAccess ? [] : privacyRoots.filter { !readable.contains($0) }
     }
 
-    public var roots: [String] { [home] }
+    public var roots: [String] { [home] + readablePrivacyRoots }
+
+    /// Opens the folder: succeeds only where macOS lets DiskCare in (consent given earlier, or none needed).
+    public static func isReadable(_ path: String) -> Bool {
+        let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { return false }
+        close(descriptor)
+        return true
+    }
 
     /// Every path skipped with its subtree.
     public var excludedPaths: Set<String> {
@@ -57,6 +79,17 @@ public struct HomeScanScope: Sendable, Equatable {
 }
 
 extension HomeScanScope {
+    /// Migration from the old "folders to scan" setting: roots inside Desktop, Documents or Downloads, which
+    /// the home scan skips without Full Disk Access.
+    public static func rootsInPrivacyFolders(_ roots: [String], home: String = NSHomeDirectory()) -> [String] {
+        let home = ScanOptions.normalize(home)
+        let folders = privacyFolders.map { home + "/" + $0 }
+        var seen = Set<String>()
+        return roots.map(ScanOptions.normalize).filter { root in
+            folders.contains { root == $0 || root.hasPrefix($0 + "/") } && seen.insert(root).inserted
+        }
+    }
+
     /// Migration from the old "folders to scan" setting: roots inside home are covered now, so only
     /// the ones elsewhere (other volumes, `/opt/src`) are returned, to tell the user they are no longer scanned.
     public static func rootsOutsideHome(_ roots: [String], home: String = NSHomeDirectory()) -> [String] {

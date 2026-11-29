@@ -158,6 +158,37 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(try store.repositorySizes(scanID: record.id)[group.mainPath]?.worktreeCount == 3)
     }
 
+    @Test func userExcludedWorktreesAreNeitherMeasuredNorCleanable() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base + "/home/code")
+        try addWorktree(repo, at: base + "/home/private/wt", branch: "p", file: "p.txt")
+        try addWorktree(repo, at: base + "/elsewhere/wt", branch: "e", file: "e.txt")
+        try git(repo, "merge", "-q", "--no-edit", "p")
+        try write(base + "/home/private/wt/node_modules/m.js", String(repeating: "m", count: 20_000))
+        let excluded = [base + "/home/private", base + "/elsewhere"]
+        let home = DiskAnalyzer.analyze(ScanOptions(roots: [base + "/home"], excludedPaths: Set(excluded.map(scanned))))
+        let report = WorktreeDiscovery.discover(home, skippedPaths: Set(excluded.map(scanned)), unreadablePaths: [], userExcluded: excluded)
+
+        #expect(report.externalPaths == [])
+        #expect(!report.cleanupRoots.contains { $0.contains("private") || $0.contains("elsewhere") })
+        let group = try #require(report.repositories?.first)
+        #expect(group.linkedWorktrees.allSatisfy { $0.unavailableReason == "excluded" && $0.totalBytes == 0 })
+        #expect(WorktreeCleanup.staleArtifactCandidates(report, idleDays: 0).isEmpty)
+        #expect(WorktreeCleanup.removalCandidates(report, idleDays: 0).isEmpty)
+    }
+
+    @Test func deepestFolderDecidesWhatWasScanned() {
+        let scope = WorktreeDiscovery.Scope(
+            roots: ["/h", "/h/Documents/Code"], skipped: ["/h/Documents", "/h/Library"], unreadable: ["/h/Documents"], userExcluded: ["/h/code/secret"]
+        )
+        #expect(scope.wasScanned("/h/Documents/Code/app/wt"), "an old root inside a protected folder is still read")
+        #expect(!scope.wasScanned("/h/Documents/Other/wt") && !scope.mayMeasure("/h/Documents/Other/wt"))
+        #expect(!scope.wasScanned("/h/Library/x/wt") && scope.mayMeasure("/h/Library/x/wt"))
+        #expect(scope.isUserExcluded("/h/code/secret/wt") && !scope.mayMeasure("/h/code/secret/wt"))
+        #expect(scope.wasScanned("/h/code/app"))
+    }
+
     @Test func nestedWorktreesAreCountedOnce() throws {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(atPath: base) }
@@ -219,6 +250,32 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(active == WorktreeBranchState(commitsAhead: 1))
 
         #expect(WorktreeGit.branchState(repo, branch: "main") == WorktreeBranchState(), "base branches report nothing")
+        #expect(GitInspector.run(repo, ["log", "-p"]) != nil)
+        #expect(GitInspector.run(repo, ["log", "-p"], maxOutputBytes: 10) == nil, "too much output: unknown, not a partial answer")
+    }
+}
+
+@Suite struct SquashMergeCacheTests {
+    @Test func verdictsSurviveAndAreUsed() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        try addWorktree(repo, at: base + "/wt", branch: "s", file: "s.txt")
+        try git(repo, "merge", "-q", "--squash", "s")
+        try git(repo, "commit", "-qm", "squashed")
+        let file = base + "/cache.json"
+
+        let cache = SquashMergeCache(path: file)
+        #expect(WorktreeGit.branchState(base + "/wt", branch: "s", squashCache: cache).squashMergedInto == "main")
+        cache.save()
+        let head = try git(base + "/wt", "rev-parse", "HEAD").trimmingCharacters(in: .whitespacesAndNewlines)
+        let main = try git(repo, "rev-parse", "main").trimmingCharacters(in: .whitespacesAndNewlines)
+        let reloaded = SquashMergeCache(path: file)
+        #expect(reloaded.verdict(head: head, base: main) == true)
+
+        // A cached verdict is trusted without running git log -p again.
+        reloaded.store(false, head: head, base: main)
+        #expect(WorktreeGit.branchState(base + "/wt", branch: "s", squashCache: reloaded).squashMergedInto == nil)
     }
 }
 
@@ -226,11 +283,12 @@ private func analyze(_ roots: [String]) -> ScanReport {
     private let now = Date(timeIntervalSince1970: 2_000_000_000)
 
     private func worktree(idle: Int, state: WorktreeBranchState = WorktreeBranchState(), dirty: Int = 0, detached: Bool = false,
-                          locked: String? = nil) -> WorktreeInfo {
+                          locked: String? = nil, ignored: [String]? = []) -> WorktreeInfo {
         WorktreeInfo(
             path: "/r/wt", isMain: false, branch: detached ? nil : "f", head: "abc", isDetached: detached, locked: locked, isPrunable: false,
             isOutsideScanRoots: false, totalBytes: 2 * GB, artifactBytes: GB, artifactCount: 1,
-            lastActivityAt: now.addingTimeInterval(-Double(idle) * day), uncommittedChanges: dirty, branchState: state
+            lastActivityAt: now.addingTimeInterval(-Double(idle) * day), uncommittedChanges: dirty, branchState: state,
+            ignoredUserFiles: ignored
         )
     }
 
@@ -246,11 +304,27 @@ private func analyze(_ roots: [String]) -> ScanReport {
     }
 
     @Test func removableOnlyWhenNothingIsLost() {
-        #expect(worktree(idle: 40).isRemovable)
-        #expect(!worktree(idle: 40, dirty: 2).isRemovable)
-        #expect(!worktree(idle: 40, locked: "").isRemovable)
-        #expect(!worktree(idle: 40, detached: true).isRemovable, "commits only reachable from a detached HEAD")
-        #expect(worktree(idle: 40, state: WorktreeBranchState(mergedInto: "main"), detached: true).isRemovable)
+        let merged = WorktreeBranchState(mergedInto: "main")
+        #expect(worktree(idle: 40, state: merged).isRemovable)
+        #expect(worktree(idle: 40, state: WorktreeBranchState(upstreamGone: "origin/f")).isRemovable)
+        #expect(!worktree(idle: 400).isRemovable, "idle only: build folders are cleaned, the worktree stays")
+        #expect(!worktree(idle: 40, state: merged, dirty: 2).isRemovable)
+        #expect(!worktree(idle: 40, state: merged, locked: "").isRemovable)
+        #expect(!worktree(idle: 40, state: WorktreeBranchState(upstreamGone: "origin/f"), detached: true).isRemovable,
+                "commits only reachable from a detached HEAD")
+        #expect(worktree(idle: 40, state: merged, detached: true).isRemovable)
+        #expect(!worktree(idle: 40, state: merged, ignored: nil).isRemovable, "ignored files not read")
+        let secrets = worktree(idle: 40, state: merged, ignored: [".env.local", "data/"])
+        #expect(!secrets.isRemovable && secrets.isBlockedByIgnoredFiles)
+    }
+
+    @Test func unavailableWorktreesAreNeverStale() {
+        let excluded = WorktreeInfo(
+            path: "/r/wt", isMain: false, branch: "f", head: nil, isDetached: false, locked: nil, isPrunable: false,
+            isOutsideScanRoots: false, totalBytes: 0, artifactBytes: 0, artifactCount: 0, lastActivityAt: nil,
+            uncommittedChanges: nil, branchState: WorktreeBranchState(mergedInto: "main"), unavailableReason: "excluded"
+        )
+        #expect(!excluded.staleness(idleDays: 0, now: now).isStale && !excluded.isRemovable)
     }
 }
 
@@ -267,6 +341,9 @@ private func analyze(_ roots: [String]) -> ScanReport {
         }
         try write(base + "/projects/wt-dirty/uncommitted.txt", "wip\n")
         try write(base + "/projects/repo/node_modules/m.js", "main\n")
+        // Finished branches can be removed; `dirty` stays unmerged.
+        try git(repo, "merge", "-q", "--no-edit", "clean")
+        try git(repo, "merge", "-q", "--no-edit", "out")
 
         let report = analyze([base + "/projects"])
         // idleDays 0: every linked worktree counts as stale.
@@ -290,6 +367,76 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(FileManager.default.fileExists(atPath: base + "/projects/wt-dirty/uncommitted.txt"))
         #expect(!FileManager.default.fileExists(atPath: base + "/projects/wt-dirty/node_modules"))
         #expect(try git(repo, "branch", "--list", "out").contains("out"))
+    }
+
+    @Test func ignoredUserFilesBlockWorktreeRemoval() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        try write(repo + "/.gitignore", "node_modules/\n.env.local\ndata/\n.DS_Store\n")
+        try git(repo, "commit", "-qam", "ignore more")
+        try addWorktree(repo, at: base + "/wt-env", branch: "env", file: "e.txt")
+        try addWorktree(repo, at: base + "/wt-build", branch: "build", file: "b.txt")
+        try git(repo, "merge", "-q", "--no-edit", "env")
+        try git(repo, "merge", "-q", "--no-edit", "build")
+        for name in ["wt-env", "wt-build"] { try write("\(base)/\(name)/node_modules/x/i.js", "x") }
+        try write(base + "/wt-build/.DS_Store", "")
+        try write(base + "/wt-env/.env.local", "SECRET=1\n")
+        try write(base + "/wt-env/data/dev.sqlite", "db")
+
+        #expect(WorktreeGit.ignoredUserFiles(base + "/wt-build") == [], "build folders and Finder litter only")
+        #expect(Set(WorktreeGit.ignoredUserFiles(base + "/wt-env") ?? []) == [".env.local", "data/"])
+
+        let report = analyze([base])
+        let group = try #require(report.repositories?.first)
+        let env = try #require(group.worktrees.first { $0.path.hasSuffix("wt-env") })
+        #expect(env.isBlockedByIgnoredFiles && !env.isRemovable)
+        #expect(WorktreeCleanup.removalCandidates(report, idleDays: 0).map(\.path) == [scanned(base + "/wt-build")])
+        #expect(CleanupPlanner.manualCandidates(report)[scanned(base + "/wt-env")]?.contains { $0.action == .removeWorktree } != true)
+
+        // Even when asked directly, the cleaner re-checks and refuses.
+        let forced = CleanupCandidate(action: .removeWorktree, path: scanned(base + "/wt-env"), kind: nil, bytes: 0, hardlinkedBytes: 0,
+                                      idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
+        let outcome = Cleaner.execute([forced], roots: report.cleanupRoots, mode: .delete, log: DeletionLog(path: base + "/log")).first
+        #expect(outcome?.succeeded == false && outcome?.error?.contains(".env.local") == true)
+        #expect(FileManager.default.fileExists(atPath: base + "/wt-env/.env.local"))
+    }
+
+    @Test func idleUnmergedWorktreeIsNeverRemovedByTheCleaner() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        try addWorktree(repo, at: base + "/wt", branch: "wip", file: "w.txt")
+        let candidate = CleanupCandidate(action: .removeWorktree, path: scanned(base + "/wt"), kind: nil, bytes: 0, hardlinkedBytes: 0,
+                                         idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
+        let outcome = Cleaner.execute([candidate], roots: [base], mode: .delete, log: DeletionLog(path: base + "/log")).first
+        #expect(outcome?.succeeded == false)
+        #expect(FileManager.default.fileExists(atPath: base + "/wt/w.txt"))
+    }
+
+    @Test func pruneLeavesWorktreesOnUnmountedVolumesAlone() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        try addWorktree(repo, at: base + "/wt-gone", branch: "gone", file: "g.txt")
+        try addWorktree(repo, at: base + "/wt-drive", branch: "drive", file: "d.txt")
+        try addWorktree(repo, at: base + "/wt-locked", branch: "locked", file: "l.txt")
+        try git(repo, "worktree", "lock", base + "/wt-locked")
+        for name in ["wt-gone", "wt-drive", "wt-locked"] { try FileManager.default.removeItem(atPath: base + "/" + name) }
+        // As if wt-drive lived on an external drive that is unplugged now.
+        try "/Volumes/DiskCareTestDrive/wt-drive/.git\n".write(toFile: repo + "/.git/worktrees/wt-drive/gitdir", atomically: true, encoding: .utf8)
+
+        #expect(WorktreeGit.prunableEntries(repository: repo).map { ScanOptions.normalize($0.worktreePath) } == [scanned(base + "/wt-gone")])
+        let report = analyze([base])
+        let group = try #require(report.repositories?.first)
+        #expect(group.worktrees.first { $0.path.contains("wt-drive") }?.unavailableReason == "unreachable")
+        #expect(group.worktrees.first { $0.path.contains("wt-drive") }?.isPrunable == false)
+
+        let outcomes = Cleaner.execute(WorktreeCleanup.pruneCandidates(report), roots: [base], mode: .delete, log: DeletionLog(path: base + "/log"))
+        #expect(outcomes.count == 1 && outcomes[0].succeeded)
+        #expect(FileManager.default.fileExists(atPath: repo + "/.git/worktrees/wt-drive"), "kept for when the drive is back")
+        #expect(FileManager.default.fileExists(atPath: repo + "/.git/worktrees/wt-locked"))
+        #expect(!FileManager.default.fileExists(atPath: repo + "/.git/worktrees/wt-gone"))
     }
 
     @Test func pruneDropsEntriesOfMissingDirectories() throws {

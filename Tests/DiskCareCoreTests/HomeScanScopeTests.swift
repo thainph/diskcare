@@ -62,6 +62,35 @@ import Testing
         #expect(!withoutAccess.artifacts.contains { $0.path.hasPrefix(home + "/Downloads/") }, "no permission prompt without Full Disk Access")
     }
 
+    @Test func pluginRepositoriesInToolFoldersAreNotProjects() throws {
+        let home = makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        for plugin in [".local/share/nvim/lazy/telescope", ".oh-my-zsh/custom/plugins/zsh-x", ".vim/plugged/coc"] {
+            try write("\(home)/\(plugin)/.git/HEAD")
+            try write("\(home)/\(plugin)/package.json")
+            try write("\(home)/\(plugin)/node_modules/dep/index.js", bytes: 20_000)
+        }
+        // A submodule plugin (`.git` file into the parent's modules): not a worktree either.
+        try fm.createDirectory(atPath: home + "/.vim/pack/start/fzf", withIntermediateDirectories: true)
+        try "gitdir: \(home)/.vim/.git/modules/fzf\n".write(toFile: home + "/.vim/pack/start/fzf/.git", atomically: true, encoding: .utf8)
+        try write(home + "/.vim/pack/start/fzf/package.json")
+        try write(home + "/.vim/pack/start/fzf/node_modules/d/i.js", bytes: 20_000)
+        // An agent's worktree folder: a real project.
+        try write(home + "/.codex/worktrees/abc/app/.git/HEAD")
+        try write(home + "/.codex/worktrees/abc/app/package.json")
+        try write(home + "/.codex/worktrees/abc/app/node_modules/dep/index.js", bytes: 20_000)
+        // A linked worktree anywhere in a tool folder: also a project.
+        try fm.createDirectory(atPath: home + "/.agents/wt", withIntermediateDirectories: true)
+        try "gitdir: \(home)/Workspace/repo/.git/worktrees/wt\n".write(toFile: home + "/.agents/wt/.git", atomically: true, encoding: .utf8)
+        try write(home + "/.agents/wt/package.json")
+        try write(home + "/.agents/wt/node_modules/dep/index.js", bytes: 20_000)
+
+        let tree = FileSystemScanner.scan(HomeScanScope(home: home, cachePaths: [], fullDiskAccess: true).scanOptions())
+        let report = DiskAnalyzer.report(from: tree, inspectGit: false, home: home)
+        #expect(Set(report.workspaces.map(\.path)) == [home + "/.codex/worktrees/abc/app", home + "/.agents/wt"])
+        #expect(Set(report.artifacts.map(\.path)) == [home + "/.codex/worktrees/abc/app/node_modules", home + "/.agents/wt/node_modules"])
+    }
+
     @Test func dotfilesRepositoryAtHomeIsNotAProject() throws {
         let home = makeHome()
         defer { try? fm.removeItem(atPath: home) }
@@ -84,6 +113,19 @@ import Testing
             workspace("/h/wt/feature", .worktree, artifacts: 0, main: "/h/lib"),
         ]
         #expect(DiskAnalyzer.gitCandidates(workspaces) == [1, 2, 3])
+    }
+
+    @Test func oldRootsInPrivacyFoldersStayWhereReadable() {
+        let home = "/Users/me"
+        let old = ["/Users/me/Workspace", "/Users/me/Documents/Code", "/Users/me/Desktop/demo", "/Volumes/X"]
+        #expect(HomeScanScope.rootsInPrivacyFolders(old, home: home) == ["/Users/me/Documents/Code", "/Users/me/Desktop/demo"])
+        let scope = HomeScanScope(home: home, cachePaths: [], fullDiskAccess: false, privacyRoots: old,
+                                  isReadable: { $0.hasSuffix("/Code") })
+        #expect(scope.roots == [home, "/Users/me/Documents/Code"])
+        #expect(scope.unreadablePrivacyRoots == ["/Users/me/Desktop/demo"])
+        #expect(scope.excludedPaths.contains(home + "/Documents"), "the rest of Documents stays skipped")
+        let granted = HomeScanScope(home: home, cachePaths: [], fullDiskAccess: true, privacyRoots: old, isReadable: { _ in true })
+        #expect(granted.roots == [home] && granted.unreadablePrivacyRoots.isEmpty, "home covers them with Full Disk Access")
     }
 
     @Test func migrationKeepsOnlyRootsOutsideHome() {

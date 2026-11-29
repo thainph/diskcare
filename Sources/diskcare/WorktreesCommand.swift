@@ -26,7 +26,7 @@ struct Worktrees: ParsableCommand {
 
     func run() throws {
         let options = scan.options
-        let report = WorktreeDiscovery.discover(DiskAnalyzer.analyze(options), skippedPaths: options.excludedPaths)
+        let report = scan.discoverWorktrees(DiskAnalyzer.analyze(options))
         let groups = report.repositories ?? []
         let now = Date()
         if json {
@@ -60,6 +60,11 @@ struct Worktrees: ParsableCommand {
                     if worktree.isMain { state.insert("main", at: 0) }
                     if worktree.isDirty { state.append("dirty") }
                     if worktree.isLocked { state.append("locked") }
+                    if let reason = worktree.unavailableReason { state.append(reason) }
+                    if worktree.isBlockedByIgnoredFiles, let files = worktree.ignoredUserFiles {
+                        state.append("keeps ignored " + files.prefix(2).joined(separator: " ") + (files.count > 2 ? "…" : ""))
+                    }
+                    if staleness.isStale, worktree.isRemovable { state.append("removable") }
                     if staleness.isStale { state.insert("STALE", at: 0) }
                     return [
                         worktree.isPrunable ? "-" : ByteFormat.string(worktree.totalBytes),

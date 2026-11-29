@@ -210,39 +210,42 @@ public enum Cleaner {
     }()
 
     private static func removeWorktree(_ candidate: CleanupCandidate, guardrail: DeletionGuard) -> CleanupOutcome {
-        if let problem = guardrail.approveRemoval(candidate.path).problem {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: problem)
-        }
-        guard let repository = candidate.mainRepositoryPath else {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: "main repository unknown")
-        }
+        func fail(_ error: String) -> CleanupOutcome { CleanupOutcome(candidate: candidate, succeeded: false, error: error) }
+        if let problem = guardrail.approveRemoval(candidate.path).problem { return fail(problem) }
+        guard let repository = candidate.mainRepositoryPath else { return fail("main repository unknown") }
         // Re-check right before removal: no --force, so git itself refuses dirty, untracked or locked content.
-        // The branch keeps its commits; a detached HEAD must already be merged, or they would be lost.
-        guard let git = GitInspector.inspect(candidate.path), git.uncommittedChanges == 0 else {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: "worktree changed since scan")
+        guard let git = GitInspector.inspect(candidate.path), git.uncommittedChanges == 0 else { return fail("worktree changed since scan") }
+        // Only finished branches: the branch keeps its commits, an idle one may still be wanted as a checkout.
+        let state = WorktreeGit.branchState(candidate.path, branch: git.branch == "HEAD" ? nil : git.branch)
+        guard state.mergedInto != nil || state.squashMergedInto != nil || state.upstreamGone != nil else {
+            return fail("branch is not merged and its upstream still exists")
         }
-        if git.branch == "HEAD", git.mergedInto == nil,
-           WorktreeGit.branchState(candidate.path, branch: nil).squashMergedInto == nil {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: "detached HEAD with unmerged commits")
+        if git.branch == "HEAD", state.mergedInto == nil, state.squashMergedInto == nil {
+            return fail("detached HEAD with unmerged commits")
         }
-        if let error = WorktreeGit.remove(candidate.path, repository: repository) {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: error)
+        // git deletes ignored files with the worktree, bypassing the Trash: only build folders may go.
+        guard let ignored = WorktreeGit.ignoredUserFiles(candidate.path) else { return fail("could not list ignored files") }
+        if !ignored.isEmpty {
+            let shown = ignored.prefix(3).joined(separator: ", ") + (ignored.count > 3 ? " and \(ignored.count - 3) more" : "")
+            return fail("holds ignored files git would delete: \(shown)")
         }
+        if let error = WorktreeGit.remove(candidate.path, repository: repository) { return fail(error) }
         return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
     }
 
-    /// `git worktree prune` only drops bookkeeping of worktrees whose directory is gone; re-checked first.
+    /// Forgets the repository's worktree entries whose directory is gone, one by one, after checking each
+    /// again (never entries on a volume that may just be unmounted). Not `git worktree prune`: that would
+    /// also drop worktrees on an unplugged drive.
     private static func pruneWorktrees(_ candidate: CleanupCandidate) -> CleanupOutcome {
         guard let repository = candidate.mainRepositoryPath else {
             return CleanupOutcome(candidate: candidate, succeeded: false, error: "main repository unknown")
         }
-        guard let entries = WorktreeGit.list(repository), entries.contains(where: { $0.prunable != nil }) else {
+        let entries = WorktreeGit.prunableEntries(repository: repository)
+        guard !entries.isEmpty else {
             return CleanupOutcome(candidate: candidate, succeeded: false, error: "nothing to prune any more")
         }
-        if let error = WorktreeGit.prune(repository: repository) {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: error)
-        }
-        return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
+        let errors = entries.compactMap { WorktreeGit.prune($0, repository: repository) }
+        return CleanupOutcome(candidate: candidate, succeeded: errors.isEmpty, error: errors.first)
     }
 
     /// Free space on the volume containing `path`, as `df` reports it. Use this to measure what a
