@@ -170,7 +170,7 @@ private struct ChangeRow: View {
                     .frame(width: 16)
                     .accessibilityLabel(abnormal ? L("Abnormal", "Bất thường") : "")
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title).lineLimit(1).truncationMode(.middle)
+                    Text(item.displayTitle).lineLimit(1).truncationMode(.middle)
                     Text(item.reasonText ?? item.category.title).font(.caption)
                         .foregroundStyle(abnormal ? Color.orange : .secondary)
                 }
@@ -186,7 +186,7 @@ private struct ChangeRow: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help(item.detail)
+        .help(item.displayDetail)
         .accessibilityElement(children: .combine)
     }
 }

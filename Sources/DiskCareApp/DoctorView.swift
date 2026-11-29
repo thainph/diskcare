@@ -165,6 +165,10 @@ struct DoctorView: View {
     var showsHeader = true
     /// nil = no inner scroll view (the host page scrolls).
     var listMaxHeight: CGFloat? = 260
+    /// Check to mark (and let the host scroll to, rows carry their check id).
+    var highlightedCheck: String?
+    /// Called once results are on screen, so the host can scroll to `highlightedCheck`.
+    var onResultsShown: (() -> Void)?
     /// Opens the cleanup review for build folders of these kinds; returns how many were selected.
     var onCleanArtifacts: ((Set<ArtifactKind>, Int) -> Int)?
     @State private var model = DoctorModel()
@@ -200,6 +204,10 @@ struct DoctorView: View {
                         if result.id != sortedResults.first?.id { Divider() }
                         CheckRow(result: result, runningActionID: model.runningActionID, isBusy: model.isRunning) { perform($0, for: result) }
                             .padding(.vertical, 12)
+                            .padding(.horizontal, result.id == highlightedCheck ? 8 : 0)
+                            .background(result.id == highlightedCheck ? Color.accentColor.opacity(0.1) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .id(result.id)
                     }
                 }
                 if let listMaxHeight {
@@ -210,6 +218,8 @@ struct DoctorView: View {
             }
         }
         .task(id: report?.scannedAt) { model.refreshIfNeeded(report: report, caches: caches) }
+        .onChange(of: model.results.count) { onResultsShown?() }
+        .onAppear { if !model.results.isEmpty { onResultsShown?() } }
         .confirmationDialog(
             L("Edit \(model.pendingChange?.change.path.abbreviatingHome ?? "config")?",
               "Sửa \(model.pendingChange?.change.path.abbreviatingHome ?? "cấu hình")?"),

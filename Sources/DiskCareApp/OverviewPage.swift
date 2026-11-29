@@ -285,7 +285,7 @@ private struct ChangesCard: View {
                 }
             }
             if let feed = model.growth.feed, let visible = model.growth.visible(at: sensitivity) {
-                ReconciliationStrip(feed: feed, visible: visible, sensitivity: sensitivity)
+                ReconciliationStrip(feed: feed, sensitivity: sensitivity)
                 VStack(spacing: 0) {
                     ForEach(visible.shown) { item in
                         GrowthFeedRow(item: item, sensitivity: sensitivity, perform: { model.perform(item) },
@@ -372,7 +372,6 @@ extension GrowthSensitivity {
 /// Free-space drop = growth with a known source + growth without one. Green: nothing is hidden.
 private struct ReconciliationStrip: View {
     let feed: GrowthFeed
-    let visible: GrowthFeed.Visible
     let sensitivity: GrowthSensitivity
 
     var body: some View {
@@ -393,18 +392,20 @@ private struct ReconciliationStrip: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// `drop = grown − shrunk + unknown`, or why it does not add up exactly.
     private var balance: String {
-        let drop = feed.freeSpaceDrop, known = visible.explainedBytes, unknown = feed.unexplainedBytes
+        let drop = feed.freeSpaceDrop, grown = feed.grownBytes, shrunk = feed.shrunkBytes, unknown = feed.unexplainedBytes
+        let shrank = shrunk > 0 ? L(" − \(ByteFormat.string(shrunk)) shrank or cleaned", " − \(ByteFormat.string(shrunk)) nhỏ đi hoặc đã dọn") : ""
         if drop <= 0 {
-            return L("Free space grew \(ByteFormat.string(-drop)). Growth of \(signedBytes(known)) was offset by cleanups or shrinking items.",
-                     "Trống tăng \(ByteFormat.string(-drop)). Mức tăng \(signedBytes(known)) đã được bù bởi dọn dẹp hoặc mục nhỏ đi.")
+            return L("Free space grew \(ByteFormat.string(-drop)): items grew \(signedBytes(grown))\(shrank).",
+                     "Trống tăng \(ByteFormat.string(-drop)): các mục tăng \(signedBytes(grown))\(shrank).")
         }
-        if known > drop {
-            return L("Fully reconciled: items grew \(signedBytes(known)); free space fell only \(ByteFormat.string(drop)) because other items shrank or were cleaned.",
-                     "Đối soát đủ: các mục tăng \(signedBytes(known)); trống chỉ giảm \(ByteFormat.string(drop)) vì có mục nhỏ đi hoặc đã dọn.")
+        if grown - shrunk > drop {
+            return L("Items grew \(signedBytes(grown))\(shrank); free space fell only \(ByteFormat.string(drop)) because sources are measured at different times.",
+                     "Các mục tăng \(signedBytes(grown))\(shrank); trống chỉ giảm \(ByteFormat.string(drop)) vì các nguồn được đo vào thời điểm khác nhau.")
         }
-        return L("Fully reconciled: free space fell \(ByteFormat.string(drop)) = \(ByteFormat.string(known)) with a known source + \(ByteFormat.string(unknown)) unknown",
-                 "Đối soát đủ: trống giảm \(ByteFormat.string(drop)) = \(ByteFormat.string(known)) đã rõ nguồn + \(ByteFormat.string(unknown)) chưa rõ")
+        return L("Fully reconciled: free space fell \(ByteFormat.string(drop)) = \(ByteFormat.string(grown)) grew\(shrank) + \(ByteFormat.string(unknown)) unknown",
+                 "Đối soát đủ: trống giảm \(ByteFormat.string(drop)) = \(ByteFormat.string(grown)) tăng\(shrank) + \(ByteFormat.string(unknown)) chưa rõ")
     }
 }
 
@@ -422,13 +423,14 @@ struct GrowthFeedRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(item.title).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(item.displayTitle).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .italic(item.isRemainder)
                     Badge(text: item.category.title, color: item.category.color)
                 }
-                Text("\(item.detail) · \(item.changeText)")
+                Text("\(item.displayDetail) · \(item.changeText)")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     .lineLimit(1).truncationMode(.middle)
-                    .help(item.path ?? item.detail)
+                    .help(item.path ?? item.displayDetail)
                 if let reason = item.reasonText {
                     Text(reason).font(.caption.weight(abnormal ? .semibold : .regular))
                         .foregroundStyle(abnormal ? Color.orange : .secondary)
@@ -447,13 +449,13 @@ struct GrowthFeedRow: View {
             Button(item.actionTitle, action: perform)
                 .controlSize(.small)
                 .secondaryActionStyle()
-                .accessibilityHint(item.title)
+                .accessibilityHint(item.displayTitle)
             if let ignore {
                 Button(L("Ignore", "Bỏ qua"), action: ignore)
                     .controlSize(.small)
                     .buttonStyle(.borderless)
                     .help(L("Hide until it grows further", "Ẩn cho tới khi tăng thêm"))
-                    .accessibilityHint(item.title)
+                    .accessibilityHint(item.displayTitle)
             }
         }
         .padding(.vertical, 9)

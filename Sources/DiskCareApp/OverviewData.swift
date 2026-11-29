@@ -127,6 +127,30 @@ extension GrowthCategory {
 }
 
 extension GrowthFeedItem {
+    /// The rest of a source's change that no single object accounts for ("other:docker").
+    var isRemainder: Bool { id.hasPrefix("other:") }
+
+    /// Title in the interface language; remainder rows are named by the app, other titles come from disk.
+    var displayTitle: String {
+        switch id {
+        case "other:projects": L("Other files in project folders", "File khác trong thư mục dự án")
+        case "other:docker": L("Other Docker data", "Dữ liệu Docker khác")
+        case "other:app-data": L("Other app data", "Dữ liệu ứng dụng khác")
+        case "other:home": L("Elsewhere in your home folder", "Nơi khác trong thư mục nhà")
+        case let id where id.hasPrefix("other:"): L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác")
+        default: title
+        }
+    }
+
+    var displayDetail: String {
+        switch id {
+        case "other:docker": L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
+        case "other:app-data": L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
+        case "other:home": L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
+        default: detail
+        }
+    }
+
     /// "New", "4× faster than usual", "Grew 6 GB in 1h"; nil for ordinary growth.
     var reasonText: String? {
         switch reason {
@@ -300,7 +324,7 @@ extension AppModel {
             }
             opening = L("The disk is filling up.", "Ổ đang đầy dần.")
         }
-        let growers = topGrowers.map { "\($0.title) (\(signedBytes($0.delta)))" }
+        let growers = topGrowers.map { "\($0.displayTitle) (\(signedBytes($0.delta)))" }
         guard !growers.isEmpty else { return opening }
         let list = growers.joined(separator: L(" and ", " và "))
         let days = growth.feed?.days ?? growth.days
@@ -323,7 +347,7 @@ extension AppModel {
             rows.append(CleanupSuggestion(
                 id: "docker-build-cache", title: L("Docker build cache", "Docker build cache"),
                 detail: L("Re-created on the next build", "Tạo lại ở lần build sau"), tier: .safe, bytes: dockerBuildCacheBytes,
-                dockerBuildCache: true, growthIDs: ["docker:build-cache", "docker:total"]
+                dockerBuildCache: true, growthIDs: ["docker:build-cache"]
             ))
         }
         if let report = dockerReport, dockerImagesBytes > 0 {
@@ -331,7 +355,7 @@ extension AppModel {
                 id: "docker-images", title: L("\(report.unusedImages.count) unused Docker images", "\(report.unusedImages.count) image Docker không dùng"),
                 detail: L("No container uses them · pulled again when needed", "Không container nào dùng · tải lại khi cần"),
                 tier: .redownload, bytes: dockerImagesBytes, dockerImages: true,
-                growthIDs: Set(report.unusedImages.map { "docker:image:\($0.id)" }).union(["docker:total"])
+                growthIDs: Set(report.unusedImages.map { "docker:image:\($0.id)" }).union(["docker:images", "docker:containers"])
             ))
         }
         rows += projectSuggestions + regenerableCacheSuggestions
@@ -442,7 +466,7 @@ extension AppModel {
         switch item.action {
         case .clean: clean(item)
         case .reveal: reveal(item)
-        case .prevent: showDetails(.prevention)
+        case .prevent(let checkID): showPrevention(checkID)
         case .explain: explainTheRest()
         }
     }
@@ -458,19 +482,19 @@ extension AppModel {
                 let ids = entry.isCleanable ? [entry.id] : entry.recommendedItems.filter(\.isCleanable).map(\.id)
                 if !ids.isEmpty { return review(cacheIDs: ids, projectPaths: []) }
             }
-            showDetails(.all, search: item.title)
-        case "docker":
-            let buildCache = name.hasPrefix("build-cache") || name == "total"
-            let images = !name.hasPrefix("build-cache")
-            if (buildCache && dockerBuildCacheBytes > 0) || (images && dockerImagesBytes > 0) {
-                review(cacheIDs: [], projectPaths: [], dockerBuildCache: buildCache && dockerBuildCacheBytes > 0,
-                       dockerImages: images && dockerImagesBytes > 0)
-            } else {
-                cleanupFilter = .docker
-                showDetails(.all)
-            }
+            showDetails(.all, search: item.displayTitle)
+        case "docker" where name == "build-cache" && dockerBuildCacheBytes > 0:
+            review(cacheIDs: [], projectPaths: [], dockerBuildCache: true)
+        case "docker" where (name.hasPrefix("image") || name == "containers") && dockerImagesBytes > 0:
+            review(cacheIDs: [], projectPaths: [], dockerImages: true)
+        case "docker", "other" where name == "docker":
+            // Volumes need a backup decision; shared layers are freed with the images using them.
+            cleanupFilter = .docker
+            showDetails(.all)
+        case "other":
+            showDetails(.all, search: "")
         default:
-            showDetails(.all, search: item.path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? item.title)
+            showDetails(.all, search: item.path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? item.displayTitle)
         }
     }
 

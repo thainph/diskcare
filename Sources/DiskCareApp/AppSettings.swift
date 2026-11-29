@@ -46,9 +46,14 @@ final class AppSettings {
     }
     /// How small a change the Overview "What changed" list, the abnormal mark and live alerts report.
     var growthSensitivity: GrowthSensitivity {
-        didSet { defaults.set(growthSensitivity.rawValue, forKey: Keys.growthSensitivity) }
+        didSet {
+            defaults.set(growthSensitivity.rawValue, forKey: Keys.growthSensitivity)
+            didChangeGrowthSensitivity?(growthSensitivity)
+        }
     }
-    /// One notification a day at 9:00 summarising what grew. TODO(integration): schedule it.
+    /// Lets the live watcher follow the sensitivity (its thresholds are fixed at start).
+    @ObservationIgnored var didChangeGrowthSensitivity: ((GrowthSensitivity) -> Void)?
+    /// One notification a day around 9:00 summarising what grew (`AppModel.postDailySummaryIfDue`).
     var dailyGrowthSummary: Bool {
         didSet { defaults.set(dailyGrowthSummary, forKey: Keys.dailyGrowthSummary) }
     }

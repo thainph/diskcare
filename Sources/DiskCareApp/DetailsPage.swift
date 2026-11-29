@@ -88,12 +88,27 @@ private struct PreventionTab: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        Page {
-            Card(title: L("Checks", "Các mục kiểm tra"), systemImage: "stethoscope") {
-                DoctorView(report: model.report, caches: model.caches.report, showsHeader: false, listMaxHeight: nil) { kinds, days in
-                    model.reviewArtifacts(kinds: kinds, minimumIdleDays: days)
+        // Own scroll view (not `Page`) so a growth row's "Prevent" can scroll to its check.
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Card(title: L("Checks", "Các mục kiểm tra"), systemImage: "stethoscope") {
+                        DoctorView(report: model.report, caches: model.caches.report, showsHeader: false, listMaxHeight: nil,
+                                   highlightedCheck: model.preventionHighlight,
+                                   onResultsShown: { scroll(proxy) }) { kinds, days in
+                            model.reviewArtifacts(kinds: kinds, minimumIdleDays: days)
+                        }
+                    }
                 }
+                .padding(Metrics.pagePadding)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .onChange(of: model.preventionHighlight) { scroll(proxy) }
         }
+    }
+
+    private func scroll(_ proxy: ScrollViewProxy) {
+        guard let id = model.preventionHighlight else { return }
+        withAnimation { proxy.scrollTo(id, anchor: .center) }
     }
 }

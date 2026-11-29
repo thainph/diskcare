@@ -8,72 +8,77 @@ import UserNotifications
 @MainActor
 @Observable
 final class GrowthModel {
-    struct LiveAlert: Identifiable {
-        let id = UUID()
-        let alert: GrowthWatcher.Alert
-        let date: Date
-    }
-
     let days: Int
     /// Days of periodic free-space samples kept for the History chart.
     let historyDays: Int
     private(set) var report: GrowthReport?
     /// Periodic free-space samples of the last `historyDays`, oldest first.
     private(set) var freeHistory: [FreeSample] = []
-    private(set) var liveAlerts: [LiveAlert] = []
     private(set) var errorMessage: String?
-    /// Everything that grew over `days`, reconciled with free space; nil before two scans can be compared.
+    /// Everything that changed over `days`, reconciled with free space; nil until history has been read.
     private(set) var feed: GrowthFeed?
-    /// Feed item id → its size when the user chose "Ignore".
-    private(set) var acknowledged: [String: Int64] = GrowthFeedAdapter.loadAcknowledgements()
-    /// Display name and folder of a cache entry id, for feed rows.
-    @ObservationIgnored var cacheInfo: @MainActor (String) -> (title: String, path: String?)? = { _ in nil }
-    @ObservationIgnored private var artifactGrowth: [GrowthEntry] = []
-    @ObservationIgnored private var cacheGrowth: [GrowthSource] = []
+    /// Feed item id → its size when the user chose "Ignore" (kept in the history store).
+    private(set) var acknowledged: [String: Int64] = [:]
+    /// What the feed builder needs from the rest of the app: the latest cache scan (titles, folders,
+    /// cleanability) and the Prevention checks already satisfied.
+    @ObservationIgnored var feedInputs: @MainActor () async -> (caches: CacheReport?, satisfiedChecks: Set<String>) = { (nil, []) }
+    /// Live alerts and their minimum growth follow this; changing it restarts the watcher.
+    var sensitivity: GrowthSensitivity = .default {
+        didSet {
+            guard sensitivity != oldValue, let watched else { return }
+            stopWatching()
+            startWatching(watched.report, excludedPaths: watched.excludedPaths)
+        }
+    }
 
     @ObservationIgnored private let store: HistoryStore?
     @ObservationIgnored private var watcher: GrowthWatcher?
-    @ObservationIgnored private let configuration: GrowthWatcher.Configuration
+    @ObservationIgnored private var watched: (report: ScanReport, excludedPaths: Set<String>)?
+    /// Drops results of feed builds overtaken by a newer one.
+    @ObservationIgnored private var feedGeneration = 0
+    /// Acknowledgements from before they moved into the history store (temporary adapter).
+    private static let legacyAcknowledgementsKey = "growthAcknowledgements"
 
-    init(
-        store: HistoryStore? = try? HistoryStore(),
-        days: Int = 7,
-        historyDays: Int = 30,
-        configuration: GrowthWatcher.Configuration = GrowthWatcher.Configuration()
-    ) {
+    init(store: HistoryStore? = try? HistoryStore(), days: Int = 7, historyDays: Int = 30) {
         self.store = store
         self.days = days
         self.historyDays = historyDays
-        self.configuration = configuration
         if store == nil { errorMessage = L("History database unavailable", "Không mở được cơ sở dữ liệu lịch sử") }
+        migrateAcknowledgements()
+        acknowledged = (try? store?.acknowledgements()) ?? [:]
         reload()
     }
 
     /// Call after every completed scan: records it, refreshes the growth list and
     /// (re)starts live watching of the scanned roots.
     func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = []) {
-        guard let store else { return }
-        Task {
-            do {
-                try await Task.detached(priority: .utility) {
-                    _ = try store.record(report: report, freeBytes: freeBytes, dockerBytes: dockerBytes)
-                }.value
-            } catch {
-                errorMessage = L("Could not record scan: \(error)", "Không ghi được lần quét: \(error)")
-            }
-            reload()
-        }
+        record(L("scan", "lần quét")) { _ = try $0.record(report: report, freeBytes: freeBytes, dockerBytes: dockerBytes) }
         startWatching(report, excludedPaths: excludedPaths)
     }
 
-    /// Records cache entry sizes after a cache scan (history for growth alerts).
+    /// Records cache entry and per-app data sizes after a cache scan.
     func didScanCaches(_ report: CacheReport) {
+        record(L("cache sizes", "dung lượng cache")) { _ = try $0.record(caches: report) }
+    }
+
+    /// Records Docker object sizes after a Docker scan.
+    func didScanDocker(_ report: DockerReport) {
+        record("Docker") { try $0.record(docker: report) }
+    }
+
+    /// Records the folders a completed exploration found (cancelled ones are skipped by the store).
+    func didExplain(_ explanation: DiskExplanation) {
+        record(L("exploration", "lần phân tích")) { try $0.record(explanation: explanation) }
+    }
+
+    /// Writes to the store off the main thread, then reloads history and the feed.
+    private func record(_ what: String, _ write: @escaping @Sendable (HistoryStore) throws -> Void) {
         guard let store else { return }
         Task {
             do {
-                try await Task.detached(priority: .utility) { _ = try store.record(caches: report) }.value
+                try await Task.detached(priority: .utility) { try write(store) }.value
             } catch {
-                errorMessage = L("Could not record cache sizes: \(error)", "Không ghi được dung lượng cache: \(error)")
+                errorMessage = L("Could not record \(what): \(error)", "Không ghi được \(what): \(error)")
             }
             reload()
         }
@@ -113,37 +118,30 @@ final class GrowthModel {
             do {
                 let loaded = try await Task.detached(priority: .utility) {
                     let now = Date()
-                    let report = try GrowthAnalyzer.analyze(store, days: days, now: now)
-                    let artifacts = try report.latest.flatMap { latest in
-                        try report.baseline.map { try store.growth(from: $0, to: latest, minimumBytes: 1) }
-                    } ?? []
                     return (
-                        report: report,
-                        history: try store.freeSamples(since: now.addingTimeInterval(-Double(historyDays) * 86_400)),
-                        artifacts: artifacts,
-                        caches: try store.cacheGrowth(since: now.addingTimeInterval(-Double(days) * 86_400), minimumBytes: 1)
+                        report: try GrowthAnalyzer.analyze(store, days: days, now: now),
+                        history: try store.freeSamples(since: now.addingTimeInterval(-Double(historyDays) * 86_400))
                     )
                 }.value
                 report = loaded.report
                 freeHistory = loaded.history
-                artifactGrowth = loaded.artifacts
-                cacheGrowth = loaded.caches
-                rebuildFeed()
             } catch {
                 errorMessage = L("Could not read history: \(error)", "Không đọc được lịch sử: \(error)")
             }
+            rebuildFeed()
         }
     }
 
     /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
     func startWatching(_ report: ScanReport, excludedPaths: Set<String> = []) {
+        watched = (report, excludedPaths)
         if let watcher, watcher.roots == report.roots {
             watcher.update(report: report)
             return
         }
         stopWatching()
         let watcher = GrowthWatcher(
-            report: report, configuration: configuration, excludedPaths: excludedPaths, history: store
+            report: report, configuration: GrowthWatcher.Configuration(sensitivity: sensitivity), excludedPaths: excludedPaths, history: store
         ) { [weak self] alert in
             Task { @MainActor in self?.handle(alert) }
         }
@@ -155,22 +153,17 @@ final class GrowthModel {
         watcher = nil
     }
 
-    func dismissAlerts() {
-        liveAlerts.removeAll()
-        rebuildFeed()
-    }
-
     // MARK: Feed
 
     /// Hides an item until it grows by the sensitivity's list minimum again.
     func acknowledge(_ item: GrowthFeedItem) {
         acknowledged[item.id] = item.bytesNow
-        GrowthFeedAdapter.saveAcknowledgements(acknowledged)
+        try? store?.acknowledge(id: item.id, bytes: item.bytesNow)
     }
 
     func clearAcknowledgements() {
         acknowledged.removeAll()
-        GrowthFeedAdapter.saveAcknowledgements(acknowledged)
+        try? store?.clearAcknowledgements()
     }
 
     /// Rows to show at a sensitivity, with ignored items left out.
@@ -183,18 +176,41 @@ final class GrowthModel {
         visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0
     }
 
-    /// Recomputes the feed from the latest history (also after a new cache scan or live alert).
+    /// Rebuilds the feed from history off the main thread (after every recording and live alert).
+    /// The sensitivity only filters it (`visible(at:)`), so changing it needs no rebuild.
     func rebuildFeed() {
-        feed = GrowthFeedAdapter.feed(
-            report: report, artifacts: artifactGrowth, caches: cacheGrowth, freeHistory: freeHistory,
-            liveAlerts: liveAlerts.map(\.alert), days: days, cacheInfo: cacheInfo
-        )
+        guard let store else { return }
+        feedGeneration += 1
+        let generation = feedGeneration, days = days
+        Task {
+            let inputs = await feedInputs()
+            do {
+                let feed = try await Task.detached(priority: .utility) {
+                    try GrowthFeedBuilder.build(store, days: days, cacheReport: inputs.caches, satisfiedChecks: inputs.satisfiedChecks)
+                }.value
+                if generation == feedGeneration { self.feed = feed }
+            } catch {
+                errorMessage = L("Could not build the growth list: \(error)", "Không dựng được danh sách biến động: \(error)")
+            }
+        }
+    }
+
+    /// Moves "Ignore" choices kept in UserDefaults by the temporary adapter into the store, once.
+    private func migrateAcknowledgements() {
+        let defaults = UserDefaults.standard
+        guard let store, let legacy = defaults.dictionary(forKey: Self.legacyAcknowledgementsKey) else { return }
+        for (id, value) in legacy {
+            if let bytes = (value as? NSNumber)?.int64Value { try? store.acknowledge(id: id, bytes: bytes) }
+        }
+        defaults.removeObject(forKey: Self.legacyAcknowledgementsKey)
     }
 
     private func handle(_ alert: GrowthWatcher.Alert) {
-        liveAlerts.insert(LiveAlert(alert: alert, date: Date()), at: 0)
-        if liveAlerts.count > 5 { liveAlerts.removeLast(liveAlerts.count - 5) }
-        rebuildFeed()
+        guard let store else { return }
+        Task {
+            try? await Task.detached(priority: .utility) { try store.recordAlert(alert) }.value
+            rebuildFeed()
+        }
 
         let content = UNMutableNotificationContent()
         content.title = alert.localizedTitle

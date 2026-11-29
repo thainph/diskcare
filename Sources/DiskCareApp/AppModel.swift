@@ -42,6 +42,8 @@ final class AppModel {
     var growingOnly = false
     /// Tab shown in Details.
     var detailsTab: DetailsTab = .all
+    /// Prevention check to scroll to and highlight (from a growth row's "Prevent").
+    var preventionHighlight: String?
     /// Docker parts picked for the review sheet: build cache (safe) and unused images, stopped
     /// containers and anonymous volumes (re-downloaded when needed).
     var selectedDockerBuildCache = false
@@ -92,9 +94,12 @@ final class AppModel {
     init(settings: AppSettings) {
         self.settings = settings
         refreshFreeSpace()
-        growth.cacheInfo = { [weak self] id in
-            self?.caches.report?.entry(id: id).map { ($0.title, $0.paths.first) }
+        growth.sensitivity = settings.growthSensitivity
+        growth.feedInputs = { [weak self] in
+            guard let self else { return (nil, []) }
+            return (caches.report, await satisfiedChecks())
         }
+        settings.didChangeGrowthSensitivity = { [weak self] in self?.growth.sensitivity = $0 }
         // Persist the FSEvents position so changes made while the app is closed are replayed next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.growth.stopWatching() }
@@ -240,12 +245,19 @@ final class AppModel {
 
     /// Opens Details on a tab, optionally searching All items for one thing.
     func showDetails(_ tab: DetailsTab, search: String? = nil) {
+        if tab != .prevention { preventionHighlight = nil }
         detailsTab = tab
         if let search {
             cleanupFilter = .all
             cleanupSearch = search
         }
         selectedSection = .details
+    }
+
+    /// Details › Prevention, scrolled to the check that stops this growth.
+    func showPrevention(_ checkID: String?) {
+        preventionHighlight = checkID
+        showDetails(.prevention)
     }
 
     /// Details › The rest, exploring the home folder right away.
@@ -419,6 +431,7 @@ final class AppModel {
         scanStatus = ScanStatus(step: roots.count + 1, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
         self.dockerReport = dockerReport
+        growth.didScanDocker(dockerReport)
         lastScanAt = Date()
         refreshFreeSpace()
         if let report {
@@ -467,7 +480,25 @@ final class AppModel {
         guard let space else { return }
         forecast = await growth.record(FreeSample(date: Date(), space: space))
         evaluateSpaceAlerts()
+        postDailySummaryIfDue()
         await exploreIfUnexplained(space)
+    }
+
+    // MARK: Growth feed
+
+    @ObservationIgnored private var satisfiedChecksCache: (key: [Date?], ids: Set<String>)?
+
+    /// Prevention checks already passing, so their growth rows offer Clean instead. Re-evaluated
+    /// once per scan (some checks shell out).
+    private func satisfiedChecks() async -> Set<String> {
+        let key = [report?.scannedAt, caches.report?.scannedAt]
+        if let cached = satisfiedChecksCache, cached.key == key { return cached.ids }
+        let report = report, cacheReport = caches.report
+        let ids = await Task.detached(priority: .utility) {
+            Set(Doctor.run(DoctorContext(report: report, cacheReport: cacheReport)).filter { $0.status == .ok }.map(\.id))
+        }.value
+        satisfiedChecksCache = (key, ids)
+        return ids
     }
 
     // MARK: Explain
@@ -488,6 +519,7 @@ final class AppModel {
             cachePaths: caches.report?.entries.flatMap(\.paths) ?? [], known: known, priority: priority
         )
         let result = await explain.run(options)
+        if let result { growth.didExplain(result) }
         if let available = result?.volume?.availableBytes {
             saveExploreBaseline(ExploreTrigger(availableBytes: available, knownBytes: knownBytes))
         }
