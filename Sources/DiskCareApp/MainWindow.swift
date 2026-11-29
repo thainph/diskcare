@@ -145,6 +145,22 @@ extension EnvironmentValues {
     @Entry var isPageVisible = true
 }
 
+/// Reads a page's inputs from the model only while the page is shown. A hidden page keeps the values it
+/// read last, so a report replaced during a scan does not re-render pages nobody sees; it reads them
+/// again when shown. `content` must use the value, not read the same state from the model.
+struct ShownValue<Value, Content: View>: View {
+    let read: @MainActor () -> Value
+    @ViewBuilder let content: (Value) -> Content
+    @Environment(\.isPageVisible) private var isVisible
+    @State private var frozen: Value?
+
+    var body: some View {
+        let value = (isVisible ? nil : frozen) ?? read()
+        content(value)
+            .onChange(of: isVisible) { _, shown in frozen = shown ? nil : read() }
+    }
+}
+
 /// What the bottom of the window shows: cleanup progress, the last cleanup's result, or the page's selection.
 private struct BottomBar: View {
     let model: AppModel
@@ -264,26 +280,43 @@ struct MonitoringStatus: View {
     private var isOn: Bool { !launchAtLogin.needsAttention }
 }
 
-/// Shared page scaffold: a title row, then scrolling content with consistent padding.
+/// Shared page scaffold: the section's title and size, then scrolling content with consistent padding.
 struct Page<Content: View>: View {
-    let title: String
-    var subtitle: String?
+    let model: AppModel
+    let section: MainSection
+    /// After the size: "6 repos with worktrees · 166 worktrees, 29 stale".
+    var detail: String?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
-                    if let subtitle {
-                        Text(subtitle).foregroundStyle(.secondary).monospacedDigit()
-                    }
+                    Text(section.title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                    SectionSize(model: model, section: section, detail: detail)
                 }
                 content()
             }
             .padding(Metrics.pagePadding)
             .frame(maxWidth: 1120, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// The section's size as in the breakdown bar. Its own view: the size follows every report and free
+/// space, and the page body should not.
+private struct SectionSize: View {
+    let model: AppModel
+    let section: MainSection
+    let detail: String?
+
+    var body: some View {
+        ShownValue(read: { model.size(of: section) }) { bytes in
+            let text = ([bytes.map(ByteFormat.string)] + [detail]).compactMap { $0 }.joined(separator: " · ")
+            if !text.isEmpty {
+                Text(text).foregroundStyle(.secondary).monospacedDigit()
+            }
         }
     }
 }

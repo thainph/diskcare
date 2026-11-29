@@ -173,6 +173,24 @@ struct StatusBanner: View {
 }
 
 extension DockerReport {
+    /// Docker build cache: rebuilt on the next build, so it counts as safe.
+    var buildCacheBytes: Int64 { available ? buildCache.reclaimableBytes : 0 }
+
+    /// Unused images and stopped containers: pulled or recreated when needed.
+    var imagesBytes: Int64 {
+        guard available else { return 0 }
+        return unusedImages.reduce(0) { $0 + $1.uniqueBytes } + stoppedContainers.reduce(0) { $0 + $1.bytes }
+    }
+
+    /// "3 unused Docker images + 2 stopped containers": the same words on the Docker page and in the review.
+    var imagesTitle: String { Self.imagesTitle(images: unusedImages.count, containers: stoppedContainers.count) }
+
+    static func imagesTitle(images: Int, containers: Int) -> String {
+        let imageText = L("\(images) unused images", "\(images) image không dùng")
+        guard containers > 0 else { return imageText }
+        return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
+    }
+
     /// Space freed without any data risk: unused images, build cache, stopped containers, anonymous volumes.
     var safeReclaimableBytes: Int64 {
         guard available else { return 0 }

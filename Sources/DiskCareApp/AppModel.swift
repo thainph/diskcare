@@ -174,21 +174,9 @@ final class AppModel {
     }
 
     /// Docker build cache: rebuilt on the next build, so it counts as safe.
-    var dockerBuildCacheBytes: Int64 { dockerReport.map { $0.available ? $0.buildCache.reclaimableBytes : 0 } ?? 0 }
-
-    /// Unused images and stopped containers: pulled or recreated when needed.
-    var dockerImagesBytes: Int64 {
-        guard let report = dockerReport, report.available else { return 0 }
-        return report.unusedImages.reduce(0) { $0 + $1.uniqueBytes } + report.stoppedContainers.reduce(0) { $0 + $1.bytes }
-    }
-
-    /// "3 unused Docker images + 2 stopped containers": the same words on the Docker page and in the review.
-    var dockerImagesTitle: String {
-        let images = dockerReport?.unusedImages.count ?? 0, containers = dockerReport?.stoppedContainers.count ?? 0
-        let imageText = L("\(images) unused images", "\(images) image không dùng")
-        guard containers > 0 else { return imageText }
-        return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
-    }
+    var dockerBuildCacheBytes: Int64 { dockerReport?.buildCacheBytes ?? 0 }
+    var dockerImagesBytes: Int64 { dockerReport?.imagesBytes ?? 0 }
+    var dockerImagesTitle: String { dockerReport?.imagesTitle ?? DockerReport.imagesTitle(images: 0, containers: 0) }
 
     /// What "Quick clean" cleans: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }

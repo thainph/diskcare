@@ -12,10 +12,13 @@ struct ProjectsPage: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        let projects = model.projects
+        ShownValue(read: { model.projects }) { content(projects: $0) }
+    }
+
+    private func content(projects: ProjectsSnapshot) -> some View {
         let expanded = model.expandedRepositories
-        ScrollViewReader { proxy in
-            Page(title: MainSection.projects.title, subtitle: summary(projects)) {
+        return ScrollViewReader { proxy in
+            Page(model: model, section: .projects, detail: summary(projects)) {
                 SelectStaleButtons(model: model, staleCount: projects.staleWorktreeCount, idleBuilds: projects.idleBuildPaths)
                 ForEach(model.pageHints(.projects), id: \.checkID) { hint in
                     PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
@@ -59,17 +62,16 @@ struct ProjectsPage: View {
         }
     }
 
-    /// "67.3 GB · 6 repos with worktrees · 166 worktrees, 29 stale".
-    private func summary(_ projects: ProjectsSnapshot) -> String {
+    /// "6 repos with worktrees · 166 worktrees, 29 stale" (after the size); nil without worktrees.
+    private func summary(_ projects: ProjectsSnapshot) -> String? {
         var parts: [String] = []
-        if let bytes = model.size(of: .projects) { parts.append(ByteFormat.string(bytes)) }
         let groups = projects.repositories
         if !groups.isEmpty {
             parts.append(L("\(groups.count) repos with worktrees", "\(groups.count) repo có worktree"))
             parts.append(L("\(projects.linkedWorktrees.count) worktrees, \(projects.staleWorktreeCount) stale",
                            "\(projects.linkedWorktrees.count) worktree, \(projects.staleWorktreeCount) cũ"))
         }
-        return parts.joined(separator: " · ")
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func scroll(_ proxy: ScrollViewProxy) {
