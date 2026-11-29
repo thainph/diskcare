@@ -23,7 +23,7 @@ safe to remove, and warns you before the disk is full.
 | **Overview** | Free space, a breakdown of the disk, and how much can be freed per source — largest first. |
 | **Project build files** | Detects regenerable folders (`node_modules`, `.terraform`, `target`, `.venv`, `.next`, `dist`, `Pods`, Gradle, DerivedData…) and groups them by project. Uses git to judge activity: last commit/checkout, uncommitted changes, branch merged into `main`/`develop`. Can remove clean, merged worktrees with `git worktree remove` (branch kept). |
 | **Developer caches** | ~45 known locations: pnpm/npm/yarn/uv/pip/Homebrew/Go/Cargo/CocoaPods/SwiftPM, Playwright & Puppeteer browsers (keeps the newest version), Xcode DerivedData and device support, IDE caches. Runs each tool's own cleanup (`brew cleanup`, `pnpm store prune`, `uv cache clean`…) when installed. Local AI models and other user data are shown but never cleaned. |
-| **Docker** | Reads the Engine API socket (OrbStack, Docker Desktop). Safe removals (unused images, build cache, stopped containers, anonymous volumes) are separated from named volumes that may hold databases — those are archived to `~/DiskCareBackups` first and can be restored. |
+| **Docker** | Reads the Engine API socket (OrbStack, Docker Desktop). Safe removals (unused images, build cache, stopped containers, anonymous volumes) are separated from named volumes that may hold databases — those are never preselected and are deleted directly, without a backup: the review warns that their data is gone for good. |
 | **Growth** | Every scan is recorded (SQLite). See what grew this week, and get a notification when a build folder balloons — an FSEvents watcher re-measures only the folders that changed. |
 | **Prevention** | Checks tool settings that stop waste from coming back — Terraform `plugin_cache_dir`, sccache for Cargo (a shared `target-dir` is measured and flagged instead: it never goes stale), pnpm migration, Docker build-cache GC — with one-click fixes that show the diff and back up the file first. Every location a fix configures is also measured under Caches. |
 | **CLI** | Everything above is scriptable with `diskcare`. Destructive commands are dry runs unless `--apply`. |
@@ -73,8 +73,8 @@ diskcare caches clean --all-safe --apply
 
 diskcare docker                                    # Docker usage report
 diskcare docker clean --images --build-cache --apply
-diskcare docker clean --project myapp --apply      # named volumes: backed up first
-diskcare docker restore ~/DiskCareBackups/docker-volumes/<archive>.tar.gz
+diskcare docker clean --project myapp --apply      # named volumes: deleted for good, no backup
+diskcare docker restore ~/DiskCareBackups/docker-volumes/<archive>.tar.gz   # only archives from older versions
 
 diskcare history --days 7                          # free-space trend, top growth
 diskcare watch ~/Workspace                         # live growth events (FSEvents)
@@ -90,20 +90,23 @@ Add `--json` to `scan`, `clean`, `caches`, `docker`, `history` and `doctor` for 
   require a matching project file next to them, and nothing inside `third_party/` is touched.
 - Every path is re-validated right before deletion (still a real directory, inside a scanned root).
 - Worktrees are removed with `git worktree remove` (never `--force`), only when clean and merged.
-- Docker named volumes are archived and verified before deletion; anything in use is skipped.
+- Docker named volumes are deleted directly (no backup, no undo): they are never preselected, each one gets
+  a red warning in the review, and any volume a container still uses (even a stopped one) is skipped.
 - Config fixes back up the original file next to it (`<file>.diskcare-backup-<timestamp>`).
 - Optional *Move to Trash* mode instead of deleting.
 
 ## Data & privacy
 
-DiskCare runs fully locally: no telemetry, no network calls of its own (Docker volume backups ask
-your local Docker daemon to pull `alpine` once). Files it writes:
+DiskCare runs fully locally: no telemetry, no network calls of its own (restoring an old Docker volume
+archive asks your local Docker daemon to pull `alpine` once). Files it writes:
 
 | Path | Purpose |
 |---|---|
 | `~/Library/Application Support/DiskCare/history.sqlite` | scan history for growth reports |
 | `~/Library/Application Support/DiskCare/last-scan.json` | last results, shown instantly at launch |
-| `~/DiskCareBackups/docker-volumes/` | Docker volume archives |
+
+Older versions also archived Docker volumes to `~/DiskCareBackups/docker-volumes/` before deleting them.
+DiskCare no longer writes there; `diskcare docker restore` still reads those archives.
 
 ## How sizes are measured
 

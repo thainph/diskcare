@@ -5,7 +5,6 @@ public enum DockerBackupError: Error, Sendable, CustomStringConvertible {
     case invalidName(String)
     case helperFailed(status: Int, output: String)
     case archiveMissing(String)
-    case archiveCorrupt(path: String, detail: String)
     case pullFailed(String)
 
     public var description: String {
@@ -14,7 +13,6 @@ public enum DockerBackupError: Error, Sendable, CustomStringConvertible {
         case .invalidName(let name): "invalid volume name: \(name)"
         case .helperFailed(let status, let output): "helper container exited with \(status)\(output.isEmpty ? "" : ": \(output)")"
         case .archiveMissing(let path): "archive not written: \(path.abbreviatingHome)"
-        case .archiveCorrupt(let path, let detail): "archive \(path.abbreviatingHome) is not readable: \(detail)"
         case .pullFailed(let detail): "cannot pull helper image: \(detail)"
         }
     }
@@ -29,9 +27,11 @@ public struct DockerVolumeBackupInfo: Sendable, Codable {
     public let archivedAt: Date
 }
 
-/// Exports and imports named volumes as `.tar.gz` files using a short-lived helper container.
+/// Restores volume archives (`.tar.gz`) that older DiskCare versions wrote to ~/DiskCareBackups before
+/// deleting a named volume, using a short-lived helper container. DiskCare no longer writes backups:
+/// volumes are deleted directly.
 ///
-/// The daemon (OrbStack, Docker Desktop) must be able to bind-mount `directory` from the host;
+/// The daemon (OrbStack, Docker Desktop) must be able to bind-mount the archive's folder from the host;
 /// both share the home folder by default.
 public struct DockerVolumeBackup: Sendable {
     public let transport: any DockerTransport
@@ -39,8 +39,6 @@ public struct DockerVolumeBackup: Sendable {
     public var helperImage = "alpine:latest"
     /// Upper bound for one tar run (large volumes take a while).
     public var helperTimeout: TimeInterval = 3_600
-    /// Checks a finished archive; defaults to a full `tar -tzf` read so truncated files are caught.
-    public var verifyArchive: @Sendable (URL) throws -> Void = DockerVolumeBackup.listArchive
 
     public static var defaultDirectory: URL {
         URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("DiskCareBackups/docker-volumes", isDirectory: true)
@@ -52,44 +50,6 @@ public struct DockerVolumeBackup: Sendable {
     }
 
     static let helperLabel = "dev.diskcare.helper"
-
-    // MARK: Backup
-
-    /// Writes `<directory>/<volume>-<yyyyMMdd-HHmmss>.tar.gz` (+ `.json` metadata) and returns the archive URL.
-    public func backup(volume name: String, now: Date = Date()) throws -> URL {
-        try Self.validate(name)
-        guard let volume = try transport.callIfExists(DockerRequest(.get, "/volumes/\(name)"), as: VolumeInspectResponse.self) else {
-            throw DockerBackupError.volumeNotFound(name)
-        }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-
-        let fileName = "\(name)-\(Self.timestamp(now)).tar.gz"
-        let archive = directory.appendingPathComponent(fileName)
-        let partial = directory.appendingPathComponent(".\(fileName).partial")
-        try? FileManager.default.removeItem(at: partial)
-        defer { try? FileManager.default.removeItem(at: partial) }
-
-        try runHelper(
-            purpose: "backup",
-            command: ["tar", "czf", "/backup/\(partial.lastPathComponent)", "-C", "/volume", "."],
-            mounts: [
-                Self.volumeMount(name, target: "/volume", readOnly: true),
-                Self.bindMount(directory.path, target: "/backup", readOnly: false),
-            ]
-        )
-        guard FileManager.default.fileExists(atPath: partial.path) else { throw DockerBackupError.archiveMissing(partial.path) }
-        try verifyArchive(partial)
-        try FileManager.default.moveItem(at: partial, to: archive)
-
-        let info = DockerVolumeBackupInfo(
-            volume: name, driver: volume.Driver, labels: volume.Labels ?? [:], createdAt: volume.CreatedAt, archivedAt: now
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        try? encoder.encode(info).write(to: Self.metadataURL(for: archive))
-        return archive
-    }
 
     // MARK: Restore
 
@@ -234,31 +194,6 @@ public struct DockerVolumeBackup: Sendable {
         guard let first = name.unicodeScalars.first, CharacterSet.alphanumerics.contains(first), first.isASCII,
               name.unicodeScalars.allSatisfy(allowed.contains) else {
             throw DockerBackupError.invalidName(name)
-        }
-    }
-
-    static func timestamp(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        return formatter.string(from: date)
-    }
-
-    /// Reads the whole archive with the system `tar`, so a truncated or corrupt gzip stream fails here.
-    @Sendable public static func listArchive(_ url: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = ["-tzf", url.path]
-        let errors = Pipe()
-        process.standardError = errors
-        process.standardOutput = FileHandle.nullDevice
-        try process.run()
-        let message = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw DockerBackupError.archiveCorrupt(
-                path: url.path, detail: String(decoding: message, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            )
         }
     }
 }

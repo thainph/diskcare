@@ -92,21 +92,19 @@ final class FakeDockerTransport: DockerTransport {
         #expect(plan.items.filter { $0.action == .removeImage }.map(\.target) == ["sha256:bbbbbbbbbbbbbbbb", "sha256:cccccccccccccccc"])
         #expect(plan.items[1].estimatedBytes == 400)
         #expect(plan.items[3].estimatedBytes == 3_000)
-        #expect(plan.items.allSatisfy { !$0.backup })
     }
 
-    @Test func plansVolumesWithBackupForNamedOnly() throws {
+    @Test func plansVolumesForDirectDeletion() throws {
         let hex = String(repeating: "0f", count: 32)
         let selection = DockerCleanupSelection(volumes: ["loose", "live", "missing"], projects: ["shop", "ghost"], anonymousVolumes: true)
         let plan = DockerCleanupPlanner.plan(try report(), selection: selection)
         #expect(plan.items.map(\.target) == ["loose", "shop_pgdata", hex])
-        #expect(plan.items.map(\.backup) == [true, true, false])
         #expect(plan.items.map(\.isAnonymousVolume) == [false, false, true])
         // In-use and unknown volumes are reported, never planned.
         #expect(plan.skipped.keys.sorted() == ["live", "missing", "project ghost"])
-
-        let unsafe = DockerCleanupPlanner.plan(try report(), selection: DockerCleanupSelection(projects: ["shop"], skipBackup: true))
-        #expect(unsafe.items.map(\.backup) == [false])
+        // Named volumes are deleted directly: the plan frees their full size.
+        #expect(plan.items.allSatisfy { $0.action == .removeVolume })
+        #expect(plan.estimatedBytes == plan.items.reduce(0) { $0 + ($1.estimatedBytes ?? 0) })
     }
 
     @Test func duplicatesAreCollapsed() throws {
@@ -121,113 +119,46 @@ final class FakeDockerTransport: DockerTransport {
 }
 
 @Suite struct DockerCleanerTests {
-    private func volumeItem(_ name: String = "shop_pgdata", backup: Bool = true) -> DockerCleanupItem {
-        DockerCleanupItem(action: .removeVolume, target: name, label: name, estimatedBytes: 1_000, backup: backup)
+    private func volumeItem(_ name: String = "shop_pgdata") -> DockerCleanupItem {
+        DockerCleanupItem(action: .removeVolume, target: name, label: name, estimatedBytes: 1_000)
     }
 
-    private func tempDirectory() -> URL {
-        URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("dc-backup-\(UUID().uuidString.prefix(8))")
-    }
-
-    /// A daemon with one unused volume, the helper image present, and a configurable helper exit status.
-    private func daemon(helperStatus: Int, writesArchiveTo directory: URL? = nil, volumeUsers: String = "[]") -> FakeDockerTransport {
+    /// A daemon with one volume, used by `volumeUsers`.
+    private func daemon(volumeUsers: String = "[]") -> FakeDockerTransport {
         FakeDockerTransport { request in
             switch (request.method, request.path) {
-            case (.get, "/volumes/shop_pgdata"): return (200, #"{"Name":"shop_pgdata","Driver":"local","Labels":{"com.docker.compose.project":"shop"}}"#)
-            case (.get, "/containers/json"): return (200, volumeUsers)
-            case (.get, "/images/alpine:latest/json"): return (200, #"{"Id":"sha256:alpine"}"#)
-            case (.post, "/containers/create"):
-                // Simulate tar writing the partial archive through the bind mount.
-                if let directory, let body = request.body,
-                   let config = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-                   let command = config["Cmd"] as? [String], let target = command.first(where: { $0.hasPrefix("/backup/") }) {
-                    let name = String(target.dropFirst("/backup/".count))
-                    FileManager.default.createFile(atPath: directory.appendingPathComponent(name).path, contents: Data("tgz".utf8))
-                }
-                return (201, #"{"Id":"helper1"}"#)
-            case (.post, "/containers/helper1/start"): return (204, "")
-            case (.post, "/containers/helper1/wait"): return (200, #"{"StatusCode":\#(helperStatus)}"#)
-            case (.get, "/containers/helper1/logs"): return (200, "tar: disk full")
-            case (.delete, "/containers/helper1"): return (204, "")
-            case (.delete, "/volumes/shop_pgdata"): return (204, "")
-            default: return nil
+            case (.get, "/volumes/shop_pgdata"): (200, #"{"Name":"shop_pgdata","Driver":"local","Labels":{"com.docker.compose.project":"shop"}}"#)
+            case (.get, "/containers/json"): (200, volumeUsers)
+            case (.delete, "/volumes/shop_pgdata"): (204, "")
+            default: nil
             }
         }
     }
 
-    @Test func volumeIsKeptWhenBackupContainerFails() throws {
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let transport = daemon(helperStatus: 1)
-        let cleaner = DockerCleaner(transport: transport, backup: DockerVolumeBackup(transport: transport, directory: directory))
-
-        let outcome = cleaner.execute(volumeItem())
-        #expect(!outcome.succeeded)
-        #expect(outcome.error?.contains("backup failed") == true)
-        #expect(outcome.error?.contains("tar: disk full") == true)
-        #expect(!transport.calls.contains("DELETE /volumes/shop_pgdata"))
-        // The helper container is always cleaned up.
-        #expect(transport.calls.contains("DELETE /containers/helper1"))
-    }
-
-    @Test func volumeIsKeptWhenArchiveIsCorrupt() throws {
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let transport = daemon(helperStatus: 0, writesArchiveTo: directory)
-        var backup = DockerVolumeBackup(transport: transport, directory: directory)
-        backup.verifyArchive = { url in throw DockerBackupError.archiveCorrupt(path: url.path, detail: "truncated") }
-        let outcome = DockerCleaner(transport: transport, backup: backup).execute(volumeItem())
-
-        #expect(!outcome.succeeded)
-        #expect(!transport.calls.contains("DELETE /volumes/shop_pgdata"))
-        // No half-written archive is left behind.
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
-    }
-
-    @Test func volumeIsKeptWithoutBackupLocation() {
-        let transport = daemon(helperStatus: 0)
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(volumeItem())
-        #expect(!outcome.succeeded)
-        #expect(!transport.calls.contains("DELETE /volumes/shop_pgdata"))
-    }
-
-    @Test func volumeIsDeletedAfterSuccessfulBackup() throws {
-        let directory = tempDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let transport = daemon(helperStatus: 0, writesArchiveTo: directory)
-        var backup = DockerVolumeBackup(transport: transport, directory: directory)
-        backup.verifyArchive = { _ in }
-        let outcome = DockerCleaner(transport: transport, backup: backup).execute(volumeItem())
-
+    @Test func volumeIsDeletedDirectly() throws {
+        let transport = daemon()
+        let outcome = DockerCleaner(transport: transport).execute(volumeItem())
         #expect(outcome.succeeded, "\(outcome.error ?? "")")
-        let path = try #require(outcome.backupPath)
-        #expect(FileManager.default.fileExists(atPath: path))
-        #expect(path.hasSuffix(".tar.gz") && URL(fileURLWithPath: path).lastPathComponent.hasPrefix("shop_pgdata-"))
-        #expect(DockerVolumeBackup.metadata(for: URL(fileURLWithPath: path))?.labels["com.docker.compose.project"] == "shop")
-        #expect(transport.calls.last == "DELETE /volumes/shop_pgdata")
-        // Usage is re-checked before the backup and again right before deleting.
-        #expect(transport.calls.filter { $0 == "GET /containers/json" }.count == 2)
-        let create = try #require(transport.requests.first { $0.path == "/containers/create" })
-        let body = try #require(create.body.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
-        let mounts = try #require((body["HostConfig"] as? [String: Any])?["Mounts"] as? [[String: Any]])
-        #expect(mounts.first?["Source"] as? String == "shop_pgdata")
-        #expect(mounts.first?["ReadOnly"] as? Bool == true)
+        #expect(outcome.reclaimedBytes == 1_000)
+        // No helper container, no archive: usage is re-checked, then the volume is deleted without force.
+        #expect(!transport.calls.contains("POST /containers/create"))
+        #expect(transport.calls == ["GET /volumes/shop_pgdata", "GET /containers/json", "DELETE /volumes/shop_pgdata"])
+        #expect(transport.requests.last?.target == "/volumes/shop_pgdata?force=false")
     }
 
-    @Test func volumeInUseIsSkipped() {
-        let transport = daemon(helperStatus: 0, volumeUsers: #"[{"Id":"abc","Names":["/shop-db-1"]}]"#)
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(volumeItem(backup: false))
+    @Test func goneVolumeIsSkipped() {
+        let transport = daemon()
+        let outcome = DockerCleaner(transport: transport).execute(volumeItem("ghost"))
         #expect(!outcome.succeeded)
-        #expect(outcome.error?.contains("shop-db-1") == true)
         #expect(!transport.calls.contains { $0.hasPrefix("DELETE") })
     }
 
-    @Test func skipBackupDeletesDirectly() {
-        let transport = daemon(helperStatus: 1)
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(volumeItem(backup: false))
-        #expect(outcome.succeeded)
-        #expect(!transport.calls.contains("POST /containers/create"))
-        #expect(transport.calls.last == "DELETE /volumes/shop_pgdata")
+    @Test func volumeInUseIsSkipped() {
+        let transport = daemon(volumeUsers: #"[{"Id":"abc","Names":["/shop-db-1"]}]"#)
+        let outcome = DockerCleaner(transport: transport).execute(volumeItem())
+        #expect(!outcome.succeeded)
+        #expect(outcome.error?.contains("shop-db-1") == true)
+        #expect(!transport.calls.contains { $0.hasPrefix("DELETE") })
     }
 
     @Test func runningContainerIsNotRemoved() {
@@ -235,7 +166,7 @@ final class FakeDockerTransport: DockerTransport {
             request.path == "/containers/c2/json" ? (200, #"{"Id":"c2","State":{"Status":"running","Running":true}}"#) : nil
         }
         let item = DockerCleanupItem(action: .removeContainer, target: "c2", label: "db", estimatedBytes: 50)
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(item)
+        let outcome = DockerCleaner(transport: transport).execute(item)
         #expect(!outcome.succeeded)
         #expect(transport.calls == ["GET /containers/c2/json"])
     }
@@ -249,7 +180,7 @@ final class FakeDockerTransport: DockerTransport {
             }
         }
         let item = DockerCleanupItem(action: .removeContainer, target: "c2", label: "db", estimatedBytes: 50)
-        #expect(DockerCleaner(transport: transport, backup: nil).execute(item).succeeded)
+        #expect(DockerCleaner(transport: transport).execute(item).succeeded)
         #expect(transport.requests.last?.target == "/containers/c2?v=false&force=false")
     }
 
@@ -268,7 +199,7 @@ final class FakeDockerTransport: DockerTransport {
             }
         }
         let item = DockerCleanupItem(action: .removeImage, target: "sha256:bbb", label: "old", estimatedBytes: 400, tags: ["old:1", "old:2"])
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(item)
+        let outcome = DockerCleaner(transport: transport).execute(item)
         #expect(outcome.succeeded, "\(outcome.error ?? "")")
         #expect(transport.calls.filter { $0.hasPrefix("DELETE") } == ["DELETE /images/old:1", "DELETE /images/old:2"])
         let usage = transport.requests.first { $0.path == "/containers/json" }
@@ -285,7 +216,7 @@ final class FakeDockerTransport: DockerTransport {
             }
         }
         let item = DockerCleanupItem(action: .removeImage, target: "sha256:bbb", label: "old", estimatedBytes: 400, tags: ["old:1"])
-        #expect(DockerCleaner(transport: transport, backup: nil).execute(item).succeeded)
+        #expect(DockerCleaner(transport: transport).execute(item).succeeded)
         #expect(transport.requests.last?.target == "/images/sha256:bbb?force=false&noprune=false")
     }
 
@@ -298,7 +229,7 @@ final class FakeDockerTransport: DockerTransport {
             }
         }
         let item = DockerCleanupItem(action: .removeImage, target: "sha256:bbb", label: "old", estimatedBytes: 400, tags: ["old:1"])
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(item)
+        let outcome = DockerCleaner(transport: transport).execute(item)
         #expect(!outcome.succeeded)
         #expect(!transport.calls.contains { $0.hasPrefix("DELETE") })
     }
@@ -308,7 +239,7 @@ final class FakeDockerTransport: DockerTransport {
             request.target == "/build/prune?all=true" ? (200, #"{"CachesDeleted":["a","b"],"SpaceReclaimed":12345}"#) : nil
         }
         let item = DockerCleanupItem(action: .pruneBuildCache, target: DockerCleanupPlanner.buildCacheTarget, label: "cache", estimatedBytes: 999)
-        let outcome = DockerCleaner(transport: transport, backup: nil).execute(item)
+        let outcome = DockerCleaner(transport: transport).execute(item)
         #expect(outcome.succeeded)
         #expect(outcome.reclaimedBytes == 12_345)
         #expect(!outcome.reclaimedIsEstimate)
@@ -319,7 +250,7 @@ final class FakeDockerTransport: DockerTransport {
             request.target == "/images/create?fromImage=alpine&tag=latest"
                 ? (200, "{\"status\":\"Pulling\"}\n{\"error\":\"manifest unknown\"}\n") : nil
         }
-        let backup = DockerVolumeBackup(transport: transport, directory: tempDirectory())
+        let backup = DockerVolumeBackup(transport: transport, directory: URL(fileURLWithPath: NSTemporaryDirectory()))
         #expect(throws: DockerBackupError.self) { try backup.ensureHelperImage() }
         #expect(transport.calls == ["GET /images/alpine:latest/json", "POST /images/create"])
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// What the user asked to clean. Everything is opt-in; named volumes are backed up unless `skipBackup`.
+/// What the user asked to clean. Everything is opt-in; volumes are deleted directly (their data is gone).
 public struct DockerCleanupSelection: Sendable, Codable {
     public var images = false
     public var buildCache = false
@@ -10,12 +10,10 @@ public struct DockerCleanupSelection: Sendable, Codable {
     /// All unused named volumes of these compose projects.
     public var projects: [String] = []
     public var anonymousVolumes = false
-    /// Delete named volumes without exporting them first.
-    public var skipBackup = false
 
     public init(
         images: Bool = false, buildCache: Bool = false, containers: Bool = false,
-        volumes: [String] = [], projects: [String] = [], anonymousVolumes: Bool = false, skipBackup: Bool = false
+        volumes: [String] = [], projects: [String] = [], anonymousVolumes: Bool = false
     ) {
         self.images = images
         self.buildCache = buildCache
@@ -23,7 +21,6 @@ public struct DockerCleanupSelection: Sendable, Codable {
         self.volumes = volumes
         self.projects = projects
         self.anonymousVolumes = anonymousVolumes
-        self.skipBackup = skipBackup
     }
 
     public var isEmpty: Bool {
@@ -47,14 +44,12 @@ public struct DockerCleanupItem: Sendable, Codable, Identifiable, Hashable {
     /// Image tags at scan time (removed one by one when there are several).
     public let tags: [String]
     public let composeProject: String?
-    /// Volumes only: export to a `.tar.gz` before deleting, and abort the delete if that fails.
-    public let backup: Bool
-    /// Volumes only: anonymous (scratch) rather than named (may hold user data).
+    /// Volumes only: anonymous (scratch) rather than named (may hold user data, deleted for good).
     public let isAnonymousVolume: Bool
 
     public init(
         action: DockerCleanupAction, target: String, label: String, estimatedBytes: Int64?,
-        tags: [String] = [], composeProject: String? = nil, backup: Bool = false, isAnonymousVolume: Bool = false
+        tags: [String] = [], composeProject: String? = nil, isAnonymousVolume: Bool = false
     ) {
         self.action = action
         self.target = target
@@ -62,7 +57,6 @@ public struct DockerCleanupItem: Sendable, Codable, Identifiable, Hashable {
         self.estimatedBytes = estimatedBytes
         self.tags = tags
         self.composeProject = composeProject
-        self.backup = backup
         self.isAnonymousVolume = isAnonymousVolume
     }
 }
@@ -127,10 +121,7 @@ public enum DockerCleanupPlanner {
         items += chosen.map {
             DockerCleanupItem(
                 action: .removeVolume, target: $0.name, label: $0.name, estimatedBytes: $0.bytes,
-                composeProject: $0.composeProject,
-                // Anonymous volumes are scratch space; named ones may hold real data.
-                backup: !$0.isAnonymous && !selection.skipBackup,
-                isAnonymousVolume: $0.isAnonymous
+                composeProject: $0.composeProject, isAnonymousVolume: $0.isAnonymous
             )
         }
         return DockerCleanupPlan(items: items, skipped: skipped)

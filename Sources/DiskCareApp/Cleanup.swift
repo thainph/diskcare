@@ -19,6 +19,8 @@ struct ReviewRequest: Identifiable {
     var isEmpty: Bool { projects.isEmpty && cacheTargets.isEmpty && (docker?.items.isEmpty ?? true) }
     /// Removes worktree folders: the confirm button is red and names them.
     var removesWorktrees: Bool { projects.contains { $0.action == .removeWorktree } }
+    /// Named Docker volumes in this request: deleted for good, there is no backup.
+    var namedVolumes: [DockerCleanupItem] { (docker?.items ?? []).filter { $0.action == .removeVolume && !$0.isAnonymousVolume } }
 }
 
 /// The selection on one page, for the bar pinned to the bottom of the window.
@@ -370,6 +372,17 @@ struct ReviewSheet: View {
             .frame(maxHeight: 320)
             .fixedSize(horizontal: false, vertical: lines.count < 7)
             .contentSurface(cornerRadius: 12)
+            ForEach(volumeWarnings, id: \.self) { warning in
+                // Permanent data loss: red, above everything else.
+                Label(warning, systemImage: "exclamationmark.octagon.fill")
+                    .font(Theme.font(13, .semibold))
+                    .foregroundStyle(Theme.destructive)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.destructiveSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.destructive.opacity(0.45), lineWidth: 1))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(warnings + ignoredWarnings, id: \.self) { warning in
                 Text(warning)
                     .font(Theme.font(13))
@@ -397,7 +410,7 @@ struct ReviewSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees ? .destructive : .primary))
+                .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees || !request.namedVolumes.isEmpty ? .destructive : .primary))
                 // Like the selection bar: nothing is cleaned while a scan is changing what is listed.
                 .disabled(model.isScanning || model.isCleaning)
             }
@@ -453,7 +466,8 @@ struct ReviewSheet: View {
             case .pruneBuildCache: L("Build cache · re-created on the next build", "Build cache · tạo lại ở lần build sau")
             case .removeImage: L("Image · pulled again when needed", "Image · tải lại khi cần")
             case .removeContainer: L("Stopped container", "Container đã dừng")
-            case .removeVolume: item.backup ? L("Volume · backed up, then deleted", "Volume · sao lưu rồi xoá") : L("Anonymous volume", "Volume ẩn danh")
+            case .removeVolume: item.isAnonymousVolume ? L("Anonymous volume · scratch data", "Volume ẩn danh · dữ liệu tạm")
+                : L("Named volume · deleted for good, no backup", "Volume có tên · xoá vĩnh viễn, không sao lưu")
             }
             return (item.label, what, item.estimatedBytes.map(ByteFormat.string) ?? "—")
         }
@@ -509,12 +523,16 @@ struct ReviewSheet: View {
             warnings.append(L("\(unmerged.count) worktrees have an unmerged branch: \(names). Their commits stay on the branch; only the working folder is deleted.",
                               "\(unmerged.count) worktree có nhánh chưa merge: \(names). Commit vẫn còn trên nhánh, chỉ thư mục làm việc bị xoá."))
         }
-        let volumes = (request.docker?.items ?? []).filter { $0.action == .removeVolume && $0.backup }
-        if !volumes.isEmpty {
-            warnings.append(L("\(volumes.map(\.label).joined(separator: ", ")) will be backed up to ~/DiskCareBackups and checked before deletion.",
-                              "\(volumes.map(\.label).joined(separator: ", ")) sẽ được sao lưu vào ~/DiskCareBackups và kiểm tra trước khi xoá."))
-        }
         return warnings
+    }
+
+    /// One red line per named volume: its data is deleted for good.
+    private var volumeWarnings: [String] {
+        request.namedVolumes.map { item in
+            let size = item.estimatedBytes.map(ByteFormat.string) ?? "?"
+            return L("Permanently deletes the data in volume \(item.label) (\(size)). It cannot be recovered.",
+                     "Xoá vĩnh viễn dữ liệu trong volume \(item.label) (\(size)), không khôi phục được.")
+        }
     }
 
     /// Paths of the worktrees this request removes.
