@@ -507,7 +507,7 @@ extension RepositoryCardData {
 
 // MARK: Rows
 
-/// Reads what changes often (selection, cleanup state, busy flag) and hands it to the row as values: a
+/// Reads what changes often (selection, cleanup state) and hands it to the row as values: a
 /// checkbox re-renders this container for each row on screen, but only the ticked row's content.
 private struct WorktreeRowContainer: View {
     let model: AppModel
@@ -518,7 +518,7 @@ private struct WorktreeRowContainer: View {
     var body: some View {
         WorktreeRow(
             model: model, row: row, isSelected: model.worktreeSelection.contains(row.id),
-            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil, isDisabled: isVisible && model.isCleaning
+            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
@@ -532,15 +532,14 @@ private struct WorktreeRow: View, Equatable {
     let row: WorktreeRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
-    let isDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
-            && lhs.cleanupState == rhs.cleanupState && lhs.isDisabled == rhs.isDisabled
+            && lhs.cleanupState == rhs.cleanupState
     }
 
-    /// Being deleted, or deleted and about to leave the list, or any cleanup running.
-    private var canToggle: Bool { row.isSelectable && cleanupState == nil && !isDisabled }
+    /// Not while it is being deleted, or deleted and about to leave the list.
+    private var canToggle: Bool { row.isSelectable && cleanupState == nil }
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -571,7 +570,8 @@ private struct WorktreeRow: View, Equatable {
         .contentShape(Rectangle())
         .onTapGesture {
             // Through the key path, so shift-click still picks a range.
-            if canToggle { model[worktreeSelected: row.id] = !isSelected }
+            // `isCleaning` is read at click time, not while rendering: no row re-renders when a cleanup starts.
+            if canToggle, !model.isCleaning { model[worktreeSelected: row.id] = !isSelected }
         }
         .help(row.help)
     }
@@ -587,7 +587,7 @@ private struct BuildFolderRowContainer: View {
     var body: some View {
         BuildFolderRow(
             model: model, row: row, isSelected: model.selectedPlanPaths.contains(row.id),
-            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil, isDisabled: isVisible && model.isCleaning
+            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
@@ -600,14 +600,13 @@ private struct BuildFolderRow: View, Equatable {
     let row: BuildRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
-    let isDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
-            && lhs.cleanupState == rhs.cleanupState && lhs.isDisabled == rhs.isDisabled
+            && lhs.cleanupState == rhs.cleanupState
     }
 
-    private var canToggle: Bool { cleanupState == nil && !isDisabled }
+    private var canToggle: Bool { cleanupState == nil }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -632,7 +631,7 @@ private struct BuildFolderRow: View, Equatable {
         .background(isSelected ? Theme.primarySoft : .clear)
         .contentShape(Rectangle())
         .onTapGesture {
-            if canToggle { model[planSelected: row.id] = !isSelected }
+            if canToggle, !model.isCleaning { model[planSelected: row.id] = !isSelected }
         }
         .help(row.build.path.abbreviatingHome)
     }

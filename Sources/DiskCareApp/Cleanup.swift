@@ -102,10 +102,14 @@ extension AppModel {
     func reviewDocker(_ selection: DockerCleanupSelection? = nil) {
         guard let report = dockerReport, report.available else { return }
         let plan = DockerCleanupPlanner.plan(report, selection: selection ?? dockerSelection)
+        let onlyVolumes = plan.items.allSatisfy { $0.action == .removeVolume }
         review(ReviewRequest(
             title: L("Clean \(plan.items.count) Docker items", "Dọn \(plan.items.count) mục Docker"),
             docker: plan,
-            note: L("Images are pulled again and the build cache refills when needed.", "Image được tải lại và build cache tự đầy lại khi cần.")
+            note: onlyVolumes
+                ? L("Docker refuses any volume a container still uses; that one is kept.", "Docker từ chối xoá volume còn container dùng; volume đó được giữ lại.")
+                : L("Images are pulled again and the build cache refills when needed. Docker refuses anything still in use.",
+                    "Image được tải lại và build cache tự đầy lại khi cần. Docker từ chối xoá thứ còn đang dùng.")
         ))
     }
 
@@ -435,6 +439,9 @@ struct ReviewSheet: View {
             }
         }
         if request.removesWorktrees { return L("Remove \(request.projects.count) worktrees", "Xoá \(request.projects.count) worktree") }
+        if !request.namedVolumes.isEmpty {
+            return L("Delete for good · \(ByteFormat.string(request.bytes))", "Xoá vĩnh viễn · \(ByteFormat.string(request.bytes))")
+        }
         return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
     }
 
