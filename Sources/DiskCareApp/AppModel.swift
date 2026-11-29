@@ -56,6 +56,12 @@ final class AppModel {
     /// How the last cleanup ended, shown at the bottom of the window until dismissed.
     var cleanupResult: CleanupResult?
     @ObservationIgnored var cleanupControls: [CleanupControl] = []
+    /// The last cleanup's project outcomes and when its deletions ended: re-applied to the report of a scan
+    /// that started before then (`performScan`).
+    @ObservationIgnored var lastCleanup: (endedAt: Date, outcomes: [CleanupOutcome])?
+    /// Project paths the last cleanup removed, shown as deleted until the projects snapshot that no longer
+    /// lists them is applied (it is built in the background).
+    var recentlyCleaned: (paths: Set<String>, revision: Int)?
     /// Build folders ticked on the Projects page (artifact paths), kept across rescans by path.
     var selectedPlanPaths: Set<String> = []
     /// Worktrees ticked on the Projects page (paths).
@@ -114,8 +120,12 @@ final class AppModel {
             MainActor.assumeIsolated { self?.growth.stopWatching() }
         }
         // "System" language follows the macOS preferred languages.
-        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { _ in
-            AppLanguage.invalidate()
+        NotificationCenter.default.addObserver(forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                AppLanguage.invalidate()
+                // Row wording is part of the projects snapshot.
+                self?.refreshProjects()
+            }
         }
         // A Mac that sleeps a lot misses scheduled scans: catch up after wake.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -250,6 +260,7 @@ final class AppModel {
     func performScan(priority: ScanPriority) async {
         guard !isScanning, !isCleaning else { return }
         isScanning = true
+        let startedAt = Date()
         // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
         growth.hold()
         let scope = await settings.scanScopeInBackground()
@@ -274,10 +285,15 @@ final class AppModel {
         // Worktrees of the scanned repositories: the ones the home scan skipped (outside home, or in an
         // excluded folder) are measured on their own.
         scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
-        report = await WorktreeDiscovery.discover(
+        var discovered = await WorktreeDiscovery.discover(
             homeReport, skippedPaths: scope.excludedPaths, unreadablePaths: scope.unreadableForWorktrees,
             userExcluded: scope.userExcluded, squashCache: SquashMergeCache(), priority: priority, progress: progress
         )
+        // A scan that started before the last cleanup ended may have measured what it deleted: drop it
+        // again, and keep the cleaned rows out of the growth list.
+        let measuredBeforeCleanup = lastCleanup.map { startedAt < $0.endedAt } ?? false
+        if measuredBeforeCleanup, let last = lastCleanup { discovered = discovered.applyingCleanup(last.outcomes) }
+        report = discovered
         scanScope = scope
 
         scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
@@ -290,7 +306,7 @@ final class AppModel {
         if let report {
             // `scans.free_bytes` keeps its original meaning: free space for important usage.
             growth.didScan(report, freeBytes: space?.importantAvailableBytes, dockerBytes: dockerReport.available ? dockerReport.totalBytes : nil,
-                           excludedPaths: scope.excludedPaths)
+                           excludedPaths: scope.excludedPaths, forgetCleaned: !measuredBeforeCleanup)
         }
         evaluateSpaceAlerts()
 

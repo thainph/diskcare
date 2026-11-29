@@ -85,7 +85,8 @@ extension AppModel {
     func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil) {
         let socketPath = dockerReport?.socketPath
         let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
-        guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
+        // Never while a scan runs: it would replace the report with what it measured before the deletions.
+        guard !isCleaning, !isScanning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
         cleanupResult = nil
 
         var items: [String: (title: String, bytes: Int64)] = [:]
@@ -139,8 +140,13 @@ extension AppModel {
         projects: [CleanupOutcome], caches: [CacheCleanOutcome], docker: [DockerCleanupOutcome], total: Int, mode: CleanupMode, freeBefore: Int64?
     ) async {
         // Show the cleaned state right away: drop what is gone from the reports, measure free space.
+        if !projects.isEmpty {
+            lastCleanup = (Date(), projects)
+        }
         if !projects.isEmpty, let current = report {
             report = current.applyingCleanup(projects)
+            let removed = Set(projects.filter { $0.succeeded && $0.candidate.action != .pruneWorktrees }.map(\.candidate.path))
+            if !removed.isEmpty { recentlyCleaned = (removed, reportRevision) }
             growth.didClean(paths: Set(projects.filter { $0.succeeded && $0.candidate.action != .pruneWorktrees }.map(\.candidate.path)))
             if let report { growth.startWatching(report, excludedPaths: scanScope?.excludedPaths ?? settings.scanScope().excludedPaths) }
         }
@@ -156,6 +162,12 @@ extension AppModel {
         )
         cleanupProgress = nil
         cleanupControls = []
+        if let id = cleanupResult?.id {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(8))
+                if self?.cleanupResult?.id == id { self?.cleanupResult = nil }
+            }
+        }
 
         // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
         if !projects.isEmpty {
@@ -187,7 +199,11 @@ extension AppModel {
 
     /// The state of a row whose items are these keys or lie below them (a worktree and its build folders).
     func cleanupState(under paths: [String]) -> RowCleanupState? {
-        guard let progress = cleanupProgress else { return nil }
+        guard let progress = cleanupProgress else {
+            // Just cleaned, until the projects snapshot without these rows is applied.
+            guard let cleaned = recentlyCleaned?.paths else { return nil }
+            return paths.contains { path in cleaned.contains { path == $0 || path.hasPrefix($0 + "/") } } ? .done : nil
+        }
         func matches(_ key: String) -> Bool { paths.contains { key == $0 || key.hasPrefix($0 + "/") } }
         if progress.running.contains(where: matches) { return .running }
         if progress.failed.keys.contains(where: matches) { return .failed }

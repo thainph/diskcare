@@ -131,6 +131,7 @@ extension AppModel {
 
     private func applyProjects(_ snapshot: ProjectsSnapshot) {
         projects = snapshot
+        if let cleaned = recentlyCleaned, snapshot.key.revision >= cleaned.revision { recentlyCleaned = nil }
         pendingProjectsKey = nil
         pruneSelections()
     }

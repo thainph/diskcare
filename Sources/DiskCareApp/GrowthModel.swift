@@ -65,8 +65,10 @@ final class GrowthModel {
 
     /// Call after every completed scan: records it, refreshes the growth list and
     /// (re)starts live watching of the scanned roots.
-    func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = []) {
-        cleanedPaths.removeAll()
+    /// - Parameter forgetCleaned: false for a scan that started before the last cleanup ended (it may have
+    ///   measured the deleted folders): their rows stay hidden.
+    func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = [], forgetCleaned: Bool = true) {
+        if forgetCleaned { cleanedPaths.removeAll() }
         record(L("scan", "lần quét")) { _ = try $0.record(report: report, freeBytes: freeBytes, dockerBytes: dockerBytes) }
         startWatching(report, excludedPaths: excludedPaths)
     }
@@ -205,6 +207,8 @@ final class GrowthModel {
             }.value
             guard generation == worktreeWatcherGeneration else { started?.stop(); return }
             worktreeWatcher = started
+            // Not started (no readable .git yet…): the next scan or restart tries again.
+            if started == nil { worktreeWatcherRepositories = [] }
         }
     }
 

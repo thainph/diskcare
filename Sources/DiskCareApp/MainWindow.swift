@@ -167,12 +167,19 @@ private struct BottomBar: View {
     let section: MainSection
 
     var body: some View {
-        if let progress = model.cleanupProgress {
-            CleanupProgressBar(model: model, progress: progress)
-        } else if let result = model.cleanupResult {
-            CleanupResultBar(model: model, result: result)
-        } else if model.reviewRequest == nil, let selection = model.pageSelection(section) {
-            SelectionBar(model: model, section: section, selection: selection)
+        let selection = model.reviewRequest == nil ? model.pageSelection(section) : nil
+        Group {
+            if let progress = model.cleanupProgress {
+                CleanupProgressBar(model: model, progress: progress)
+            } else if let selection {
+                SelectionBar(model: model, section: section, selection: selection)
+            } else if let result = model.cleanupResult {
+                CleanupResultBar(model: model, result: result)
+            }
+        }
+        // A new selection on the page takes the bar: the result (also on the Overview) is dismissed.
+        .onChange(of: selection != nil) { _, selected in
+            if selected, model.cleanupProgress == nil { model.cleanupResult = nil }
         }
     }
 }

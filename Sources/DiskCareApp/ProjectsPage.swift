@@ -293,6 +293,8 @@ private struct WorktreeRow: View, Equatable {
                 Toggle(isOn: $model[worktreeSelected: row.id]) { EmptyView() }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
+                    // Being deleted, or deleted and about to leave the list.
+                    .disabled(cleanupState != nil)
                     .accessibilityLabel(L("Select \(row.name)", "Chọn \(row.name)"))
             } else {
                 Color.clear.frame(width: 16, height: 16)
@@ -382,6 +384,7 @@ private struct BuildFolderRow: View, Equatable {
             Toggle(isOn: $model[planSelected: row.id]) { EmptyView() }
                 .toggleStyle(.checkbox)
                 .labelsHidden()
+                .disabled(cleanupState != nil)
                 .accessibilityLabel(row.name)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
