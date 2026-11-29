@@ -66,6 +66,8 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         case fasterThanUsual(multiplier: Double)
         /// Grew `bytes` within `seconds` (live watcher).
         case spike(bytes: Int64, seconds: TimeInterval)
+        /// A repository gained `count` linked worktrees over the period.
+        case worktreesAdded(count: Int)
     }
 
     /// What the row's button does.
@@ -78,6 +80,8 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         case prevent(checkID: String)
         /// Not attributable to one folder yet: run "Where is the rest?".
         case explain
+        /// A repository and its worktrees: open Details › Worktrees.
+        case worktrees
     }
 
     /// What the row is, so the app can word `title` and `detail` in the interface language.
@@ -108,6 +112,10 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         case homeFolderRest
         /// Explored home bytes outside the listed folders.
         case otherHome
+        /// A repository with its worktrees, grouping its rows (`repository`). `name`: the main checkout's folder name.
+        case repository
+        /// A worktree created since the last scan (live watcher). `name`: its folder name.
+        case worktree
     }
 
     /// Stable across scans: "artifact:<path>", "cache:<entry id>", "docker:image:<id>", "docker:build-cache",
@@ -129,6 +137,8 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
     public let kind: Kind?
     /// Untranslatable part of the title (folder, image, volume or cache name), when the kind has one.
     public let name: String?
+    /// Set on `.repository` rows: worktree counts and the grouped rows.
+    public var repository: RepositoryGrowth? = nil
 
     public var delta: Int64 { bytesNow - bytesThen }
     public var isNew: Bool { reason == .new }
@@ -150,15 +160,38 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         self.name = name
     }
 
-    /// Abnormal at this sensitivity: new and large enough, faster than usual, or a live spike.
+    /// Abnormal at this sensitivity: new and large enough, faster than usual, or a live spike. A repository
+    /// row is abnormal when its new worktrees together reach the new-item size, or when one of its rows is.
     public func isAbnormal(at sensitivity: GrowthSensitivity) -> Bool {
-        switch reason {
+        let own = switch reason {
         case .new: bytesNow >= sensitivity.newItemBytes
         case .fasterThanUsual(let multiplier): multiplier >= sensitivity.rateMultiplier && delta >= sensitivity.listMinimumBytes / 2
         case .spike(let bytes, _): bytes >= sensitivity.liveWindowBytes
+        case .worktreesAdded: delta >= sensitivity.newItemBytes
         case nil: false
         }
+        return own || (repository?.children.contains { $0.isAbnormal(at: sensitivity) } ?? false)
     }
+}
+
+/// What a repository row groups. Its rows are not listed on their own: the repository row's sizes are their
+/// sums, so the feed's totals and reconciliation stay exactly those of the ungrouped rows.
+public struct RepositoryGrowth: Sendable, Codable, Equatable {
+    public let mainPath: String
+    /// Linked worktrees at the baseline scan; nil when the baseline did not record repositories.
+    public let worktreesThen: Int?
+    public let worktreesNow: Int
+    /// Grouped rows (artifacts in the repository's checkouts, worktrees created since the scan), largest first.
+    public let children: [GrowthFeedItem]
+
+    public init(mainPath: String, worktreesThen: Int?, worktreesNow: Int, children: [GrowthFeedItem]) {
+        self.mainPath = mainPath
+        self.worktreesThen = worktreesThen
+        self.worktreesNow = worktreesNow
+        self.children = children.sorted { $0.delta > $1.delta }
+    }
+
+    public var worktreesAdded: Int { worktreesThen.map { max(0, worktreesNow - $0) } ?? 0 }
 }
 
 /// Everything that grew over the period, reconciled against the drop in free space:

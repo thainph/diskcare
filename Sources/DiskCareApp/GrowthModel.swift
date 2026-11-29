@@ -286,6 +286,11 @@ extension GrowthWatcher.Alert {
     /// `alert.title` in the interface language.
     var localizedTitle: String {
         let name = URL(fileURLWithPath: measurement.path).lastPathComponent
+        if case .worktreeAdded(let count) = reason {
+            let repository = GitInspector.mainRepository(ofWorktree: measurement.path).map { ($0 as NSString).lastPathComponent } ?? name
+            return L("\(repository) just added worktree #\(count) (+\(ByteFormat.string(measurement.bytes)))",
+                     "\(repository) vừa thêm worktree thứ \(count) (+\(ByteFormat.string(measurement.bytes)))")
+        }
         return L("\(name) is growing fast", "\(name) đang tăng nhanh")
     }
 
@@ -303,6 +308,9 @@ extension GrowthWatcher.Alert {
                 ? L("\(minutes / 60)h", "\(minutes / 60) giờ") : L("\(minutes) min", "\(minutes) phút")
             return L("\(name) grew \(ByteFormat.string(bytes)) in the last \(period), now \(now).",
                      "\(name) tăng \(ByteFormat.string(bytes)) trong \(period) qua, hiện \(now).")
+        case .worktreeAdded:
+            return L("\(name) takes \(now), mostly build folders and dependencies duplicated from the other worktrees. See Details › Worktrees.",
+                     "\(name) chiếm \(now), phần lớn là thư mục build và dependency nhân bản từ các worktree khác. Xem Chi tiết › Worktree.")
         }
     }
 }

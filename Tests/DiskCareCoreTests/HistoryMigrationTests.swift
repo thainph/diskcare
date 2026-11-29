@@ -68,7 +68,7 @@ private func userVersion(_ path: String) throws -> Int64 {
 
         let store = try HistoryStore(path: path)
         #expect(try userVersion(path) == HistoryStore.schemaVersion)
-        #expect(HistoryStore.schemaVersion == 3)
+        #expect(HistoryStore.schemaVersion == 4)
 
         let scans = try store.scans()
         #expect(scans.count == 1)
@@ -118,7 +118,7 @@ private func userVersion(_ path: String) throws -> Int64 {
         #expect(try userVersion(path) == 2)
 
         let store = try HistoryStore(path: path)
-        #expect(try userVersion(path) == 3)
+        #expect(try userVersion(path) == HistoryStore.schemaVersion)
         #expect(try store.cacheSizes(scanID: 1) == ["homebrew": 2 * GB])
         #expect(try store.freeSamples().count == 1)
 
@@ -131,6 +131,57 @@ private func userVersion(_ path: String) throws -> Int64 {
         #expect(scan.totalBytes == 3 * GB)
         #expect(try store.objectSizes(scanID: scan.id).map(\.id) == ["build-cache"])
         #expect(try store.recentAlerts(since: now - hour).isEmpty)
+    }
+
+    /// Schema version 3 additions (object sizes, alerts, acknowledgements), frozen here on purpose.
+    private static let version3Additions = """
+    CREATE TABLE object_scans (id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, time REAL NOT NULL, total_bytes INTEGER NOT NULL);
+    CREATE INDEX object_scans_source_time ON object_scans(source, time);
+    CREATE TABLE object_sizes (
+        scan_id INTEGER NOT NULL REFERENCES object_scans(id) ON DELETE CASCADE,
+        object_id TEXT NOT NULL, title TEXT NOT NULL, path TEXT, bytes INTEGER NOT NULL, PRIMARY KEY (scan_id, object_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE growth_alerts (
+        time REAL NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, bytes INTEGER NOT NULL, previous_bytes INTEGER NOT NULL,
+        baseline_bytes INTEGER NOT NULL, reason TEXT NOT NULL, reason_bytes INTEGER NOT NULL, window_seconds REAL
+    );
+    CREATE INDEX growth_alerts_time ON growth_alerts(time);
+    CREATE TABLE growth_ack (id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, at REAL NOT NULL);
+    PRAGMA user_version = 3;
+    """
+
+    @Test func migratesVersion3DatabaseAddingRepositorySizes() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let now = Date()
+        do {
+            let old = try SQLiteDatabase(path: path)
+            try old.execute(Self.version1Schema)
+            try old.execute(Self.version2Additions)
+            try old.execute(Self.version3Additions)
+            try old.run(
+                "INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [.double((now - day).timeIntervalSince1970), .text(#"["/w"]"#), .int(10 * GB), .int(3 * GB), .int(0), .null, .null]
+            )
+        }
+        #expect(try userVersion(path) == 3)
+
+        let store = try HistoryStore(path: path)
+        #expect(try userVersion(path) == 4)
+        #expect(try store.repositorySizes(scanID: 1).isEmpty, "scans from before v4 have no repository rows")
+
+        let checkout = { (path: String, main: Bool) in
+            WorktreeInfo(path: path, isMain: main, branch: nil, head: nil, isDetached: false, locked: nil, isPrunable: false,
+                         isOutsideScanRoots: false, totalBytes: GB, artifactBytes: GB / 4, artifactCount: 1, lastActivityAt: nil,
+                         uncommittedChanges: 0, branchState: WorktreeBranchState())
+        }
+        var report = ScanReport(roots: ["/w"], scannedAt: now, stats: ScanStats(), gitDurationSeconds: 0, artifacts: [], workspaces: [])
+        report.repositories = [RepositoryGroup(mainPath: "/w/app", worktrees: [checkout("/w/app", true), checkout("/w/app-wt", false)])]
+        let record = try store.record(report: report, freeBytes: nil)
+        #expect(try store.repositorySizes(scanID: record.id) == ["/w/app": RepositorySize(
+            mainPath: "/w/app", worktreeCount: 1, totalBytes: 2 * GB, artifactBytes: GB / 2, worktreePaths: ["/w/app", "/w/app-wt"]
+        )])
     }
 
     @Test func newerSchemaIsLeftAlone() throws {

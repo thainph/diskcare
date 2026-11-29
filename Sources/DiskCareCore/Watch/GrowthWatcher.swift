@@ -49,6 +49,9 @@ public final class GrowthWatcher: @unchecked Sendable {
         case crossedSize(threshold: Int64)
         /// Grew by `bytes` within `window` seconds (rate-extrapolated when samples are sparse).
         case fastGrowth(bytes: Int64, window: TimeInterval)
+        /// A linked worktree appeared (`WorktreeWatcher`); the repository now has `count` of them. The
+        /// measurement is the whole worktree, with kind `.gitMetadata` standing for "a checkout, not an artifact".
+        case worktreeAdded(count: Int)
     }
 
     public struct Alert: Sendable, Equatable {
@@ -68,6 +71,8 @@ public final class GrowthWatcher: @unchecked Sendable {
                 let minutes = Int((window / 60).rounded())
                 let period = minutes >= 60 && minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes) min"
                 return "\(name) grew \(ByteFormat.string(bytes)) in the last \(period), now \(ByteFormat.string(measurement.bytes))."
+            case .worktreeAdded(let count):
+                return "New worktree \(name) (\(ByteFormat.string(measurement.bytes))), \(count) worktrees now."
             }
         }
     }
@@ -379,6 +384,7 @@ private extension GrowthWatcher.AlertReason {
         switch self {
         case .crossedSize: "size"
         case .fastGrowth: "rate"
+        case .worktreeAdded: "worktree"
         }
     }
 }

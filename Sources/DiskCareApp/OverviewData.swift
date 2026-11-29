@@ -145,6 +145,12 @@ extension GrowthFeedItem {
         case .otherAppData: return L("Other app data", "Dữ liệu ứng dụng khác")
         case .homeFolderRest: return L("Other files in \(name)", "File khác trong \(name)")
         case .otherHome: return L("Elsewhere in your home folder", "Nơi khác trong thư mục nhà")
+        case .repository:
+            guard let growth = repository else { return name }
+            return growth.worktreesAdded > 0
+                ? L("\(name) · +\(growth.worktreesAdded) worktrees", "\(name) · +\(growth.worktreesAdded) worktree")
+                : L("\(name) · \(growth.worktreesNow) worktrees", "\(name) · \(growth.worktreesNow) worktree")
+        case .worktree: return L("New worktree \(name)", "Worktree mới \(name)")
         case nil:
             return isRemainder ? L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác") : title
         }
@@ -160,6 +166,9 @@ extension GrowthFeedItem {
         case .otherAppData: return L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
         case .otherHome: return L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
         case .cache where path == nil: return L("Cache", "Cache")
+        case .repository:
+            let count = repository?.children.count ?? 0
+            return L("\(path?.abbreviatingHome ?? name ?? "") · \(count) growing items", "\(path?.abbreviatingHome ?? name ?? "") · \(count) mục tăng")
         default: return detail
         }
     }
@@ -175,6 +184,8 @@ extension GrowthFeedItem {
             let minutes = max(1, Int((seconds / 60).rounded()))
             let period = minutes >= 60 ? L("\(minutes / 60)h", "\(minutes / 60) giờ") : L("\(minutes) min", "\(minutes) phút")
             return L("Grew \(ByteFormat.string(bytes)) in \(period)", "Tăng \(ByteFormat.string(bytes)) trong \(period)")
+        case .worktreesAdded(let count):
+            return L("\(count) new worktrees duplicate build folders", "\(count) worktree mới nhân bản thư mục build")
         case nil: return nil
         }
     }
@@ -191,6 +202,7 @@ extension GrowthFeedItem {
         case .reveal: L("Show in Finder", "Mở Finder")
         case .prevent: L("Prevent", "Phòng ngừa")
         case .explain: L("Explain", "Giải thích")
+        case .worktrees: L("Worktrees", "Worktree")
         }
     }
 }
@@ -437,6 +449,7 @@ extension AppModel {
             ))
         }
         rows += projectSuggestions + regenerableCacheSuggestions
+        if let worktrees = staleWorktreeSuggestion { rows.append(worktrees) }
         let ordered = rows.filter { $0.bytes > 0 }.sorted { $0.tier == .safe && $1.tier != .safe || ($0.tier == .safe) == ($1.tier == .safe) && $0.bytes > $1.bytes }
         return Array(ordered.prefix(limit))
     }
@@ -562,6 +575,7 @@ extension AppModel {
         case .reveal: reveal(item)
         case .prevent(let checkID): showPrevention(checkID)
         case .explain: explainTheRest()
+        case .worktrees: showDetails(.worktrees)
         }
     }
 

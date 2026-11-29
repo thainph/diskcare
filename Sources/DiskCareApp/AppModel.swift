@@ -20,7 +20,10 @@ final class AppModel {
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
-    private(set) var report: ScanReport?
+    private(set) var report: ScanReport? {
+        // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
+        didSet { planCache = nil; manualCache = nil; worktreeCache = nil }
+    }
     private(set) var dockerReport: DockerReport?
     private(set) var space: VolumeSpace?
     /// Trend of the periodic free-space samples (nil until there are enough).
@@ -146,12 +149,14 @@ final class AppModel {
 
     @ObservationIgnored private var manualCache: (scannedAt: Date, candidates: [String: [CleanupCandidate]])?
 
-    /// Suggested items first, then anything picked by hand from the project list.
+    /// Suggested items first, then stale-worktree actions, then anything picked by hand from the project list.
     var selectableCandidates: [CleanupCandidate] {
-        let suggested = plan
-        let known = Set(suggested.map(\.path))
-        return suggested + manualCandidates.values.joined().filter { !known.contains($0.path) }
+        var known = Set(plan.map(\.path))
+        let worktree = worktreeCandidates.all.filter { known.insert($0.path).inserted }
+        return plan + worktree + manualCandidates.values.joined().filter { !known.contains($0.path) }
     }
+
+    @ObservationIgnored var worktreeCache: (key: WorktreeKey, value: WorktreeCandidates)?
 
     // MARK: Snapshot
 
@@ -447,6 +452,11 @@ final class AppModel {
             report = report?.replacing(root: root, with: rootReport) ?? rootReport
         }
         if let combined = ScanReport.combining(fresh) { report = combined }
+        if let current = report {
+            // Worktrees of the scanned repositories, wherever they are (measured when outside the roots).
+            scanStatus = ScanStatus(step: roots.count, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
+            report = await WorktreeDiscovery.discover(current, priority: priority, progress: progress)
+        }
 
         scanStatus = ScanStatus(step: roots.count + 1, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
@@ -610,7 +620,7 @@ final class AppModel {
         guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
         isCleaning = true
         lastCleanupMessage = nil
-        let roots = report?.roots ?? settings.roots.map(ScanOptions.normalize)
+        let roots = report?.cleanupRoots ?? settings.roots.map(ScanOptions.normalize)
         let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
         let before = freeBytes
         Task {

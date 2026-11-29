@@ -34,6 +34,8 @@ public enum CleanupAction: String, Sendable, Codable {
     case deleteArtifact
     /// `git worktree remove` a clean, merged linked worktree (its branch is kept).
     case removeWorktree
+    /// `git worktree prune` in `mainRepositoryPath`: drops entries whose worktree directory is gone.
+    case pruneWorktrees
 }
 
 public struct CleanupCandidate: Sendable, Codable, Identifiable {

@@ -71,7 +71,8 @@ public enum GitInspector {
     }
 
     /// Runs git and returns trimmed stdout, or nil on a non-zero exit.
-    private static func run(_ directory: String, _ arguments: [String]) -> String? {
+    /// - Parameter input: written to git's stdin (e.g. a diff for `git patch-id`).
+    static func run(_ directory: String, _ arguments: [String], input: Data? = nil) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", directory] + arguments
@@ -82,10 +83,20 @@ public enum GitInspector {
         let output = Pipe()
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        if let stdin { process.standardInput = stdin } else { process.standardInput = FileHandle.nullDevice }
         do {
             try process.run()
         } catch {
             return nil
+        }
+        if let stdin, let input {
+            // Written from another thread: a large diff would otherwise fill both pipes and deadlock.
+            let writer = stdin.fileHandleForWriting
+            DispatchQueue.global(qos: Thread.current.qualityOfService == .background ? .background : .utility).async {
+                try? writer.write(contentsOf: input)
+                try? writer.close()
+            }
         }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()

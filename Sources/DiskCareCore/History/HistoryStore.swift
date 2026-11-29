@@ -20,6 +20,25 @@ public struct ScanRecord: Sendable, Codable, Identifiable, Equatable {
     }
 }
 
+/// A repository's totals at one scan (main checkout + linked worktrees).
+public struct RepositorySize: Sendable, Codable, Equatable {
+    public let mainPath: String
+    /// Linked worktrees (the main checkout not counted).
+    public let worktreeCount: Int
+    public let totalBytes: Int64
+    public let artifactBytes: Int64
+    /// Main checkout first.
+    public let worktreePaths: [String]
+
+    public init(mainPath: String, worktreeCount: Int, totalBytes: Int64, artifactBytes: Int64, worktreePaths: [String]) {
+        self.mainPath = mainPath
+        self.worktreeCount = worktreeCount
+        self.totalBytes = totalBytes
+        self.artifactBytes = artifactBytes
+        self.worktreePaths = worktreePaths
+    }
+}
+
 public struct FreeSpacePoint: Sendable, Codable, Equatable {
     public let date: Date
     public let freeBytes: Int64
@@ -189,6 +208,19 @@ public final class HistoryStore: @unchecked Sendable {
             at REAL NOT NULL
         );
         """,
+        // v4: per-repository totals (main checkout + linked worktrees) at each scan, for repository rows in
+        // the growth feed. Worktree paths are newline-separated, main checkout first.
+        """
+        CREATE TABLE repository_sizes (
+            scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            main_path TEXT NOT NULL,
+            worktree_count INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            artifact_bytes INTEGER NOT NULL,
+            worktree_paths TEXT NOT NULL,
+            PRIMARY KEY (scan_id, main_path)
+        ) WITHOUT ROWID;
+        """,
     ]
 
     func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -226,6 +258,15 @@ public final class HistoryStore: @unchecked Sendable {
                         [.int(id), .text($0.path), .int($0.totals.bytes), .int($0.artifactBytes)]
                     }
                 )
+                if let repositories = report.repositories {
+                    try database.run(
+                        "INSERT OR REPLACE INTO repository_sizes (scan_id, main_path, worktree_count, total_bytes, artifact_bytes, worktree_paths) VALUES (?, ?, ?, ?, ?, ?)",
+                        repositories.map {
+                            [.int(id), .text($0.mainPath), .int(Int64($0.linkedCount)), .int($0.totalBytes), .int($0.artifactBytes),
+                             .text($0.worktrees.filter { !$0.isPrunable }.map(\.path).joined(separator: "\n"))]
+                        }
+                    )
+                }
                 return ScanRecord(
                     id: id, scannedAt: Date(timeIntervalSince1970: report.scannedAt.timeIntervalSince1970),
                     roots: report.roots, scannedBytes: report.stats.bytes, regenerableBytes: report.regenerableBytes,
@@ -327,6 +368,22 @@ public final class HistoryStore: @unchecked Sendable {
             if let kind { sizes[path] = (kind, bytes) }
         }
         return sizes
+    }
+
+    /// Repository totals recorded with a scan, keyed by main checkout path.
+    public func repositorySizes(scanID: Int64) throws -> [String: RepositorySize] {
+        let rows = try locked {
+            try database.query(
+                "SELECT main_path, worktree_count, total_bytes, artifact_bytes, worktree_paths FROM repository_sizes WHERE scan_id = ?",
+                [.int(scanID)]
+            ) { row in
+                RepositorySize(
+                    mainPath: row.text(0), worktreeCount: Int(row.int(1)), totalBytes: row.int(2), artifactBytes: row.int(3),
+                    worktreePaths: row.text(4).split(separator: "\n").map(String.init)
+                )
+            }
+        }
+        return Dictionary(rows.map { ($0.mainPath, $0) }, uniquingKeysWith: { $1 })
     }
 
     public func workspaceSizes(scanID: Int64) throws -> [String: Int64] {

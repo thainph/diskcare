@@ -56,6 +56,14 @@ public struct ScanReport: Sendable, Codable {
     public let artifacts: [ArtifactEntry]
     /// Sorted by regenerable artifact size, largest first.
     public let workspaces: [WorkspaceEntry]
+    /// Repositories with linked worktrees, largest first (`WorktreeDiscovery`); nil before discovery.
+    public var repositories: [RepositoryGroup]? = nil
+    /// Worktrees (and their main checkouts) outside `roots` that discovery measured with an extra scan.
+    /// Their artifacts and workspaces are listed, but their bytes are not in `stats`.
+    public var externalPaths: [String]? = nil
+
+    /// Directories cleanup may work inside: the scan roots plus the extra worktree scans.
+    public var cleanupRoots: [String] { roots + (externalPaths ?? []) }
 
     public var regenerableBytes: Int64 { artifacts.reduce(0) { $0 + $1.totals.bytes } }
 
@@ -79,7 +87,9 @@ extension ScanReport {
             stats: stats,
             gitDurationSeconds: gitDurationSeconds + fresh.gitDurationSeconds,
             artifacts: (artifacts.filter { !isUnder($0.path) } + fresh.artifacts).sorted { $0.totals.bytes > $1.totals.bytes },
-            workspaces: (workspaces.filter { !isUnder($0.path) } + fresh.workspaces).sorted { $0.artifactBytes > $1.artifactBytes }
+            workspaces: (workspaces.filter { !isUnder($0.path) } + fresh.workspaces).sorted { $0.artifactBytes > $1.artifactBytes },
+            // Previous worktree groups until discovery runs on the complete pass.
+            repositories: repositories, externalPaths: externalPaths
         )
     }
 
