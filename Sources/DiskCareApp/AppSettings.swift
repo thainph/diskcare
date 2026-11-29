@@ -8,9 +8,13 @@ import Observation
 final class AppSettings {
     private let defaults = UserDefaults.standard
 
-    var roots: [String] {
-        didSet { defaults.set(roots, forKey: Keys.roots) }
+    /// Folders the project scan skips (it reads the whole home folder otherwise).
+    var excludedFolders: [String] {
+        didSet { defaults.set(excludedFolders, forKey: Keys.excludedFolders) }
     }
+    /// Scan folders from before DiskCare scanned all of home that lie outside it (other volumes):
+    /// no longer scanned, listed in Settings so the change is not silent.
+    private(set) var droppedScanRoots: [String]
     var idleDays: Int {
         didSet { defaults.set(idleDays, forKey: Keys.idleDays) }
     }
@@ -64,7 +68,6 @@ final class AppSettings {
 
     init() {
         defaults.register(defaults: [
-            Keys.roots: Self.defaultRoots(),
             Keys.idleDays: 30,
             Keys.minimumArtifactMB: 50,
             Keys.removeMergedWorktrees: false,
@@ -77,7 +80,8 @@ final class AppSettings {
             Keys.growthSensitivity: GrowthSensitivity.default.rawValue,
             Keys.dailyGrowthSummary: true,
         ])
-        roots = defaults.stringArray(forKey: Keys.roots) ?? []
+        excludedFolders = defaults.stringArray(forKey: Keys.excludedFolders) ?? []
+        droppedScanRoots = defaults.stringArray(forKey: Keys.droppedScanRoots) ?? []
         idleDays = defaults.integer(forKey: Keys.idleDays)
         minimumArtifactMB = defaults.integer(forKey: Keys.minimumArtifactMB)
         removeMergedWorktrees = defaults.bool(forKey: Keys.removeMergedWorktrees)
@@ -91,6 +95,12 @@ final class AppSettings {
         dailyGrowthSummary = defaults.bool(forKey: Keys.dailyGrowthSummary)
         ignoredProjects = Set(defaults.stringArray(forKey: Keys.ignoredProjects) ?? [])
         language = defaults.string(forKey: AppLanguage.defaultsKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
+        // The old "folders to scan" list: everything in home is scanned now, so only folders outside it are noted.
+        if let legacy = defaults.stringArray(forKey: Keys.legacyRoots) {
+            droppedScanRoots = HomeScanScope.rootsOutsideHome(legacy)
+            defaults.set(droppedScanRoots, forKey: Keys.droppedScanRoots)
+            defaults.removeObject(forKey: Keys.legacyRoots)
+        }
     }
 
     var criteria: CleanupCriteria {
@@ -110,16 +120,16 @@ final class AppSettings {
         )
     }
 
-    /// Common code folders that exist on this machine.
-    private static func defaultRoots() -> [String] {
-        let home = NSHomeDirectory()
-        let candidates = ["Workspace", "Tools", "Development", "Projects", "Code", "src", "dev"].map { home + "/" + $0 }
-        let existing = candidates.filter { FileManager.default.fileExists(atPath: $0) }
-        return existing.isEmpty ? [home] : existing
+    /// What the project scan reads: all of home minus the exclusions (checks Full Disk Access and the
+    /// cache catalog, so build it once per scan).
+    func scanScope() -> HomeScanScope {
+        HomeScanScope(userExcluded: excludedFolders)
     }
 
     private enum Keys {
-        static let roots = "roots"
+        static let legacyRoots = "roots"
+        static let excludedFolders = "excludedFolders"
+        static let droppedScanRoots = "droppedScanRoots"
         static let idleDays = "idleDays"
         static let minimumArtifactMB = "minimumArtifactMB"
         static let removeMergedWorktrees = "removeMergedWorktrees"

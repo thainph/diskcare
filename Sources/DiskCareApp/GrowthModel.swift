@@ -75,8 +75,12 @@ final class GrowthModel {
     }
 
     /// Records the folders a completed exploration found (cancelled ones are skipped by the store).
-    func didExplain(_ explanation: DiskExplanation) {
-        record(L("exploration", "lần phân tích")) { try $0.record(explanation: explanation) }
+    /// - Parameter forgetEarlier: the explorer read different folders before (the project scan's coverage changed).
+    func didExplain(_ explanation: DiskExplanation, forgetEarlier: Bool = false) {
+        record(L("exploration", "lần phân tích")) { store in
+            if forgetEarlier { try store.forgetObjectScans(.home) }
+            try store.record(explanation: explanation)
+        }
     }
 
     /// Writes to the store off the main thread, then reloads history and the feed (coalesced).

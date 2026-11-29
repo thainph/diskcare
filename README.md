@@ -44,9 +44,12 @@ Requirements: macOS 15 or later on Apple silicon (arm64).
    ```
 4. DiskCare appears in the menu bar (no Dock icon). Open it again from Finder/Spotlight to show the main window.
 
-**Recommended:** grant *Full Disk Access* (System Settings → Privacy & Security) so caches inside
-protected folders can be measured. Choose which folders to scan in **Settings** (defaults to
-`~/Workspace`, `~/Tools`, `~/Development`, `~/Projects`, `~/Code`… when present).
+DiskCare scans your **whole home folder** for projects, build folders and worktrees, wherever they
+were created. `~/Library`, the Trash, media folders (Pictures, Movies, Music) and known caches are
+measured separately; other volumes are never entered. Folders can be excluded in **Settings**.
+
+**Recommended:** grant *Full Disk Access* (System Settings → Privacy & Security): without it Desktop,
+Documents and Downloads are skipped (macOS would ask for each), as are caches inside protected folders.
 
 ### CLI only
 
@@ -60,8 +63,9 @@ The CLI is also inside the app: `/Applications/DiskCare.app/Contents/Resources/d
 ## CLI usage
 
 ```bash
-diskcare scan ~/Workspace ~/Tools --top 20         # what is using space, by kind / workspace
-diskcare clean ~/Workspace --idle-days 30          # cleanup plan (dry run)
+diskcare scan --top 20                             # whole home folder: what is using space, by kind / workspace
+diskcare scan ~/Workspace --exclude ~/Workspace/data   # or only some folders
+diskcare clean --idle-days 30                      # cleanup plan (dry run)
 diskcare clean ~/Workspace --kind .terraform --remove-merged-worktrees --apply
 
 diskcare caches                                    # global developer caches

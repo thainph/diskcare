@@ -16,8 +16,21 @@ public enum DiskAnalyzer {
         }
     }
 
-    static func report(from tree: ScanTree, inspectGit: Bool, priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil) -> ScanReport {
+    static func report(
+        from tree: ScanTree, inspectGit: Bool, priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil,
+        home: String = NSHomeDirectory()
+    ) -> ScanReport {
         let nodes = tree.nodes
+        // A dotfiles repository at home would make the whole home folder one project (and `git status` walk
+        // all of it). Hidden folders directly in home hold tool installs (`~/.nvm`, `~/.pyenv`, `~/.vscode`):
+        // even when they are git checkouts they are not projects, and their `node_modules` or `dist` is the
+        // tool itself. Projects nested inside them still count (`~/.codex/worktrees/…`).
+        let home = ScanOptions.normalize(home)
+        let toolFolders = home + "/."
+        let isToolFolder = { (path: String) in path.hasPrefix(toolFolders) && (path as NSString).deletingLastPathComponent == home }
+        let isWorkspace = { (node: DirectoryNode) in
+            node.path != home && !isToolFolder(node.path) && Self.isWorkspace(node)
+        }
         // Nearest enclosing workspace for every node; parents come first, so one forward pass suffices.
         var workspaceOf = [Int32](repeating: -1, count: nodes.count)
         for node in nodes {
@@ -31,6 +44,7 @@ public enum DiskAnalyzer {
         for node in nodes {
             guard let kind = node.artifact, kind.isRegenerable, node.total.bytes > 0 else { continue }
             let workspace = workspaceOf[Int(node.id)]
+            if workspace < 0, node.path.hasPrefix(toolFolders) { continue }
             let owner = node.parent >= 0 ? nodes[Int(node.parent)].latestSourceModification : 0
             artifacts.append(ArtifactEntry(
                 path: node.path, kind: kind, totals: node.total,
@@ -64,8 +78,10 @@ public enum DiskAnalyzer {
 
         let gitClock = ContinuousClock.now
         if inspectGit {
-            let infos = GitInspector.inspect(workspaces.map(\.path), priority: priority, progress: progress)
-            for index in workspaces.indices { workspaces[index].git = infos[index] }
+            // `git status` walks the whole repository: only where there is something to clean.
+            let inspected = gitCandidates(workspaces)
+            let infos = GitInspector.inspect(inspected.map { workspaces[$0].path }, priority: priority, progress: progress)
+            for (index, info) in zip(inspected, infos) { workspaces[index].git = info }
         }
         let gitDuration = (ContinuousClock.now - gitClock).seconds
 
@@ -77,6 +93,17 @@ public enum DiskAnalyzer {
             artifacts: artifacts.sorted { $0.totals.bytes > $1.totals.bytes },
             workspaces: workspaces.sorted { $0.artifactBytes > $1.artifactBytes }
         )
+    }
+
+    /// Indices of workspaces worth `git status`: those holding artifacts, worktrees, and the main
+    /// repositories of those worktrees. Scanning all of home finds many repositories with nothing to
+    /// clean (`~/.oh-my-zsh`, tool checkouts).
+    static func gitCandidates(_ workspaces: [WorkspaceEntry]) -> [Int] {
+        let mains = Set(workspaces.compactMap(\.mainRepositoryPath).map(ScanOptions.normalize))
+        return workspaces.indices.filter { index in
+            let workspace = workspaces[index]
+            return workspace.artifactCount > 0 || workspace.kind == .worktree || mains.contains(workspace.path)
+        }
     }
 
     private static func isWorkspace(_ node: DirectoryNode) -> Bool {

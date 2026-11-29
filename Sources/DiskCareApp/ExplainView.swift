@@ -130,11 +130,11 @@ struct ExplainCard: View {
                 }
             }
             Spacer(minLength: 8)
-            if row.containsProjects, !model.settings.roots.contains(row.path) {
-                Button(L("Add to scan roots", "Thêm vào thư mục quét")) { model.settings.roots.append(row.path) }
+            if row.containsProjects, model.settings.excludedFolders.contains(row.path) {
+                Button(L("Scan for projects", "Quét tìm dự án")) { model.settings.excludedFolders.removeAll { $0 == row.path } }
                     .controlSize(.small)
                     .secondaryActionStyle()
-                    .help(L("Scan this folder for projects from now on", "Từ nay quét cả thư mục này để tìm dự án"))
+                    .help(L("Stop excluding this folder from the project scan", "Thôi loại trừ thư mục này khỏi lần quét dự án"))
             }
             Text(ByteFormat.string(row.bytes)).font(.callout.weight(.semibold)).monospacedDigit()
             RevealInFinderButton(path: row.path)
@@ -190,7 +190,7 @@ struct ExplainCard: View {
 
 /// Privacy folders were skipped. Access is checked again whenever DiskCare becomes active, so
 /// right after granting it the hint turns into "read them now".
-private struct FullDiskAccessHint: View {
+struct FullDiskAccessHint: View {
     let folders: [String]
     let rerun: () -> Void
     @State private var granted = DiskExplorer.hasFullDiskAccess()

@@ -29,12 +29,14 @@ struct SpaceSegment: Identifiable {
     var help: String {
         switch kind {
         case .applications: L("/Applications and Homebrew", "/Applications và Homebrew")
-        case .projects: L("Everything inside your scan folders", "Toàn bộ thư mục dự án được quét")
+        case .projects: L("Git repositories, worktrees and build folders anywhere in your home folder",
+                          "Kho git, worktree và thư mục build ở bất kỳ đâu trong thư mục nhà")
         case .appData: L("~/Library/Application Support: chats, models, app projects. Report only.",
                          "~/Library/Application Support: tin nhắn, mô hình, dự án của ứng dụng. Chỉ xem.")
         case .caches: L("Package manager, browser and Xcode caches", "Cache của trình quản lý gói, trình duyệt và Xcode")
         case .docker: L("Images, containers, volumes and build cache", "Image, container, volume và build cache")
-        case .otherInHome: L("Home folder outside projects and caches", "Thư mục nhà ngoài dự án và cache")
+        case .otherInHome: L("Everything else in your home folder: downloads, documents, tools, ~/Library outside caches",
+                             "Phần còn lại của thư mục nhà: tải về, tài liệu, công cụ, ~/Library ngoài cache")
         case .system: L("macOS, other volumes, snapshots and anything not measured yet",
                         "macOS, các volume khác, snapshot và phần chưa đo")
         case .free: L("Free space right now", "Dung lượng đang trống")
@@ -136,7 +138,7 @@ extension GrowthFeedItem {
         let name = name ?? title
         switch kind {
         case .artifact, .cache, .dockerImage, .app, .homeFolder: return name
-        case .otherProjectFiles: return L("Other files in project folders", "File khác trong thư mục dự án")
+        case .otherProjectFiles: return L("Other scanned files (not build folders)", "File khác đã quét (không phải thư mục build)")
         case .dockerVolume: return L("Volume \(name)", "Volume \(name)")
         case .dockerBuildCache: return L("Docker build cache", "Docker build cache")
         case .dockerContainers: return L("Docker containers", "Container Docker")
@@ -251,11 +253,13 @@ extension AppModel {
         let explanation = explain.explanation
         var measured: [SpaceSegment] = [
             SpaceSegment(kind: .applications, bytes: explanation?.outsideHome.reduce(0) { $0 + $1.bytes } ?? 0),
-            SpaceSegment(kind: .projects, bytes: report?.stats.bytes ?? 0),
+            SpaceSegment(kind: .projects, bytes: report?.projectBytes ?? 0),
             SpaceSegment(kind: .appData, bytes: appData),
             SpaceSegment(kind: .caches, bytes: max(0, (cacheReport?.totalBytes ?? 0) - appData)),
             SpaceSegment(kind: .docker, bytes: dockerReport.map { $0.available ? $0.totalBytes : 0 } ?? 0),
-            SpaceSegment(kind: .otherInHome, bytes: explanation?.exploredBytes ?? 0),
+            // The project scan reads all of home; what is not in a project is ordinary home content,
+            // as is what the explorer reads outside the scan (~/Library, media folders).
+            SpaceSegment(kind: .otherInHome, bytes: (report.map { $0.stats.bytes - $0.projectBytes } ?? 0) + (explanation?.exploredBytes ?? 0)),
         ].filter { $0.bytes > 0 }
         // Never let measurements overlapping each other overflow the used space.
         var remaining = used

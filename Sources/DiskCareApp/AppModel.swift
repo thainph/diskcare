@@ -15,12 +15,14 @@ final class AppModel {
     let explain = ExplainModel()
     /// Global developer caches (~/Library/Caches, ~/.cache, package manager stores…).
     @ObservationIgnored private(set) lazy var caches = CachesModel(
-        scanRoots: { [settings] in settings.roots.map(ScanOptions.normalize) },
+        scanRoots: { [weak self] in self?.cacheScanRoots ?? [NSHomeDirectory()] },
         terraformDirs: { [weak self] in self?.report.map { $0.artifacts.filter { $0.kind == .terraform }.map(\.path) } },
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
     private(set) var report: ScanReport?
+    /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
+    @ObservationIgnored private(set) var scanScope: HomeScanScope?
     private(set) var dockerReport: DockerReport?
     private(set) var space: VolumeSpace?
     /// Trend of the periodic free-space samples (nil until there are enough).
@@ -88,6 +90,8 @@ final class AppModel {
     private static let spaceAlertState = "spaceAlertState"
     /// Free space and known bytes at the last exploration (`ExploreTrigger`).
     private static let exploreBaseline = "exploreBaseline"
+    /// Project scan roots and exclusions of the last recorded exploration.
+    private static let exploredCoverage = "exploredCoverage"
     /// Free-space check interval: resource values only, no scanning.
     static let spaceCheckInterval: Duration = .seconds(15 * 60)
 
@@ -185,7 +189,7 @@ final class AppModel {
         dockerReport = snapshot.docker
         if let caches = snapshot.caches { self.caches.restore(caches) }
         lastScanAt = snapshot.report?.scannedAt
-        if let report { growth.startWatching(report) }
+        if let report { growth.startWatching(report, excludedPaths: settings.scanScope().excludedPaths) }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }
@@ -415,15 +419,14 @@ final class AppModel {
 
     private(set) var scanStatus: ScanStatus?
 
-    /// Scans step by step — each root, then Docker, then caches — never several at once.
-    /// The UI updates after every root, keeping the previous results for roots not rescanned yet.
+    /// Scans step by step — the home folder, then Docker, then caches — never several at once.
     func performScan(priority: ScanPriority) async {
         guard !isScanning, !isCleaning else { return }
         isScanning = true
         // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
         growth.hold()
-        let roots = settings.roots.map(ScanOptions.normalize).filter { FileManager.default.fileExists(atPath: $0) }
-        let totalSteps = roots.count + 2
+        let scope = settings.scanScope()
+        let totalSteps = 3
         let progress = ScanProgress()
         let ticker = Task { [weak self] in
             while !Task.isCancelled {
@@ -438,17 +441,11 @@ final class AppModel {
             growth.release()
         }
 
-        var fresh: [ScanReport] = []
-        for (index, root) in roots.enumerated() {
-            scanStatus = ScanStatus(step: index + 1, totalSteps: totalSteps, title: L("Scanning \(root.abbreviatingHome)", "Đang quét \(root.abbreviatingHome)"))
-            progress.reset()
-            let rootReport = await DiskAnalyzer.analyze(ScanOptions(roots: [root], priority: priority, progress: progress))
-            fresh.append(rootReport)
-            report = report?.replacing(root: root, with: rootReport) ?? rootReport
-        }
-        if let combined = ScanReport.combining(fresh) { report = combined }
+        scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Scanning your home folder", "Đang quét thư mục nhà"))
+        report = await DiskAnalyzer.analyze(scope.scanOptions(priority: priority, progress: progress))
+        scanScope = scope
 
-        scanStatus = ScanStatus(step: roots.count + 1, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
+        scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
         self.dockerReport = dockerReport
         growth.didScanDocker(dockerReport)
@@ -456,11 +453,12 @@ final class AppModel {
         refreshFreeSpace()
         if let report {
             // `scans.free_bytes` keeps its original meaning: free space for important usage.
-            growth.didScan(report, freeBytes: space?.importantAvailableBytes, dockerBytes: dockerReport.available ? dockerReport.totalBytes : nil)
+            growth.didScan(report, freeBytes: space?.importantAvailableBytes, dockerBytes: dockerReport.available ? dockerReport.totalBytes : nil,
+                           excludedPaths: scope.excludedPaths)
         }
         evaluateSpaceAlerts()
 
-        scanStatus = ScanStatus(step: roots.count + 2, totalSteps: totalSteps, title: L("Measuring developer caches", "Đang đo cache"))
+        scanStatus = ScanStatus(step: 3, totalSteps: totalSteps, title: L("Measuring developer caches", "Đang đo cache"))
         progress.reset()
         await caches.refresh(priority: priority, progress: progress)
         saveSnapshot()
@@ -521,6 +519,13 @@ final class AppModel {
         return await task.value
     }
 
+    /// For the cache scan: home plus every project found, whose `.cargo/config.toml` (and their
+    /// parents') may point at shared build dirs and whose `.vscode/settings.json` may reference them.
+    var cacheScanRoots: [String] {
+        guard let report else { return [NSHomeDirectory()] }
+        return report.roots + report.workspaces.map(\.path)
+    }
+
     // MARK: Explain
 
     /// Bytes the scans account for: projects, caches (incl. app data) and Docker.
@@ -531,15 +536,23 @@ final class AppModel {
     /// Reads the home folder outside roots and caches, then remembers free space for the trigger.
     @discardableResult
     func explainDiskUsage(priority: ScanPriority) async -> DiskExplanation? {
+        let roots = report?.roots ?? [NSHomeDirectory()]
+        let scope = scanScope ?? settings.scanScope()
         var known = [KnownSource(name: "projects", bytes: report?.stats.bytes ?? 0),
                      KnownSource(name: "caches & app data", bytes: caches.report?.totalBytes ?? 0)]
         if let dockerReport, dockerReport.available { known.append(KnownSource(name: "Docker", bytes: dockerReport.totalBytes)) }
         let options = DiskExplorer.Options(
-            scanRoots: report?.roots ?? settings.roots.map(ScanOptions.normalize),
+            scanRoots: roots, scanExcluded: scope.excludedPaths,
             cachePaths: caches.report?.entries.flatMap(\.paths) ?? [], known: known, priority: priority
         )
         let result = await explain.run(options)
-        if let result { growth.didExplain(result) }
+        if let result {
+            // What the explorer reads depends on what the project scan covered; do not compare across a change.
+            let coverage = (roots + ["exclude:"] + scope.userExcluded.sorted()).joined(separator: "\n")
+            let changed = UserDefaults.standard.string(forKey: Self.exploredCoverage) != coverage
+            if !result.cancelled { UserDefaults.standard.set(coverage, forKey: Self.exploredCoverage) }
+            growth.didExplain(result, forgetEarlier: changed && !result.cancelled)
+        }
         if let available = result?.volume?.availableBytes {
             saveExploreBaseline(ExploreTrigger(availableBytes: available, knownBytes: knownBytes))
         }
@@ -610,7 +623,7 @@ final class AppModel {
         guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
         isCleaning = true
         lastCleanupMessage = nil
-        let roots = report?.roots ?? settings.roots.map(ScanOptions.normalize)
+        let roots = report?.roots ?? [NSHomeDirectory()]
         let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
         let before = freeBytes
         Task {

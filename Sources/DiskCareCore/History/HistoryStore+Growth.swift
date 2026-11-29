@@ -54,6 +54,12 @@ extension HistoryStore {
         try record(objects: objects, source: .home, totalBytes: explanation.exploredBytes, at: date ?? explanation.exploredAt)
     }
 
+    /// Forgets every measurement of `source`. For when what it covers changed (the explorer reads other
+    /// folders once the project scan covers all of home): comparing across would report moved folders as shrinking.
+    public func forgetObjectScans(_ source: TrackedObjectSource) throws {
+        try locked { try database.run("DELETE FROM object_scans WHERE source = ?", [.text(source.rawValue)]) }
+    }
+
     /// Stores one measurement of `source`: its objects plus the source total (objects may not cover all of it).
     public func record(objects: [TrackedObjectSize], source: TrackedObjectSource, totalBytes: Int64, at date: Date) throws {
         try locked {

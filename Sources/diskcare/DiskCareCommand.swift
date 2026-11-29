@@ -15,7 +15,7 @@ struct DiskCareCommand: ParsableCommand {
 
 /// Options shared by commands that scan the filesystem.
 struct ScanArguments: ParsableArguments {
-    @Argument(help: "Directories to scan (default: home, excluding ~/Library and privacy-protected folders).")
+    @Argument(help: "Directories to scan (default: the whole home folder except ~/Library, the Trash, media folders, catalogued caches and, without Full Disk Access, Desktop/Documents/Downloads).")
     var paths: [String] = []
 
     @Option(name: .long, help: "Exclude a path (repeatable).")
@@ -24,16 +24,14 @@ struct ScanArguments: ParsableArguments {
     @Option(name: .long, help: "Number of scanner threads.")
     var workers: Int?
 
+    @Flag(name: .long, help: "Scan like the app's automatic scans: one thread, background QoS, throttled I/O.")
+    var background = false
+
     var options: ScanOptions {
-        let home = NSHomeDirectory()
-        var excluded = Set(exclude)
-        if paths.isEmpty {
-            // Library is handled by dedicated cache scanners; the rest are TCC-protected and would prompt.
-            for name in ["Library", ".Trash", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music"] {
-                excluded.insert(home + "/" + name)
-            }
-        }
-        var options = ScanOptions(roots: paths.isEmpty ? [home] : paths, excludedPaths: excluded)
+        let priority: ScanPriority = background ? .background : .userInitiated
+        var options = paths.isEmpty
+            ? HomeScanScope(userExcluded: exclude).scanOptions(priority: priority)
+            : ScanOptions(roots: paths, excludedPaths: Set(exclude), priority: priority)
         if let workers { options.workerCount = workers }
         return options
     }
@@ -53,7 +51,15 @@ func printJSON(_ value: some Encodable) throws {
 }
 
 struct Scan: ParsableCommand {
-    static let configuration = CommandConfiguration(abstract: "Scan directories and report reclaimable artifacts.")
+    static let configuration = CommandConfiguration(
+        abstract: "Scan the home folder (or given directories) and report reclaimable artifacts.",
+        discussion: """
+        Examples:
+          diskcare scan --top 20                        # whole home folder
+          diskcare scan ~/Workspace --exclude ~/Workspace/data
+          diskcare scan --background --no-git           # like the app's automatic scans
+        """
+    )
 
     @OptionGroup var scan: ScanArguments
 
