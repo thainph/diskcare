@@ -153,6 +153,22 @@ public enum CleanupPlanner {
     }
 }
 
+extension CleanupPlanner {
+    /// Build folders outside any git repository (a loose `node_modules`, a project without git), picked by
+    /// hand like the ones in repositories. Idle days come from the folder that owns each one.
+    public static func looseCandidates(_ report: ScanReport, now: Date = Date()) -> [CleanupCandidate] {
+        report.artifacts.filter { $0.workspacePath == nil && $0.kind.isRegenerable && $0.totals.bytes > 0 }.map { artifact in
+            CleanupCandidate(
+                action: .deleteArtifact, path: artifact.path, kind: artifact.kind,
+                bytes: artifact.totals.bytes, hardlinkedBytes: artifact.totals.hardlinkedBytes,
+                idleDays: artifact.projectLastChangeAt.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) },
+                workspacePath: nil, mainRepositoryPath: nil, reason: "outside any repository, picked by hand"
+            )
+        }
+        .sorted { $0.bytes > $1.bytes }
+    }
+}
+
 extension ScanReport {
     /// Whole-worktree removal is offered only when worktree discovery found nothing against it (ignored files
     /// git would delete, a locked or excluded worktree). Reports without discovery keep the old rule.

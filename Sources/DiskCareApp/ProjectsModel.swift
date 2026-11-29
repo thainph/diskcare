@@ -97,8 +97,7 @@ struct PlainRepository: Identifiable {
 }
 
 extension AppModel {
-    /// Repositories that are not part of a worktree group and have build folders, largest builds first;
-    /// build folders outside any repository last, as one entry keyed "".
+    /// Repositories that are not part of a worktree group and have build folders, largest builds first.
     var plainRepositories: [PlainRepository] {
         guard let report else { return [] }
         let grouped = Set(repositories.flatMap { $0.worktrees.map(\.path) })
@@ -109,6 +108,31 @@ extension AppModel {
         }
         result.sort { $0.buildBytes > $1.buildBytes }
         return result
+    }
+
+    /// Build folders outside any git repository: the "Outside repositories" card.
+    var looseBuilds: [CleanupCandidate] {
+        report.map { CleanupPlanner.looseCandidates($0) } ?? []
+    }
+
+    /// Every build folder the Projects page shows a checkbox for (plain repositories and loose ones).
+    /// Worktree builds are picked through their worktree.
+    var visibleBuilds: [CleanupCandidate] {
+        plainRepositories.flatMap(\.builds) + looseBuilds
+    }
+
+    /// Build folders the cleanup plan suggests (idle repositories, leftovers): marked stale on the page.
+    var idleBuildPaths: Set<String> {
+        Set(plan.filter { $0.action == .deleteArtifact }.map(\.path))
+    }
+
+    /// Drops picks the page no longer shows (a repository that gained worktrees, a folder that is gone),
+    /// so nothing hidden is cleaned. Called whenever the report changes.
+    func pruneSelections() {
+        let builds = Set(visibleBuilds.map(\.path))
+        selectedPlanPaths.formIntersection(builds)
+        let worktrees = Set(repositories.flatMap(\.linkedWorktrees).map(\.path).filter { worktreeCandidates.manual[$0] != nil })
+        worktreeSelection.formIntersection(worktrees)
     }
 
     /// Feed growth of the artifacts below `path` (inside repository rows too).

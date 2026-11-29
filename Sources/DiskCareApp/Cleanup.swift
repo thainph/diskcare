@@ -118,10 +118,9 @@ extension AppModel {
 
     // MARK: Selections per page
 
-    /// Build folders picked in repositories without worktrees.
+    /// Build folders picked on the Projects page that it still shows (repositories without worktrees, loose ones).
     var selectedRepositoryBuilds: [CleanupCandidate] {
-        manualCandidates.values.joined().filter { $0.action == .deleteArtifact && selectedPlanPaths.contains($0.path) }
-            + plan.filter { $0.action == .deleteArtifact && selectedPlanPaths.contains($0.path) && $0.workspacePath == nil }
+        visibleBuilds.filter { selectedPlanPaths.contains($0.path) }
     }
 
     func pageSelection(_ section: MainSection) -> PageSelection? {
@@ -367,6 +366,9 @@ struct ReviewSheet: View {
     @Bindable var model: AppModel
     let request: ReviewRequest
     @Environment(\.dismiss) private var dismiss
+    /// Ignored files beyond build folders in each worktree to remove, read again when the sheet opens
+    /// (worktree name → files, nil = git could not tell); nil while reading.
+    @State private var ignoredNow: [(name: String, files: [String]?)]?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -392,7 +394,7 @@ struct ReviewSheet: View {
             .frame(maxHeight: 320)
             .fixedSize(horizontal: false, vertical: lines.count < 7)
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
-            ForEach(warnings, id: \.self) { warning in
+            ForEach(warnings + ignoredWarnings, id: \.self) { warning in
                 Text(warning)
                     .font(.callout)
                     .foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
@@ -400,6 +402,13 @@ struct ReviewSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if removedWorktrees.count > 0, ignoredNow == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("Listing ignored files in the worktrees…", "Đang liệt kê file bị ignore trong worktree…"))
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -413,11 +422,14 @@ struct ReviewSheet: View {
                 }
                 .keyboardShortcut(.defaultAction)
                 .primaryActionStyle()
+                // Like the selection bar: nothing is cleaned while a scan is changing what is listed.
+                .disabled(model.isScanning || model.isCleaning)
             }
             .controlSize(.large)
         }
         .padding(22)
         .frame(width: 560)
+        .task { await readIgnoredFiles() }
     }
 
     private var confirmTitle: String {
@@ -469,21 +481,48 @@ struct ReviewSheet: View {
             warnings.append(L("\(unmerged.count) worktrees have an unmerged branch: \(names). Their commits stay on the branch; only the working folder is deleted.",
                               "\(unmerged.count) worktree có nhánh chưa merge: \(names). Commit vẫn còn trên nhánh, chỉ thư mục làm việc bị xoá."))
         }
-        let ignored = removed.compactMap { worktree -> String? in
-            guard let files = worktree.ignoredUserFiles, !files.isEmpty else { return nil }
-            return "\((worktree.path as NSString).lastPathComponent): " + files.prefix(4).joined(separator: ", ")
-                + (files.count > 4 ? L(" and \(files.count - 4) more", " và \(files.count - 4) mục khác") : "")
-        }
-        if !ignored.isEmpty {
-            warnings.append(L("Ignored files deleted with the worktrees (not via the Trash): ", "File bị ignore sẽ bị xoá cùng worktree (không qua Thùng rác): ")
-                + ignored.prefix(4).joined(separator: "; ") + (ignored.count > 4 ? L("; and \(ignored.count - 4) more worktrees", "; và \(ignored.count - 4) worktree khác") : ""))
-        }
         let volumes = (request.docker?.items ?? []).filter { $0.action == .removeVolume && $0.backup }
         if !volumes.isEmpty {
             warnings.append(L("\(volumes.map(\.label).joined(separator: ", ")) will be backed up to ~/DiskCareBackups and checked before deletion.",
                               "\(volumes.map(\.label).joined(separator: ", ")) sẽ được sao lưu vào ~/DiskCareBackups và kiểm tra trước khi xoá."))
         }
         return warnings
+    }
+
+    /// Paths of the worktrees this request removes.
+    private var removedWorktrees: [String] {
+        request.projects.filter { $0.action == .removeWorktree }.map(\.path)
+    }
+
+    /// Ignored files read now, not at scan time: files created since are listed too.
+    private var ignoredWarnings: [String] {
+        guard let ignoredNow else { return [] }
+        let unknown = ignoredNow.filter { $0.files == nil }.map(\.name)
+        let listed = ignoredNow.compactMap { entry -> String? in
+            guard let files = entry.files, !files.isEmpty else { return nil }
+            return "\(entry.name): " + files.prefix(4).joined(separator: ", ")
+                + (files.count > 4 ? L(" and \(files.count - 4) more", " và \(files.count - 4) mục khác") : "")
+        }
+        var warnings: [String] = []
+        if !listed.isEmpty {
+            warnings.append(L("Ignored files deleted with the worktrees (not via the Trash): ", "File bị ignore sẽ bị xoá cùng worktree (không qua Thùng rác): ")
+                + listed.prefix(4).joined(separator: "; ") + (listed.count > 4 ? L("; and \(listed.count - 4) more worktrees", "; và \(listed.count - 4) worktree khác") : ""))
+        }
+        if !unknown.isEmpty {
+            warnings.append(L("Could not list ignored files (\(unknown.joined(separator: ", "))): everything in the folder will be deleted.",
+                              "Không liệt kê được file bị ignore (\(unknown.joined(separator: ", "))): mọi thứ trong thư mục sẽ bị xoá."))
+        }
+        return warnings
+    }
+
+    /// Reads ignored files of the worktrees to remove, off the main thread.
+    private func readIgnoredFiles() async {
+        let paths = removedWorktrees
+        guard !paths.isEmpty else { return }
+        let read = await Task.detached(priority: .userInitiated) {
+            paths.map { path in ((path as NSString).lastPathComponent, WorktreeGit.ignoredUserFiles(path)) }
+        }.value
+        ignoredNow = read.map { (name: $0.0, files: $0.1) }
     }
 
     private var note: String {

@@ -22,7 +22,10 @@ final class AppModel {
 
     private(set) var report: ScanReport? {
         // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
-        didSet { planCache = nil; manualCache = nil; worktreeCache = nil }
+        didSet {
+            planCache = nil; manualCache = nil; worktreeCache = nil
+            pruneSelections()
+        }
     }
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
@@ -44,6 +47,9 @@ final class AppModel {
     var worktreeFocus: String?
     /// Docker parts ticked on the Docker page; the build cache is preselected.
     var dockerSelection = DockerCleanupSelection()
+    /// Safe cache ids already offered once (ticked or not), so a rescan does not tick them again.
+    @ObservationIgnored var seenSafeCacheIDs: Set<String> = []
+    @ObservationIgnored var sawDockerBuildCache = false
     /// The review sheet: exactly what one confirmation cleans.
     var reviewRequest: ReviewRequest?
     /// Prevention checks, shown inline where they help (repository cards, Caches, Docker).
@@ -320,9 +326,14 @@ final class AppModel {
     }
 
     /// Safe items start ticked on the Caches and Docker pages (re-created automatically).
+    /// Only what newly appeared: a safe item the user unticked stays unticked after the next scan.
     func preselectSafe() {
-        caches.selection.formUnion(caches.report?.allSafeIDs ?? [])
-        if dockerBuildCacheBytes > 0 { dockerSelection.buildCache = true }
+        let safe = Set(caches.report?.allSafeIDs ?? [])
+        caches.selection.formUnion(safe.subtracting(seenSafeCacheIDs))
+        seenSafeCacheIDs.formUnion(safe)
+        let hasBuildCache = dockerBuildCacheBytes > 0
+        if hasBuildCache, !sawDockerBuildCache { dockerSelection.buildCache = true }
+        sawDockerBuildCache = hasBuildCache
     }
 
     private func refreshStatusDetail(_ progress: ScanProgress) {
@@ -429,15 +440,16 @@ final class AppModel {
             return
         }
         guard baseline.shouldExplore(availableBytes: space.availableBytes, knownBytes: knownBytes, totalBytes: space.totalBytes),
-              let result = await explainDiskUsage(priority: .background), !result.cancelled else { return }
+              let result = await explainDiskUsage(priority: .background), !result.cancelled, settings.notifyGrowth else { return }
         let content = UNMutableNotificationContent()
         let lost = ByteFormat.string(baseline.availableBytes - space.availableBytes)
         content.title = L("\(lost) of free space went somewhere new", "\(lost) dung lượng trống đã đi đâu đó mới")
         let top = result.unexplained.prefix(3).map { "\($0.path.abbreviatingHome) \(ByteFormat.string($0.bytes))" }
         content.body = top.isEmpty
-            ? L("Your projects and caches do not explain it. Open DiskCare › Details › The rest.",
-                "Dự án và cache không giải thích được. Mở DiskCare › Chi tiết › Phần còn lại.")
-            : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ") + "."
+            ? L("Your projects and caches do not explain it. Open DiskCare › Everything else.",
+                "Dự án và cache không giải thích được. Mở DiskCare › Còn lại.")
+            : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ")
+                + L(". See DiskCare › Everything else.", ". Xem DiskCare › Còn lại.")
         try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "explain", content: content, trigger: nil))
     }
 
@@ -505,10 +517,18 @@ final class AppModel {
             if let first = failures.first { message += L(". Failed: \(first.0) – \(first.1)", ". Lỗi: \(first.0) – \(first.1)") }
             lastCleanupMessage = message
             isCleaning = false
-            selectedPlanPaths.removeAll()
-            worktreeSelection.removeAll()
-            caches.selection.removeAll()
-            dockerSelection = DockerCleanupSelection()
+            // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
+            if !projects.isEmpty {
+                selectedPlanPaths.removeAll()
+                worktreeSelection.removeAll()
+            }
+            let cleanedCaches = Set(targets.map(\.id))
+            caches.selection.subtract(cleanedCaches)
+            seenSafeCacheIDs.subtract(cleanedCaches)
+            if !dockerItems.isEmpty {
+                dockerSelection = DockerCleanupSelection()
+                sawDockerBuildCache = false
+            }
             scan(priority: .background)
         }
     }

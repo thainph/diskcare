@@ -41,6 +41,8 @@ extension Notification.Name {
     static let showMainWindow = Notification.Name("DiskCare.showMainWindow")
     /// A notification was clicked: show the Overview.
     static let showOverview = Notification.Name("DiskCare.showOverview")
+    /// The "free space went somewhere new" notification was clicked: show Everything else.
+    static let showRest = Notification.Name("DiskCare.showRest")
 }
 
 /// Menu bar label. It is always alive, so it also hosts app-level window opening.
@@ -72,6 +74,11 @@ private struct MenuBarLabel: View {
                 openWindow(id: MainWindow.windowID)
                 NSApp.activate()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .showRest)) { _ in
+                model.selectedSection = .rest
+                openWindow(id: MainWindow.windowID)
+                NSApp.activate()
+            }
     }
 }
 
@@ -98,9 +105,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         false
     }
 
-    /// Every DiskCare notification (space, growth, daily summary) opens the Overview.
+    /// DiskCare notifications open the Overview; "free space went somewhere new" opens Everything else.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        await MainActor.run { NotificationCenter.default.post(name: .showOverview, object: nil) }
+        let name: Notification.Name = response.notification.request.identifier == "explain" ? .showRest : .showOverview
+        await MainActor.run { NotificationCenter.default.post(name: name, object: nil) }
     }
 
     /// Still shown while DiskCare is the active app (e.g. the main window is in front).

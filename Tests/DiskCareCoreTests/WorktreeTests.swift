@@ -426,6 +426,11 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(Set(env.ignoredUserFiles ?? []) == [".env.local", "data/", ".claude/"], "listed for the review sheet")
         #expect(Set(WorktreeCleanup.removalCandidates(report, idleDays: 0).map(\.path)) == [scanned(base + "/wt-build"), scanned(base + "/wt-env")])
 
+        // The review re-reads them: a file created after the scan is listed too.
+        try write(base + "/wt-env/tools/data/cache.db", "")  // matches the ignored `data/`
+        #expect(Set(WorktreeGit.ignoredUserFiles(base + "/wt-env") ?? []).contains("tools/data/"))
+        #expect(!(env.ignoredUserFiles ?? []).contains("tools/data/"), "the scan's list is older")
+
         let candidate = CleanupCandidate(action: .removeWorktree, path: scanned(base + "/wt-env"), kind: nil, bytes: 0, hardlinkedBytes: 0,
                                          idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
         let outcome = Cleaner.execute([candidate], roots: report.cleanupRoots, mode: .delete, log: DeletionLog(path: base + "/log")).first

@@ -85,10 +85,9 @@ struct CachesPage: View {
             if let message = model.lastCleanupMessage {
                 StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
             }
-            PreventionHint(model: model,
-                           text: L("Each .terraform folder downloads its own providers. A shared plugin cache stores each version once.",
-                                   "Mỗi thư mục .terraform tải provider riêng. Plugin cache dùng chung chỉ lưu mỗi phiên bản một lần."),
-                           checkID: "terraform-plugin-cache", fallbackTitle: L("Turn on plugin cache", "Bật plugin cache"))
+            ForEach(model.pageHints(.caches), id: \.checkID) { hint in
+                PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
+            }
             if let report = caches.report {
                 group(.safe, report: report, caches: caches)
                 group(.rebuild, report: report, caches: caches)
@@ -172,10 +171,9 @@ struct DockerPage: View {
             if let report = model.dockerReport {
                 if report.available {
                     Text(intro(report))
-                    PreventionHint(model: model,
-                                   text: L("The build cache grows without limit. A garbage-collection cap keeps it at 20 GB.",
-                                           "Build cache tăng không giới hạn. Đặt giới hạn dọn tự động để giữ ở mức 20 GB."),
-                                   checkID: "docker-build-cache-gc", fallbackTitle: L("Set the cap", "Đặt giới hạn"))
+                    ForEach(model.pageHints(.docker), id: \.checkID) { hint in
+                        PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
+                    }
                     groups(report)
                 } else {
                     Card {
@@ -273,10 +271,9 @@ struct RestPage: View {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }
                 }
             }
-            PreventionHint(model: model,
-                           text: L("Local Time Machine snapshots keep space of deleted files until macOS thins them.",
-                                   "Snapshot Time Machine cục bộ giữ chỗ của file đã xoá cho tới khi macOS dọn chúng."),
-                           checkID: "time-machine-local-snapshots")
+            ForEach(model.pageHints(.rest), id: \.checkID) { hint in
+                PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
+            }
             let apps = appData
             if !apps.isEmpty {
                 ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {

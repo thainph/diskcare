@@ -16,12 +16,27 @@ struct ProjectsPage: View {
                 if let message = model.lastCleanupMessage {
                     StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
                 }
-                if staleCount > 0 {
-                    Button(L("Select all stale worktrees (\(staleCount))", "Chọn tất cả worktree cũ (\(staleCount))")) {
-                        model.selectAllStaleWorktrees()
+                let idleBuilds = model.idleBuildPaths.intersection(model.visibleBuilds.map(\.path))
+                if staleCount > 0 || !idleBuilds.isEmpty {
+                    HStack(spacing: 10) {
+                        if staleCount > 0 {
+                            Button(L("Select all stale worktrees (\(staleCount))", "Chọn tất cả worktree cũ (\(staleCount))")) {
+                                model.selectAllStaleWorktrees()
+                            }
+                        }
+                        if !idleBuilds.isEmpty {
+                            Button(L("Select stale build folders (\(idleBuilds.count))", "Chọn thư mục build cũ (\(idleBuilds.count))")) {
+                                model.selectedPlanPaths.formUnion(idleBuilds)
+                            }
+                            .help(L("Build folders of repositories untouched for \(model.settings.idleDays)+ days",
+                                    "Thư mục build của repo không đụng tới hơn \(model.settings.idleDays) ngày"))
+                        }
                     }
                     .secondaryActionStyle()
                     .disabled(model.isCleaning)
+                }
+                ForEach(model.pageHints(.projects), id: \.checkID) { hint in
+                    PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
                 }
                 if model.report == nil {
                     Card {
@@ -37,6 +52,8 @@ struct ProjectsPage: View {
                     ForEach(plain) { repository in
                         PlainRepositoryCard(model: model, repository: repository).id(repository.id)
                     }
+                    let loose = model.looseBuilds
+                    if !loose.isEmpty { LooseBuildsCard(model: model, builds: loose).id("loose-builds") }
                 }
             }
             .onAppear { scroll(proxy) }
@@ -336,25 +353,60 @@ private struct PlainRepositoryCard: View {
     let repository: PlainRepository
 
     var body: some View {
-        let idle = repository.workspace.idleDays()
-        let isStale = (idle ?? 0) >= model.settings.idleDays
+        BuildFoldersCard(
+            model: model, key: repository.id, name: repository.name, base: repository.id, builds: repository.builds,
+            detail: L("\(repository.workspace.path.abbreviatingHome) · build folders \(ByteFormat.string(repository.buildBytes))",
+                      "\(repository.workspace.path.abbreviatingHome) · thư mục build \(ByteFormat.string(repository.buildBytes))"),
+            total: repository.workspace.totals.bytes
+        )
+    }
+}
+
+/// Build folders outside any git repository (a loose node_modules, a project without git).
+private struct LooseBuildsCard: View {
+    @Bindable var model: AppModel
+    let builds: [CleanupCandidate]
+
+    var body: some View {
+        let bytes = builds.reduce(Int64(0)) { $0 + $1.bytes }
+        BuildFoldersCard(
+            model: model, key: "loose-builds", name: L("Outside repositories", "Ngoài repository"), base: nil, builds: builds,
+            detail: L("Build folders that belong to no git repository · \(ByteFormat.string(bytes))",
+                      "Thư mục build không thuộc kho git nào · \(ByteFormat.string(bytes))"),
+            total: bytes
+        )
+    }
+}
+
+/// A card of build folders with checkboxes: idle ones (the cleanup plan) are marked stale and can be
+/// picked together.
+private struct BuildFoldersCard: View {
+    @Bindable var model: AppModel
+    let key: String
+    let name: String
+    /// Rows show paths relative to this folder; nil shows them from home.
+    let base: String?
+    let builds: [CleanupCandidate]
+    let detail: String
+    let total: Int64
+
+    var body: some View {
+        let idle = model.idleBuildPaths.intersection(builds.map(\.path))
         VStack(alignment: .leading, spacing: 0) {
             CardHeaderRow(
-                model: model, key: repository.id, name: repository.name,
-                chips: isStale ? [(L("stale", "cũ"), .stale)] : [],
-                detail: L("\(repository.workspace.path.abbreviatingHome) · build folders \(ByteFormat.string(repository.buildBytes))",
-                          "\(repository.workspace.path.abbreviatingHome) · thư mục build \(ByteFormat.string(repository.buildBytes))"),
-                total: repository.workspace.totals.bytes, growth: model.growth(ofPath: repository.id), abnormal: false,
-                selectTitle: isStale ? L("Select builds", "Chọn build") : nil
+                model: model, key: key, name: name,
+                chips: idle.isEmpty ? [] : [(builds.count == idle.count ? L("stale", "cũ") : L("\(idle.count) stale", "\(idle.count) cũ"), .stale)],
+                detail: detail, total: total, growth: base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
+                selectTitle: idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ")
             ) {
-                model.selectedPlanPaths.formUnion(repository.builds.map(\.path))
-                model.expandedRepositories.insert(repository.id)
+                model.selectedPlanPaths.formUnion(idle)
+                model.expandedRepositories.insert(key)
             }
-            if model.expandedRepositories.contains(repository.id) {
+            if model.expandedRepositories.contains(key) {
                 VStack(spacing: 0) {
-                    ForEach(repository.builds) { build in
+                    ForEach(builds) { build in
                         Divider()
-                        BuildFolderRow(model: model, repository: repository, build: build)
+                        BuildFolderRow(model: model, base: base, build: build, isStale: idle.contains(build.path))
                     }
                 }
             }
@@ -365,18 +417,22 @@ private struct PlainRepositoryCard: View {
 
 private struct BuildFolderRow: View {
     @Bindable var model: AppModel
-    let repository: PlainRepository
+    let base: String?
     let build: CleanupCandidate
+    let isStale: Bool
 
     var body: some View {
-        let relative = String(build.path.dropFirst(repository.id.count + 1))
+        let name = base.map { String(build.path.dropFirst($0.count + 1)) } ?? build.path.abbreviatingHome
         HStack(spacing: 12) {
             Toggle(isOn: $model[planSelected: build.path]) { EmptyView() }
                 .toggleStyle(.checkbox)
                 .labelsHidden()
-                .accessibilityLabel(relative)
+                .accessibilityLabel(name)
             VStack(alignment: .leading, spacing: 2) {
-                Text(relative).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 6) {
+                    Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    if isStale, let days = build.idleDays { Chip(text: L("idle \(days)d", "\(days) ngày không dùng"), style: .stale) }
+                }
                 Text([build.kind?.displayName, build.kind.map { L("restore: \($0.restoreHint)", "khôi phục: \($0.restoreHint)") }]
                         .compactMap { $0 }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -390,7 +446,7 @@ private struct BuildFolderRow: View {
         }
         .padding(.vertical, 10)
         .padding(.leading, 52).padding(.trailing, 16)
-        .background(model.selectedPlanPaths.contains(build.path) ? Color.accentColor.opacity(0.08) : .clear)
+        .background(model.selectedPlanPaths.contains(build.path) ? Color.accentColor.opacity(0.08) : (isStale ? Color.orange.opacity(0.05) : .clear))
     }
 }
 

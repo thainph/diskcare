@@ -171,15 +171,16 @@ struct PreventionHint: View {
     var okText: String?
 
     var body: some View {
+        // Nothing until the check has run; then only while it is not satisfied (or with `okText`).
         let result = model.doctor.results.first { $0.id == checkID }
         let isOK = result?.status == .ok
-        if !isOK || okText != nil {
+        if result != nil, !isOK || okText != nil {
             HStack(spacing: 10) {
                 Image(systemName: "lightbulb").foregroundStyle(Color.accentColor)
                 Text(isOK ? okText ?? "" : text).font(.callout).foregroundStyle(Color(red: 0.04, green: 0.29, blue: 0.6))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !isOK, let action = result?.actions.first {
+                if !isOK, let action = result.flatMap(Self.primaryAction) {
                     Button(action == .applyFix ? (fallbackTitle ?? action.label) : action.label) {
                         model.doctor.perform(action, checkID: checkID, model: model)
                     }
@@ -191,6 +192,65 @@ struct PreventionHint: View {
             .padding(.horizontal, 12).padding(.vertical, 10)
             .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+    }
+}
+
+/// A prevention check placed on a page, with its text in the interface language.
+struct PageHint {
+    let checkID: String
+    let text: String
+    var fallbackTitle: String?
+}
+
+extension AppModel {
+    /// Every prevention check of a page (the hint hides itself once the check is satisfied). Worktree
+    /// duplication is shown per repository card instead.
+    func pageHints(_ section: MainSection) -> [PageHint] {
+        switch section {
+        case .projects:
+            [PageHint(checkID: "cargo-build-cache",
+                      text: L("Each Rust project and worktree compiles its dependencies into its own target/. sccache shares compiled crates.",
+                              "Mỗi dự án Rust và worktree build dependency vào target/ riêng. sccache dùng chung kết quả biên dịch."),
+                      fallbackTitle: L("Turn on sccache", "Bật sccache")),
+             PageHint(checkID: "npm-to-pnpm",
+                      text: L("npm and yarn projects copy every dependency into their own node_modules; pnpm hard-links them from one store.",
+                              "Dự án npm và yarn sao chép dependency vào node_modules riêng; pnpm hard-link từ một kho chung."))]
+        case .caches:
+            [PageHint(checkID: "terraform-plugin-cache",
+                      text: L("Each .terraform folder downloads its own providers. A shared plugin cache stores each version once.",
+                              "Mỗi thư mục .terraform tải provider riêng. Plugin cache dùng chung chỉ lưu mỗi phiên bản một lần."),
+                      fallbackTitle: L("Turn on plugin cache", "Bật plugin cache")),
+             PageHint(checkID: "pnpm-global-virtual-store",
+                      text: L("pnpm's global virtual store lets projects link installed packages instead of keeping their own copies.",
+                              "Global virtual store của pnpm cho dự án liên kết tới gói đã cài thay vì giữ bản riêng."))]
+        case .docker:
+            [PageHint(checkID: "docker-build-cache-gc",
+                      text: L("The build cache grows without limit. A garbage-collection cap keeps it at 20 GB.",
+                              "Build cache tăng không giới hạn. Đặt giới hạn dọn tự động để giữ ở mức 20 GB."),
+                      fallbackTitle: L("Set the cap", "Đặt giới hạn"))]
+        case .rest:
+            [PageHint(checkID: "time-machine-local-snapshots",
+                      text: L("Local Time Machine snapshots keep the space of deleted files until macOS thins them.",
+                              "Snapshot Time Machine cục bộ giữ chỗ của file đã xoá cho tới khi macOS dọn chúng."))]
+        case .overview:
+            []
+        }
+    }
+}
+
+extension PreventionHint {
+    /// The action that prevents the problem: a config fix, a command or a guide before cleaning or rechecking.
+    static func primaryAction(_ result: CheckResult) -> CheckAction? {
+        func rank(_ action: CheckAction) -> Int {
+            switch action {
+            case .applyFix: 0
+            case .run: 1
+            case .open: 2
+            case .cleanArtifacts: 3
+            case .recheck: 4
+            }
+        }
+        return result.actions.min { rank($0) < rank($1) }
     }
 }
 
