@@ -172,12 +172,14 @@ public enum DoctorError: Error, Sendable, CustomStringConvertible {
     case unknownCheck(String)
     case notAutoFixable(String)
     case fileChangedSinceProposal(String)
+    case disabled(String)
 
     public var description: String {
         switch self {
         case .unknownCheck(let id): "unknown check: \(id) (available: \(Doctor.checks.map(\.id).joined(separator: ", ")))"
         case .notAutoFixable(let id): "\(id) has no automatic fix"
         case .fileChangedSinceProposal(let path): "\(path.abbreviatingHome) changed since the fix was proposed; re-run doctor"
+        case .disabled(let reason): reason
         }
     }
 }

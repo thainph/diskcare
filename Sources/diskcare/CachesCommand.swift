@@ -99,6 +99,7 @@ struct CachesClean: ParsableCommand {
 
     func validate() throws {
         if ids.isEmpty && !allSafe { throw ValidationError("Pass cache ids or --all-safe.") }
+        if apply { try refuseInMeasurementRun() }
     }
 
     func run() throws {

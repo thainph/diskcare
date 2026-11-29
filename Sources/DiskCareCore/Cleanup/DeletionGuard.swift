@@ -29,10 +29,13 @@ public struct DeletionGuard: Sendable {
     /// Resolved on the first check, not when the guard is made: listing code builds guards it may never use,
     /// and resolving touches ~50 locations.
     private let chains: Lazy<(protected: Set<FileID>, roots: Set<FileID>)>
+    /// Set in a measurement run (`SupportDirectory.destructiveActionsRefusal`): every path is refused.
+    let refusal: String?
 
     public init(roots: [String], home: String = NSHomeDirectory(), environment: [String: String] = ProcessInfo.processInfo.environment) {
         let rootIDs = roots.compactMap { Self.identity(followingLinks: $0) }
         self.roots = rootIDs
+        refusal = SupportDirectory.destructiveActionsRefusal(environment: environment)
         let protected = Self.protectedLocations(home: home, environment: environment)
         chains = Lazy { (Set(protected.flatMap(Self.chain)), Set(roots.flatMap(Self.chain))) }
     }
@@ -74,6 +77,7 @@ public struct DeletionGuard: Sendable {
 
     public func approveRemoval(_ path: String) -> Verdict {
         func refuse(_ problem: String) -> Verdict { Verdict(identity: nil, problem: problem) }
+        if let refusal { return refuse(refusal) }
         if let problem = Self.pathProblem(path) { return refuse(problem) }
         guard let canonical = Self.canonicalDirectory(path) else {
             return refuse(insideRoots(Self.deepestExistingAncestor(of: path), includingSelf: true) ? Self.missingReason(path) : "outside scan roots")
@@ -92,6 +96,7 @@ public struct DeletionGuard: Sendable {
 
     public func approveEmptying(_ path: String) -> Verdict {
         func refuse(_ problem: String) -> Verdict { Verdict(identity: nil, problem: problem) }
+        if let refusal { return refuse(refusal) }
         if let problem = Self.pathProblem(path) { return refuse(problem) }
         guard let canonical = Self.canonicalDirectory(path), let id = Self.identity(followingLinks: canonical) else {
             return refuse(Self.missingReason(path))

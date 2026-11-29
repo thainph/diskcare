@@ -39,6 +39,11 @@ extension AppModel {
 
     func review(_ request: ReviewRequest) {
         guard !request.isEmpty, !isCleaning else { return }
+        if let refusal = SupportDirectory.destructiveActionsRefusal() {
+            cleanupResult = CleanupResult(cleaned: 0, total: 0, skipped: 0, freedBytes: nil, movedToTrash: false,
+                                          failures: [(title: "DiskCare", error: refusal)])
+            return
+        }
         reviewRequest = request
     }
 

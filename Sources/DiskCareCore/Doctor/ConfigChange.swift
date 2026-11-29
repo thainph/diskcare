@@ -25,7 +25,8 @@ public struct ConfigChange: Sendable, Codable, Equatable {
 
     /// Backs up the existing file (`<path>.diskcare-backup-<timestamp>`) and writes the new contents.
     /// Fails if the file changed since the change was proposed. Symlinked dotfiles are edited in place.
-    public func apply(now: Date = Date()) throws -> AppliedChange {
+    public func apply(now: Date = Date(), environment: [String: String] = ProcessInfo.processInfo.environment) throws -> AppliedChange {
+        if let refusal = SupportDirectory.destructiveActionsRefusal(environment: environment) { throw DoctorError.disabled(refusal) }
         let fileManager = FileManager.default
         let current = try? String(contentsOfFile: path, encoding: .utf8)
         guard current == originalContents else { throw DoctorError.fileChangedSinceProposal(path) }
