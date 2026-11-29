@@ -35,9 +35,9 @@ enum DiskStatus {
 
     var color: Color {
         switch self {
-        case .ok: .green
-        case .attention: .orange
-        case .critical: .red
+        case .ok: Theme.success
+        case .attention: Theme.abnormal
+        case .critical: Theme.destructive
         }
     }
 }

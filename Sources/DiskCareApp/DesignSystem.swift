@@ -2,21 +2,76 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
-/// One color per source, used consistently in the sidebar and the breakdown bar.
+/// The Aurora Glass theme (from Devdy): one token per role, light and dark following the macOS appearance.
+/// Text uses SF Pro and numbers SF Mono (system fonts; Devdy's Inter ships only as woff2, which CoreText
+/// cannot load).
+enum Theme {
+    /// A color with a light and a dark value, resolved by the view's appearance.
+    static func dynamic(_ light: UInt32, _ dark: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(hex: dark, alpha: darkAlpha) : NSColor(hex: light, alpha: lightAlpha)
+        })
+    }
+
+    static let background = dynamic(0xF7F7FC, 0x080A18)
+    static let foreground = dynamic(0x10132A, 0xF1F3F9)
+    /// Glass surfaces: translucent over the aurora (no live blur: the aurora is already soft).
+    static let card = dynamic(0xFFFFFF, 0x181C32, lightAlpha: 0.78, darkAlpha: 0.72)
+    /// Same surfaces when Reduce Transparency is on.
+    static let cardSolid = dynamic(0xFFFFFF, 0x141830)
+    /// The floating toolbar at the bottom of the window.
+    static let bar = dynamic(0xFFFFFF, 0x181C32, lightAlpha: 0.9, darkAlpha: 0.92)
+    static let sidebar = dynamic(0xF1F1F8, 0x060714, lightAlpha: 0.85, darkAlpha: 0.62)
+    static let border = dynamic(0xDCDDEA, 0x2E3354)
+    static let glassBorder = dynamic(0xDCDDEA, 0xA5A0FF, darkAlpha: 0.16)
+    static let muted = dynamic(0xEEEEF6, 0x23274A)
+    static let mutedForeground = dynamic(0x5B5F78, 0xB2B9D4)
+    static let primary = dynamic(0x4F46E5, 0x8E88F7)
+    static let primaryForeground = dynamic(0xFFFFFF, 0x0B0A24)
+    static let primarySoft = dynamic(0x4F46E5, 0x8E88F7, lightAlpha: 0.12, darkAlpha: 0.16)
+    static let success = dynamic(0x047857, 0x34D399)
+    static let successSoft = dynamic(0x047857, 0x34D399, lightAlpha: 0.10, darkAlpha: 0.14)
+    static let warning = dynamic(0xB45309, 0xFBBF24)
+    static let warningSoft = dynamic(0xB45309, 0xFBBF24, lightAlpha: 0.10, darkAlpha: 0.12)
+    /// Abnormal growth: the pulsing orange of the space map, its chip and rows.
+    static let abnormal = dynamic(0xEA580C, 0xFB923C)
+    static let abnormalText = dynamic(0x9A3412, 0xFDBA74)
+    static let abnormalSoft = dynamic(0xEA580C, 0xFB923C, lightAlpha: 0.10, darkAlpha: 0.14)
+    static let destructive = dynamic(0xDC2626, 0xF87171)
+    static let destructiveSoft = dynamic(0xDC2626, 0xF87171, lightAlpha: 0.08, darkAlpha: 0.12)
+    /// Categories, as in the ring, the sidebar dots and the space map.
+    static let projects = dynamic(0x6366F1, 0x818CF8)
+    static let caches = dynamic(0x14B8A6, 0x2DD4BF)
+    static let docker = dynamic(0xA855F7, 0xC084FC)
+    static let rest = dynamic(0xA3A8BF, 0x4B5272)
+    /// The free part of the ring.
+    static let free = dynamic(0x10132A, 0xFFFFFF, lightAlpha: 0.06, darkAlpha: 0.07)
+
+    /// Devdy's type scale: 11 meta, 12 body, 13 row titles, 14 titles.
+    static func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font { .system(size: size, weight: weight) }
+    static func mono(_ size: CGFloat, _ weight: Font.Weight = .medium) -> Font { .system(size: size, weight: weight, design: .monospaced) }
+}
+
+extension NSColor {
+    convenience init(hex: UInt32, alpha: CGFloat = 1) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255, blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+    }
+}
+
+/// One color per source, used consistently in the sidebar, the ring and the space map.
 enum SpaceSource {
     case projects, caches, docker
 
     var color: Color {
         switch self {
-        case .projects: Color(red: 0.04, green: 0.39, blue: 0.81)
-        case .caches: Color(red: 0.05, green: 0.58, blue: 0.53)
-        case .docker: Color(red: 0.49, green: 0.23, blue: 0.93)
+        case .projects: Theme.projects
+        case .caches: Theme.caches
+        case .docker: Theme.docker
         }
     }
 }
 
-/// Card container with an optional title, used for content blocks in the main window. Content sits on
-/// an opaque layer so text keeps its contrast whatever is behind the window.
+/// Card container with an optional title, used for content blocks in the main window.
 struct Card<Content: View>: View {
     var title: String?
     var systemImage: String?
@@ -26,9 +81,9 @@ struct Card<Content: View>: View {
         VStack(alignment: .leading, spacing: 12) {
             if let title {
                 Label {
-                    Text(title).font(.headline)
+                    Text(title).font(Theme.font(14, .semibold))
                 } icon: {
-                    if let systemImage { Image(systemName: systemImage).foregroundStyle(.secondary) }
+                    if let systemImage { Image(systemName: systemImage).foregroundStyle(Theme.mutedForeground) }
                 }
             }
             content()
@@ -39,47 +94,131 @@ struct Card<Content: View>: View {
     }
 }
 
-/// Fixed, opaque colors for content. The window itself is never translucent: what is behind it
-/// (other apps, the wallpaper, an inactive window) must not change how the page looks.
+/// Kept for the windows without the aurora (Settings, Welcome): same tokens.
 enum Palette {
-    static let pageBackground = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 0.115, alpha: 1) : NSColor(red: 0.953, green: 0.957, blue: 0.965, alpha: 1)
-    })
-
-    static let card = Color(nsColor: NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 0.175, alpha: 1) : .white
-    })
+    static let pageBackground = Theme.background
+    static let card = Theme.card
 }
 
 enum Metrics {
-    static let cardRadius: CGFloat = 18
+    static let cardRadius: CGFloat = 14
     static let pagePadding: CGFloat = 24
 }
 
+/// Glass surface: translucent card fill and a hairline border; solid with Reduce Transparency.
+private struct GlassSurface<S: InsettableShape>: ViewModifier {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        content
+            .background(reduceTransparency ? Theme.cardSolid : Theme.card, in: shape)
+            .overlay(shape.strokeBorder(Theme.glassBorder, lineWidth: 1))
+    }
+}
+
 extension View {
-    /// Solid-enough surface for readable content (cards, lists).
+    /// Glass surface for content (cards, lists).
     func contentSurface(cornerRadius: CGFloat = Metrics.cardRadius) -> some View {
-        background(Palette.card, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(.separator.opacity(0.5), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
+        modifier(GlassSurface(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)))
     }
 
-    /// The page's main action: the system's accent-colored button. (`.glassProminent` turns
-    /// near-black when disabled and loses the accent color on content backgrounds.)
+    /// Glass surface in any shape (tiles, pieces of a card split into lazy rows).
+    func glassSurface<S: InsettableShape>(_ shape: S) -> some View {
+        modifier(GlassSurface(shape: shape))
+    }
+
+    /// The page's main action: the theme's primary button.
     func primaryActionStyle() -> some View {
-        buttonStyle(.borderedProminent).tint(.accentColor)
+        buttonStyle(ThemeButtonStyle(kind: .primary))
     }
 
     func secondaryActionStyle() -> some View {
-        buttonStyle(.bordered)
+        buttonStyle(ThemeButtonStyle(kind: .secondary))
     }
 
     /// Marks a view that shows the scan progress on screen, so the scan refreshes its detail line.
     func followsScanProgress(_ model: AppModel) -> some View {
         onAppear { model.scanProgressViewers += 1 }
             .onDisappear { model.scanProgressViewers = max(0, model.scanProgressViewers - 1) }
+    }
+}
+
+/// Devdy buttons: one height per control size (28 / 32 / 36), primary indigo or outlined glass.
+struct ThemeButtonStyle: ButtonStyle {
+    enum Kind { case primary, secondary, destructive, ghost }
+    let kind: Kind
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let height: CGFloat = switch controlSize {
+        case .mini, .small: 28
+        case .large, .extraLarge: 36
+        default: 32
+        }
+        configuration.label
+            .font(Theme.font(height >= 36 ? 13 : 12, kind == .primary ? .semibold : .medium))
+            .lineLimit(1)
+            .padding(.horizontal, height >= 32 ? 12 : 9)
+            .frame(minHeight: height)
+            .foregroundStyle(foreground)
+            .background(background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay {
+                if kind == .secondary || kind == .destructive {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.glassBorder)
+                }
+            }
+            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.45)
+            .contentShape(Rectangle())
+    }
+
+    private var foreground: Color {
+        switch kind {
+        case .primary: Theme.primaryForeground
+        case .secondary: Theme.foreground
+        case .destructive: Theme.destructive
+        case .ghost: Theme.mutedForeground
+        }
+    }
+
+    private var background: Color {
+        switch kind {
+        case .primary: Theme.primary
+        case .secondary, .destructive: Theme.card
+        case .ghost: .clear
+        }
+    }
+}
+
+/// Icon-only row action (28 pt), with its name for VoiceOver and as a tooltip.
+struct IconAction: View {
+    let systemImage: String
+    let label: String
+    var tint: Color = Theme.mutedForeground
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 13, weight: .medium))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(IconActionStyle(tint: tint))
+        .help(label)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct IconActionStyle: ButtonStyle {
+    let tint: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isEnabled ? tint : Theme.border)
+            .background(configuration.isPressed ? Theme.muted : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 }
 
@@ -93,7 +232,7 @@ enum SafetyTier {
     case reportOnly
 }
 
-/// Disk state in words and color (color never alone).
+/// Disk state in words and color (color never alone): a soft chip, with a breathing dot when it needs attention.
 struct StatusPill: View {
     let status: DiskStatus
 
@@ -106,15 +245,29 @@ struct StatusPill: View {
     }
 
     var body: some View {
-        Text(status.title)
-            .font(.callout.weight(.semibold))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 3)
-            .foregroundStyle(color)
-            .background(color.opacity(0.15), in: Capsule())
+        HStack(spacing: 6) {
+            if status != .ok {
+                BreathingDot(color: color, size: 6, glow: false)
+            }
+            Text(status.title)
+        }
+        .font(Theme.font(11, .bold))
+        .padding(.horizontal, 9)
+        .frame(height: 22)
+        .foregroundStyle(textColor)
+        .background(color.opacity(0.14), in: Capsule())
+        .overlay(Capsule().strokeBorder(color.opacity(0.35), lineWidth: 1))
     }
 
     var color: Color { status.color }
+
+    private var textColor: Color {
+        switch status {
+        case .ok: Theme.success
+        case .attention: Theme.abnormalText
+        case .critical: Theme.destructive
+        }
+    }
 }
 
 /// Ring showing the free share of the disk.
@@ -138,7 +291,7 @@ struct RingGauge: View {
                 VStack(spacing: 0) {
                     Text(fraction.formatted(.percent.precision(.fractionLength(0))))
                         .font(.system(size: size * 0.18, weight: .bold, design: .rounded))
-                    Text(L("free", "trống")).font(.caption).foregroundStyle(.secondary)
+                    Text(L("free", "trống")).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 }
             }
         }
@@ -158,8 +311,8 @@ struct StatusBanner: View {
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? .orange : .green)
-            Text(message).font(.callout).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(isError ? Theme.abnormal : Theme.success)
+            Text(message).font(Theme.font(13)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             if let onDismiss {
                 Button(action: onDismiss) { Image(systemName: "xmark") }
@@ -168,7 +321,7 @@ struct StatusBanner: View {
             }
         }
         .padding(10)
-        .background((isError ? Color.orange : Color.green).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        .background((isError ? Theme.abnormal : Theme.success).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
@@ -233,7 +386,7 @@ struct ScanStatusView: View {
             HStack(spacing: 4) {
                 Text(status.title).lineLimit(1).truncationMode(.middle)
                 if !status.detail.isEmpty {
-                    Text("· \(status.detail)").foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    Text("· \(status.detail)").foregroundStyle(Theme.mutedForeground).monospacedDigit().lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 Text("\(status.step)/\(status.totalSteps)").foregroundStyle(.tertiary).monospacedDigit()
@@ -243,5 +396,14 @@ struct ScanStatusView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(L("Scan step \(status.step) of \(status.totalSteps): \(status.title)",
                               "Bước quét \(status.step)/\(status.totalSteps): \(status.title)"))
+    }
+}
+
+extension ByteFormat {
+    /// "58.8G": the sidebar's narrow column.
+    static func compact(_ bytes: Int64) -> String {
+        let parts = string(bytes).split(separator: " ")
+        guard parts.count == 2, let unit = parts[1].first else { return string(bytes) }
+        return "\(parts[0])\(unit == "B" ? "B" : String(unit))"
     }
 }
