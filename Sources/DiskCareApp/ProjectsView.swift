@@ -119,59 +119,116 @@ struct RevealButton: View {
     }
 }
 
-/// Sortable table of every repository and worktree.
-struct WorkspacesTable: View {
-    let workspaces: [WorkspaceEntry]
-    @State private var sortOrder = [KeyPathComparator(\WorkspaceRow.artifactBytes, order: .reverse)]
-
-    var body: some View {
-        Table(rows, sortOrder: $sortOrder) {
-            TableColumn(L("Project", "Dự án"), value: \.name) { row in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(row.name)
-                    Text(row.path.abbreviatingHome).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                }
+/// Every repository and worktree as readable rows: nothing is cut off by narrow columns.
+struct WorkspacesList: View {
+    enum Sort: String, CaseIterable, Identifiable {
+        case buildFiles, total, idle, name
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .buildFiles: L("Build files", "File build")
+            case .total: L("Total size", "Tổng dung lượng")
+            case .idle: L("Longest unused", "Lâu không dùng nhất")
+            case .name: L("Name", "Tên")
             }
-            TableColumn(L("Build files", "File build"), value: \.artifactBytes) { Text(ByteFormat.string($0.artifactBytes)).monospacedDigit() }
-                .width(90)
-            TableColumn(L("Total", "Tổng"), value: \.totalBytes) { Text(ByteFormat.string($0.totalBytes)).monospacedDigit() }
-                .width(80)
-            TableColumn(L("Last activity", "Hoạt động gần nhất"), value: \.idleDays) { Text(idleText($0.idleDays == Int.max ? nil : $0.idleDays)) }
-                .width(110)
-            TableColumn("Git", value: \.state)
-                .width(min: 120, ideal: 200)
-            TableColumn("") { RevealButton(path: $0.path) }
-                .width(24)
         }
     }
 
-    private var rows: [WorkspaceRow] {
-        workspaces.map(WorkspaceRow.init).sorted(using: sortOrder)
+    let workspaces: [WorkspaceEntry]
+    @State private var sort = Sort.buildFiles
+    @State private var showAll = false
+    private let collapsedCount = 20
+
+    var body: some View {
+        let rows = sorted
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text(L("\(rows.count) projects", "\(rows.count) dự án")).font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Picker(L("Sort by", "Sắp xếp theo"), selection: $sort) {
+                    ForEach(Sort.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+            }
+            .padding(.bottom, 8)
+            if rows.isEmpty {
+                Text(L("No projects found.", "Không tìm thấy dự án nào.")).foregroundStyle(.secondary).padding(.vertical, 12)
+            }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array((showAll ? rows : Array(rows.prefix(collapsedCount))).enumerated()), id: \.element.id) { index, workspace in
+                    if index > 0 { Divider() }
+                    WorkspaceRowView(workspace: workspace).padding(.vertical, 8)
+                }
+            }
+            if rows.count > collapsedCount {
+                Button(showAll ? L("Show less", "Thu gọn") : L("Show all \(rows.count) projects", "Hiện tất cả \(rows.count) dự án")) {
+                    showAll.toggle()
+                }
+                .buttonStyle(.link)
+                .padding(.top, 8)
+            }
+        }
+    }
+
+    private var sorted: [WorkspaceEntry] {
+        switch sort {
+        case .buildFiles: workspaces.sorted { $0.artifactBytes > $1.artifactBytes }
+        case .total: workspaces.sorted { $0.totals.bytes > $1.totals.bytes }
+        case .idle: workspaces.sorted { ($0.idleDays() ?? Int.max) > ($1.idleDays() ?? Int.max) }
+        case .name: workspaces.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
     }
 }
 
-struct WorkspaceRow: Identifiable {
-    let id: String
-    let path: String
-    let name: String
-    let artifactBytes: Int64
-    let totalBytes: Int64
-    let idleDays: Int
-    let state: String
+/// One project: name and git state on the left, sizes on the right, full path below.
+struct WorkspaceRowView: View {
+    let workspace: WorkspaceEntry
 
-    init(_ workspace: WorkspaceEntry) {
-        id = workspace.path
-        path = workspace.path
-        name = URL(fileURLWithPath: workspace.path).lastPathComponent
-        artifactBytes = workspace.artifactBytes
-        totalBytes = workspace.totals.bytes
-        idleDays = workspace.idleDays() ?? Int.max
-        var parts = [workspace.kind == .worktree ? "worktree" : "repo"]
-        if let git = workspace.git {
-            parts.append(git.branch ?? "?")
-            if git.uncommittedChanges > 0 { parts.append("uncommitted") }
-            if git.mergedInto != nil { parts.append("merged") }
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(workspace.name).font(.body.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                    Badge(text: workspace.kind == .worktree ? "worktree" : "repo",
+                          color: workspace.kind == .worktree ? .indigo : .secondary)
+                }
+                Text(workspace.path.abbreviatingHome)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(workspace.path)
+                badges
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(ByteFormat.string(workspace.artifactBytes)).font(.body.weight(.semibold)).monospacedDigit()
+                Text(L("build files", "file build")).font(.caption2).foregroundStyle(.secondary)
+                Text(L("total \(ByteFormat.string(workspace.totals.bytes))", "tổng \(ByteFormat.string(workspace.totals.bytes))"))
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+            .fixedSize()
+            RevealButton(path: workspace.path)
         }
-        state = parts.joined(separator: " · ")
     }
+
+    @ViewBuilder
+    private var badges: some View {
+        HStack(spacing: 5) {
+            Badge(text: idleText(workspace.idleDays()), color: .secondary, systemImage: "clock")
+            if let git = workspace.git {
+                Badge(text: git.branch ?? L("detached HEAD", "HEAD rời"), color: .blue, systemImage: "arrow.triangle.branch")
+                if git.uncommittedChanges > 0 {
+                    Badge(text: L("\(git.uncommittedChanges) uncommitted", "\(git.uncommittedChanges) file chưa commit"),
+                          color: .orange, systemImage: "pencil")
+                }
+                if let merged = git.mergedInto {
+                    Badge(text: L("merged into \(merged)", "đã merge vào \(merged)"), color: .green, systemImage: "checkmark")
+                }
+            }
+        }
+    }
+}
+
+private extension WorkspaceEntry {
+    var name: String { URL(fileURLWithPath: path).lastPathComponent }
 }
