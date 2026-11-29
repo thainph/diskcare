@@ -77,9 +77,7 @@ public struct GrowthEntry: Sendable, Codable, Identifiable, Equatable {
 /// Scan history in SQLite (WAL). Safe to share across threads; calls are serialized.
 public final class HistoryStore: @unchecked Sendable {
     public static var defaultPath: String {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
-        return base.appendingPathComponent("DiskCare/history.sqlite").path
+        SupportDirectory.path + "/history.sqlite"
     }
 
     /// Artifacts/workspaces smaller than this are not stored (keeps the DB small: a home scan
