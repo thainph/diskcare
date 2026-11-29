@@ -5,6 +5,11 @@ import Foundation
 /// changed, so fast growth (e.g. a Rust `target/` filling the disk) is reported within minutes. The rest of
 /// the home folder (dotfile caches, browsers, editors) is not watched: it never wakes the app.
 ///
+/// Re-measuring walks a whole artifact (a Rust `target/` can hold tens of thousands of files), so it is gated:
+/// the changed directories alone are listed first (no recursion), which bounds how much the artifact can have
+/// grown. Only a bound that could reach an alert threshold pays for the full walk. When FSEvents drops events
+/// and reports a whole subtree instead, the volume's loss of free space bounds the growth of every artifact in it.
+///
 /// Callbacks run on a private background queue; hop to the main actor for UI work.
 public final class GrowthWatcher: @unchecked Sendable {
     public struct Configuration: Sendable {
@@ -97,12 +102,32 @@ public final class GrowthWatcher: @unchecked Sendable {
     private let onMeasure: @Sendable ([Measurement]) -> Void
     private let onAlert: @Sendable (Alert) -> Void
     private let onBatch: (@Sendable (FSEventBatch) -> Void)?
+    private let measure: @Sendable (String) -> Int64
     private let queue = DispatchQueue(label: "dev.diskcare.growth-watcher", qos: .utility)
-    private let measureQueue = DispatchQueue(label: "dev.diskcare.growth-measure", qos: .utility)
+    private let measureQueue = DispatchQueue(label: "dev.diskcare.growth-measure", qos: .background)
+
+    /// What changed in one artifact since it was last handled: its changed directories, or the whole subtree
+    /// (FSEvents dropped or coalesced events, or a new artifact).
+    private struct Change {
+        var directories = Set<String>()
+        var whole = false
+        /// Walk whatever the bounds say: a new artifact, or changes replayed from before the watcher started.
+        var mustWalk = false
+    }
 
     // State below is only touched on `queue`.
     private var tracked: [String: Tracked] = [:]
-    private var pending = Set<String>()
+    private var pending: [String: Change] = [:]
+    /// Growth the changed directories allow since the artifact was last walked (`growthBound`).
+    private var unmeasuredBound: [String: Int64] = [:]
+    /// Replaying events from the previous run (until `historyDone`): changes made while nothing watched.
+    private var replaying = false
+    /// Volume free space when dropped-event subtrees were last bounded (`freeSpaceBound`).
+    private var lastFreeBytes: Int64?
+    private let volumeFreeBytes: @Sendable (String) -> Int64?
+    /// Only touched on `measureQueue`: allocated bytes of the files directly in each directory when last listed.
+    private var directoryBytes: [String: Int64] = [:]
+    private static let maxRememberedDirectories = 100_000
     private var pendingSince: Date?
     private var settleItem: DispatchWorkItem?
     private var measuring = false
@@ -128,6 +153,8 @@ public final class GrowthWatcher: @unchecked Sendable {
         history: HistoryStore? = nil,
         onMeasure: @escaping @Sendable ([Measurement]) -> Void = { _ in },
         onBatch: (@Sendable (FSEventBatch) -> Void)? = nil,
+        measure: @escaping @Sendable (String) -> Int64 = GrowthWatcher.measure,
+        volumeFreeBytes: @escaping @Sendable (String) -> Int64? = GrowthWatcher.volumeFreeBytes,
         onAlert: @escaping @Sendable (Alert) -> Void
     ) {
         roots = report.roots
@@ -137,6 +164,8 @@ public final class GrowthWatcher: @unchecked Sendable {
         self.history = history
         self.onMeasure = onMeasure
         self.onBatch = onBatch
+        self.measure = measure
+        self.volumeFreeBytes = volumeFreeBytes
         self.onAlert = onAlert
         tracked = Self.trackedArtifacts(of: report)
     }
@@ -153,6 +182,8 @@ public final class GrowthWatcher: @unchecked Sendable {
         queue.sync {
             guard watcher == nil else { return true }
             let since = configuration.replayFromLastRun ? storedEventID() : nil
+            replaying = since != nil
+            lastFreeBytes = roots.first.flatMap(volumeFreeBytes)
             guard !watchedPaths.isEmpty else { return false }
             let watcher = FSEventsWatcher(
                 paths: watchedPaths, sinceWhen: since, latency: configuration.latency, exclusionPaths: Self.exclusionOrder(excludedPaths)
@@ -191,6 +222,8 @@ public final class GrowthWatcher: @unchecked Sendable {
                 merged[path] = entry
             }
             self.tracked = merged
+            // The scan measured everything: bounds start again from its sizes.
+            self.unmeasuredBound.removeAll()
         }
     }
 
@@ -245,15 +278,34 @@ public final class GrowthWatcher: @unchecked Sendable {
 
     // MARK: Event handling (on `queue`)
 
+    /// Handles a batch as if FSEvents delivered it (tests).
+    func ingest(_ batch: FSEventBatch) {
+        queue.sync { handle(batch) }
+    }
+
     private func handle(_ batch: FSEventBatch) {
         onBatch?(batch)
+        let replayed = replaying
+        if batch.historyDone { replaying = false }
         for directory in batch.directories {
-            if let artifact = locate(directory) { pending.insert(artifact) }
+            guard let artifact = locate(directory) else { continue }
+            if tracked[artifact]?.samples.count == 1, tracked[artifact]?.baseline == 0 {
+                // Just discovered: nothing to compare with.
+                pending[artifact, default: Change()].whole = true
+                pending[artifact, default: Change()].mustWalk = true
+            } else {
+                pending[artifact, default: Change()].directories.insert(directory)
+            }
         }
         for directory in batch.subtreesChanged {
-            if let artifact = locate(directory) { pending.insert(artifact) }
+            var artifacts = Set<String>()
+            if let artifact = locate(directory) { artifacts.insert(artifact) }
             let prefix = directory == "/" ? "/" : directory + "/"
-            for path in tracked.keys where path.hasPrefix(prefix) { pending.insert(path) }
+            for path in tracked.keys where path.hasPrefix(prefix) { artifacts.insert(path) }
+            for artifact in artifacts {
+                pending[artifact, default: Change()].whole = true
+                if replayed { pending[artifact, default: Change()].mustWalk = true }
+            }
         }
         if batch.historyDone || Date().timeIntervalSince(lastEventSave) > Self.eventIDSaveInterval {
             lastEventSave = Date()
@@ -275,15 +327,90 @@ public final class GrowthWatcher: @unchecked Sendable {
 
     private func measurePending() {
         guard !measuring, !pending.isEmpty else { return }
-        let paths = pending.sorted()
+        let changes = pending
         pending.removeAll()
         pendingSince = nil
         measuring = true
-        measureQueue.async { [weak self] in
-            let sizes = paths.map { (path: $0, bytes: Self.measure($0)) }
-            guard let self else { return }
-            queue.async { self.apply(sizes) }
+        let now = Date()
+        let freeDrop = changes.values.contains { $0.whole && !$0.mustWalk } ? freeSpaceBound() : 0
+        // Decided on `measureQueue` with what is known now; `apply` runs back on `queue`.
+        let candidates = changes.sorted { $0.key < $1.key }.compactMap { path, change -> (String, Change, Tracked, Int64)? in
+            tracked[path].map { (path, change, $0, unmeasuredBound[path] ?? 0) }
         }
+        measureQueue.async { [weak self] in
+            guard let self else { return }
+            var sizes: [(path: String, bytes: Int64)] = []
+            var bounds: [(path: String, bound: Int64)] = []
+            for (path, change, entry, boundSoFar) in candidates {
+                if !change.mustWalk {
+                    // A dropped-event subtree: whatever its files did, the artifact grew by at most what the volume lost.
+                    let bound = boundSoFar + (change.whole ? freeDrop : growthBound(change.directories))
+                    if !couldAlert(entry, grownBy: bound, at: now) {
+                        bounds.append((path, bound))
+                        continue
+                    }
+                }
+                sizes.append((path, measure(path)))
+            }
+            queue.async {
+                for (path, bound) in bounds { self.unmeasuredBound[path] = bound }
+                self.apply(sizes)
+            }
+        }
+    }
+
+    /// Free space the volume lost since the last call (0 when it gained): no artifact on it grew by more,
+    /// unless space freed elsewhere at the same time hides it until the next full scan.
+    private func freeSpaceBound() -> Int64 {
+        guard let free = roots.first.flatMap(volumeFreeBytes) else { return Int64.max / 4 }
+        defer { lastFreeBytes = free }
+        return max(0, (lastFreeBytes ?? free) - free)
+    }
+
+    /// Free bytes of the volume holding `path` (`statfs`, no purgeable space).
+    public static func volumeFreeBytes(_ path: String) -> Int64? {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { return nil }
+        return Int64(info.f_bavail) * Int64(info.f_bsize)
+    }
+
+    /// Upper bound on what the directories' own files grew since they were last listed: bytes added to
+    /// the ones listed before, all bytes of the others. Deletions are ignored. Runs on `measureQueue`.
+    private func growthBound(_ directories: Set<String>) -> Int64 {
+        if directoryBytes.count > Self.maxRememberedDirectories { directoryBytes.removeAll() }
+        var bound: Int64 = 0
+        for directory in directories {
+            let bytes = Self.directFileBytes(directory)
+            bound += max(0, bytes - (directoryBytes[directory] ?? 0))
+            directoryBytes[directory] = bytes
+        }
+        return bound
+    }
+
+    /// Whether growing by `bound` from its last measured size could alert (the same rules as `apply`).
+    private func couldAlert(_ entry: Tracked, grownBy bound: Int64, at now: Date) -> Bool {
+        guard bound > 0 else { return false }
+        let bytes = entry.current + bound
+        let measurement = Measurement(path: "", kind: entry.kind, bytes: bytes, previousBytes: entry.current,
+                                      baselineBytes: entry.baseline, measuredAt: now)
+        return !reasons(for: measurement, samples: entry.samples + [(now, bytes)]).isEmpty
+    }
+
+    /// Allocated bytes of the regular files directly in `directory`, without descending; 0 when it is gone.
+    static func directFileBytes(_ directory: String) -> Int64 {
+        guard let dir = opendir(directory) else { return 0 }
+        defer { closedir(dir) }
+        let descriptor = dirfd(dir)
+        var total: Int64 = 0
+        while let entry = readdir(dir) {
+            guard entry.pointee.d_type == DT_REG else { continue }
+            var info = stat()
+            let found = withUnsafePointer(to: entry.pointee.d_name) { name in
+                name.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { fstatat(descriptor, $0, &info, AT_SYMLINK_NOFOLLOW) == 0 }
+            }
+            if found { total += Int64(info.st_blocks) * 512 }
+        }
+        return total
     }
 
     private func apply(_ sizes: [(path: String, bytes: Int64)]) {
@@ -293,6 +420,7 @@ public final class GrowthWatcher: @unchecked Sendable {
         var alerts: [Alert] = []
         for (path, bytes) in sizes {
             guard var entry = tracked[path] else { continue }
+            unmeasuredBound[path] = nil
             let measurement = Measurement(
                 path: path, kind: entry.kind, bytes: bytes, previousBytes: entry.current,
                 baselineBytes: entry.baseline, measuredAt: now
@@ -348,7 +476,7 @@ public final class GrowthWatcher: @unchecked Sendable {
     }
 
     /// Re-measures one artifact subtree with the bulk scanner.
-    static func measure(_ path: String) -> Int64 {
+    public static func measure(_ path: String) -> Int64 {
         let tree = FileSystemScanner.scan(ScanOptions(roots: [path], workerCount: 2, priority: .background))
         return tree.stats.bytes
     }
