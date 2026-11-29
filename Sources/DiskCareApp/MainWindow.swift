@@ -506,7 +506,9 @@ struct DoctorPage: View {
             )
         } content: {
             Card(title: L("Checks", "Các mục kiểm tra"), systemImage: "stethoscope") {
-                DoctorView(report: model.report, caches: model.caches.report, showsHeader: false, listMaxHeight: nil)
+                DoctorView(report: model.report, caches: model.caches.report, showsHeader: false, listMaxHeight: nil) { kinds, days in
+                    model.reviewArtifacts(kinds: kinds, minimumIdleDays: days)
+                }
             }
         }
     }

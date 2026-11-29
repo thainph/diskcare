@@ -381,7 +381,8 @@ import Testing
         let environment = ["PATH": home + "/bin"]
         let context = DoctorContext(home: home, environment: environment, runCommand: { _, _, _ in nil }, measureSizes: false)
 
-        for check in Doctor.checks where check.supportsAutoFix {
+        // Docker's build cache cap only changes storage inside the engine's VM: no host directory.
+        for check in Doctor.checks where check.supportsAutoFix && check.id != DockerBuildCacheGCCheck().id {
             if let change = try check.proposedChange(context) { _ = try change.apply(now: Date()) }
             let locations = check.managedLocations(context)
             #expect(!locations.isEmpty, "\(check.id) configures something")

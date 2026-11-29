@@ -68,7 +68,11 @@ public struct NpmToPnpmCheck: DoctorCheck {
             finding: "\(projects.count) npm/yarn projects hold \(ByteFormat.string(total)) of node_modules that pnpm would hard-link from its shared store.",
             details: details,
             fix: "In each project: `pnpm import` (converts package-lock.json / yarn.lock to pnpm-lock.yaml), `rm -rf node_modules`, `pnpm install`; "
-                + "then update CI and scripts. Only where the team agrees to switch package manager."
+                + "then update CI and scripts. Only where the team agrees to switch package manager.",
+            actions: [
+                .cleanArtifacts(kinds: [.nodeModules], minimumIdleDays: 30),
+                .open(id: "pnpm-import-guide", title: "How to switch (pnpm import)", target: "https://pnpm.io/cli/import"),
+            ]
         )
     }
 
@@ -113,8 +117,14 @@ public struct PnpmGlobalVirtualStoreCheck: DoctorCheck {
         guard let pnpm = ProcessRunner.locate("pnpm", environment: context.environment, home: context.home) else {
             return CheckResult(id: id, title: title, status: .info, finding: "pnpm not found on PATH; nothing to configure.")
         }
-        guard let version = context.runCommand(pnpm, ["--version"], 5)?.split(separator: "\n").last.map(String.init) else {
-            return CheckResult(id: id, title: title, status: .info, finding: "Could not read the pnpm version (\(pnpm.abbreviatingHome) --version failed or timed out).")
+        // nvm/corepack shims can take several seconds on a cold start.
+        guard let version = context.runCommand(pnpm, ["--version"], 15)?.split(separator: "\n").last.map(String.init) else {
+            return CheckResult(id: id, title: title, status: .info,
+                               finding: "Could not read the pnpm version (\(pnpm.abbreviatingHome) --version failed or timed out).",
+                               details: ["Run `\(pnpm.abbreviatingHome) --version` in Terminal to see the error.",
+                                         "With corepack, a missing module error usually means corepack is older than the pnpm version it selected: "
+                                             + "update corepack (`npm install -g corepack@latest`) or pin a version (`corepack use pnpm@10`)."],
+                               actions: [.recheck])
         }
         let details = ["pnpm \(version) at \(pnpm.abbreviatingHome)"]
         guard Self.supports(version: version) else {
@@ -122,14 +132,17 @@ public struct PnpmGlobalVirtualStoreCheck: DoctorCheck {
                 id: id, title: title, status: .info,
                 finding: "pnpm \(version) is installed; the global virtual store needs pnpm ≥ 10.12.",
                 details: details,
-                fix: "Upgrade pnpm (`pnpm self-update` or `corepack use pnpm@latest`), then consider `\(Self.setting)=true`."
+                fix: "Upgrade pnpm (`pnpm self-update` or `corepack use pnpm@latest`), then consider `\(Self.setting)=true`.",
+                actions: [.run(id: "pnpm-self-update", title: "Upgrade pnpm", executable: pnpm, arguments: ["self-update"])]
             )
         }
         return CheckResult(
             id: id, title: title, status: .info,
             finding: "pnpm \(version) supports \(Self.setting) (experimental): node_modules would only contain symlinks into the store.",
             details: details,
-            fix: "`pnpm config set \(Self.setting) true --location=global`, then `pnpm install` per project. Experimental: some tools that resolve real paths may break."
+            fix: "`pnpm config set \(Self.setting) true --location=global`, then `pnpm install` per project. Experimental: some tools that resolve real paths may break.",
+            actions: [.run(id: "pnpm-enable-gvs", title: "Enable global virtual store", executable: pnpm,
+                           arguments: ["config", "set", Self.setting, "true", "--location=global"])]
         )
     }
 }

@@ -9,6 +9,37 @@ public enum CheckStatus: String, Sendable, Codable {
     case info
 }
 
+/// Something the user can do about a check, offered as a button. Every action is confirmed in the
+/// app first; the check is re-run afterwards.
+public enum CheckAction: Sendable, Codable, Equatable, Identifiable {
+    /// Edit the config file shown by `Doctor.proposedChange` (backed up first).
+    case applyFix
+    /// Run one command (no shell). `id` names the action for localized labels.
+    case run(id: String, title: String, executable: String, arguments: [String])
+    /// Review and delete build folders of these kinds in projects idle at least this long.
+    case cleanArtifacts(kinds: [ArtifactKind], minimumIdleDays: Int)
+    /// Open a file, folder, app or web page.
+    case open(id: String, title: String, target: String)
+    /// Run the check again (e.g. after a timeout).
+    case recheck
+
+    public var id: String {
+        switch self {
+        case .applyFix: "apply-fix"
+        case .run(let id, _, _, _): id
+        case .cleanArtifacts(let kinds, let days): "clean-" + kinds.map(\.rawValue).joined(separator: "+") + "-\(days)"
+        case .open(let id, _, _): id
+        case .recheck: "recheck"
+        }
+    }
+
+    /// The exact command line shown before running it.
+    public var commandLine: String? {
+        guard case .run(_, _, let executable, let arguments) = self else { return nil }
+        return ([executable.abbreviatingHome] + arguments.map { $0.contains(" ") ? "'\($0)'" : $0 }).joined(separator: " ")
+    }
+}
+
 public struct CheckResult: Sendable, Codable, Identifiable {
     public let id: String
     public let title: String
@@ -24,10 +55,13 @@ public struct CheckResult: Sendable, Codable, Identifiable {
     /// `Doctor.apply` can perform the fix by editing `fixTargetPath`.
     public let isAutoFixable: Bool
     public let fixTargetPath: String?
+    /// Buttons offered for this result, most useful first. `applyFix` is added when auto-fixable.
+    public let actions: [CheckAction]
 
     public init(
         id: String, title: String, status: CheckStatus, finding: String, details: [String] = [],
-        estimatedSavingsBytes: Int64? = nil, fix: String? = nil, isAutoFixable: Bool = false, fixTargetPath: String? = nil
+        estimatedSavingsBytes: Int64? = nil, fix: String? = nil, isAutoFixable: Bool = false, fixTargetPath: String? = nil,
+        actions: [CheckAction] = []
     ) {
         self.id = id
         self.title = title
@@ -38,6 +72,7 @@ public struct CheckResult: Sendable, Codable, Identifiable {
         self.fix = fix
         self.isAutoFixable = isAutoFixable
         self.fixTargetPath = fixTargetPath
+        self.actions = (isAutoFixable && !actions.contains(.applyFix) ? [.applyFix] : []) + actions
     }
 }
 

@@ -213,6 +213,19 @@ final class AppModel {
         isReviewing = true
     }
 
+    /// From Prevention: review every build folder of these kinds in projects idle long enough.
+    /// Returns how many were selected (0 = nothing to review).
+    @discardableResult
+    func reviewArtifacts(kinds: Set<ArtifactKind>, minimumIdleDays: Int) -> Int {
+        let paths = Set(selectableCandidates.filter { candidate in
+            candidate.action == .deleteArtifact && candidate.kind.map(kinds.contains) == true
+                && (candidate.idleDays ?? 0) >= minimumIdleDays
+                && !settings.ignoredProjects.contains(candidate.workspacePath ?? "")
+        }.map(\.path))
+        reviewProjects(Array(paths))
+        return paths.count
+    }
+
     /// Never suggest this project again (or undo it).
     func setIgnored(_ path: String, _ ignored: Bool) {
         if ignored {

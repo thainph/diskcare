@@ -219,6 +219,36 @@ import Testing
         #expect(TimeMachineSnapshotsCheck.snapshotCount("Snapshots for disk /:") == 0)
     }
 
+    @Test func dockerGCFixMergesIntoExistingConfig() throws {
+        let home = try TempHome()
+        try home.write(".orbstack/config/docker.json", #"{"features":{"buildkit":true}}"#)
+        let check = DockerBuildCacheGCCheck()
+        let result = check.evaluate(context(home))
+        #expect(result.isAutoFixable)
+        #expect(result.actions.first == .applyFix)
+        let applied = try Doctor.apply(check.id, context: context(home))
+        #expect(applied?.backupPath != nil)
+        let gc = DockerBuildCacheGCCheck.gcSettings(home.read(".orbstack/config/docker.json") ?? "")
+        #expect(gc?.enabled == true && gc?.keepStorage == "20GB")
+        #expect(home.read(".orbstack/config/docker.json")?.contains("buildkit") == true)
+        #expect(check.evaluate(context(home)).status == .ok)
+        // Unparseable config is never rewritten.
+        try home.write(".orbstack/config/docker.json", "{ not json")
+        #expect(try Doctor.proposedChange(for: check.id, context: context(home)) == nil)
+    }
+
+    @Test func checksOfferActionsWhenNotOK() throws {
+        let home = try TempHome()
+        let terraform = TerraformPluginCacheCheck().evaluate(context(home, report: report([("/w/a/.terraform", .terraform, 700_000_000)])))
+        #expect(terraform.actions == [.applyFix, .cleanArtifacts(kinds: [.terraform], minimumIdleDays: 7)])
+        let failing = DoctorContext(home: home.path, environment: [:], runCommand: { _, _, _ in nil }, measureSizes: false)
+        #expect(TimeMachineSnapshotsCheck().evaluate(failing).actions == [.recheck])
+        let snapshots = DoctorContext(home: home.path, environment: [:],
+                                      runCommand: { _, _, _ in "com.apple.TimeMachine.2026-10-27-101010.local" }, measureSizes: false)
+        let thin = TimeMachineSnapshotsCheck().evaluate(snapshots).actions.first
+        #expect(thin?.commandLine == "/usr/bin/tmutil thinlocalsnapshots / 999999999999 4")
+    }
+
     @Test func nonFixableChecksRejectApply() throws {
         let home = try TempHome()
         #expect(throws: DoctorError.self) { try Doctor.apply("npm-to-pnpm", context: context(home)) }

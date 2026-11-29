@@ -67,8 +67,11 @@ struct PageHeader<Actions: View>: View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.title2.weight(.semibold))
+                // Bounded height: the header is pinned outside the scroll view, so text that wraps
+                // freely would make the window's minimum size depend on its width.
                 Text(subtitle).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
+                    .help(subtitle)
             }
             Spacer(minLength: 12)
             if let value {

@@ -4,6 +4,7 @@ import Foundation
 public struct DockerBuildCacheGCCheck: DoctorCheck {
     public let id = "docker-build-cache-gc"
     public let title = "Docker build cache garbage collection"
+    public var supportsAutoFix: Bool { true }
 
     public init() {}
 
@@ -40,6 +41,39 @@ public struct DockerBuildCacheGCCheck: DoctorCheck {
         return (gc["enabled"] as? Bool, gc["defaultKeepStorage"] as? String)
     }
 
+    /// `original` with `builder.gc` enabled and capped; nil when already set or not a JSON object.
+    static func merged(_ original: String?) -> String? {
+        var object: [String: Any] = [:]
+        if let original, !original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard let parsed = try? JSONSerialization.jsonObject(with: Data(original.utf8)) as? [String: Any] else { return nil }
+            object = parsed
+        }
+        var builder = object["builder"] as? [String: Any] ?? [:]
+        var gc = builder["gc"] as? [String: Any] ?? [:]
+        if gc["enabled"] as? Bool != false, gc["defaultKeepStorage"] != nil { return nil }
+        gc["enabled"] = true
+        if gc["defaultKeepStorage"] == nil { gc["defaultKeepStorage"] = "20GB" }
+        builder["gc"] = gc
+        object["builder"] = builder
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return nil }
+        return String(decoding: data, as: UTF8.self) + "\n"
+    }
+
+    /// First runtime whose config does not cap the build cache yet.
+    func runtimeToFix(_ context: DoctorContext) -> Runtime? {
+        runtimes(context).first { Self.merged(context.read($0.configPath)) != nil }
+    }
+
+    public func proposedChange(_ context: DoctorContext) throws -> ConfigChange? {
+        guard let runtime = runtimeToFix(context) else { return nil }
+        let original = context.read(runtime.configPath)
+        guard let merged = Self.merged(original) else { return nil }
+        return ConfigChange(
+            path: runtime.configPath, originalContents: original, newContents: merged,
+            followUp: ["Restart \(runtime.name)'s engine to apply it: \(runtime.howToEdit)."]
+        )
+    }
+
     public func evaluate(_ context: DoctorContext) -> CheckResult {
         let runtimes = runtimes(context)
         guard !runtimes.isEmpty else {
@@ -66,7 +100,13 @@ public struct DockerBuildCacheGCCheck: DoctorCheck {
             finding: "Build cache is not capped for \(missing.map(\.name).joined(separator: ", ")); BuildKit cache grows until pruned manually.",
             details: details,
             fix: "Merge \(Self.snippet) into the engine config via " + missing.map(\.howToEdit).joined(separator: "; ")
-                + ". One-off: `docker builder prune --keep-storage 20GB`."
+                + ". One-off: `docker builder prune --keep-storage 20GB`.",
+            isAutoFixable: runtimeToFix(context) != nil,
+            fixTargetPath: runtimeToFix(context)?.configPath,
+            actions: ProcessRunner.locate("docker", environment: context.environment, home: context.home).map {
+                [.run(id: "docker-builder-prune", title: "Trim build cache to 20 GB now", executable: $0,
+                      arguments: ["builder", "prune", "-f", "--keep-storage", "20GB"])]
+            } ?? []
         )
     }
 }
@@ -84,7 +124,8 @@ public struct TimeMachineSnapshotsCheck: DoctorCheck {
 
     public func evaluate(_ context: DoctorContext) -> CheckResult {
         guard let output = context.runCommand("/usr/bin/tmutil", ["listlocalsnapshots", "/"], 10) else {
-            return CheckResult(id: id, title: title, status: .info, finding: "Could not list local snapshots (`tmutil listlocalsnapshots /` failed).")
+            return CheckResult(id: id, title: title, status: .info, finding: "Could not list local snapshots (`tmutil listlocalsnapshots /` failed).",
+                               actions: [.recheck])
         }
         let count = Self.snapshotCount(output)
         guard count > 0 else {
@@ -94,7 +135,9 @@ public struct TimeMachineSnapshotsCheck: DoctorCheck {
             id: id, title: title, status: .info,
             finding: "\(count) local snapshot\(count == 1 ? "" : "s") on /: space freed by deleting files stays used until they expire (macOS purges them when space runs low).",
             details: output.split(separator: "\n").filter { $0.contains("com.apple.TimeMachine.") }.suffix(5).map(String.init),
-            fix: "To reclaim now: `tmutil thinlocalsnapshots / 999999999999 4` (or `sudo tmutil deletelocalsnapshots /`)."
+            fix: "To reclaim now: `tmutil thinlocalsnapshots / 999999999999 4` (or `sudo tmutil deletelocalsnapshots /`).",
+            actions: [.run(id: "tm-thin-snapshots", title: "Thin local snapshots now", executable: "/usr/bin/tmutil",
+                           arguments: ["thinlocalsnapshots", "/", "999999999999", "4"])]
         )
     }
 }

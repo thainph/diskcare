@@ -146,6 +146,40 @@ public enum ProcessRunner {
         return String(decoding: data[0], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Runs a user-confirmed action command: exit status and combined stdout/stderr (tail), or nil
+    /// when it could not start or timed out.
+    public static func execute(_ executable: String, _ arguments: [String], timeout: TimeInterval) -> (status: Int32, output: String)? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        let directory = (executable as NSString).deletingLastPathComponent
+        environment["PATH"] = ([directory, "/opt/homebrew/bin", "/usr/local/bin"] + [environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
+        environment["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        process.standardInput = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do { try process.run() } catch { return nil }
+        let data = LockedArray<Data>(repeating: Data(), count: 1)
+        let reader = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            data[0] = output.fileHandleForReading.readDataToEndOfFile()
+            reader.signal()
+        }
+        if finished.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            _ = finished.wait(timeout: .now() + 1)
+            return nil
+        }
+        _ = reader.wait(timeout: .now() + 1)
+        let text = String(decoding: data[0], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, String(text.suffix(600)))
+    }
+
     /// First executable named `name` on PATH or in the usual install locations (GUI apps get a minimal PATH).
     public static func locate(_ name: String, environment: [String: String], home: String) -> String? {
         var directories = (environment["PATH"] ?? "").split(separator: ":").map(String.init)

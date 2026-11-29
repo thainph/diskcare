@@ -67,6 +67,7 @@ public struct TerraformPluginCacheCheck: DoctorCheck {
         let fix = "Add \(missingKeys.joined(separator: " and ")) to \(path.abbreviatingHome) "
             + (text == nil ? "(new file). " : "(existing file backed up first). ") + reinitHint
         let savings = Savings.shown(usage?.savings)
+        let cleanIdle: [CheckAction] = (usage?.count ?? 0) > 0 ? [.cleanArtifacts(kinds: [.terraform], minimumIdleDays: 7)] : []
 
         if let fileCache {
             let cacheDir = TerraformRC.expand(fileCache, home: context.home)
@@ -75,14 +76,14 @@ public struct TerraformPluginCacheCheck: DoctorCheck {
                 return CheckResult(
                     id: id, title: title, status: .info,
                     finding: "Plugin cache is enabled, but \(TerraformRC.lockFileKey) is unset: Terraform ≥ 1.4 re-downloads providers whose checksums are missing from .terraform.lock.hcl.",
-                    details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path
+                    details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path, actions: cleanIdle
                 )
             }
             if let savings, savings >= Savings.significant {
                 return CheckResult(
                     id: id, title: title, status: .info,
                     finding: "Plugin cache is enabled, but \(ByteFormat.string(savings)) of .terraform dirs still hold their own provider copies.",
-                    details: details, estimatedSavingsBytes: savings, fix: reinitHint, isAutoFixable: false, fixTargetPath: path
+                    details: details, estimatedSavingsBytes: savings, fix: reinitHint, isAutoFixable: false, fixTargetPath: path, actions: cleanIdle
                 )
             }
             return CheckResult(id: id, title: title, status: .ok, finding: "Plugin cache is enabled in \(path.abbreviatingHome).", details: details, estimatedSavingsBytes: savings)
@@ -91,13 +92,13 @@ public struct TerraformPluginCacheCheck: DoctorCheck {
             return CheckResult(
                 id: id, title: title, status: .info,
                 finding: "Plugin cache is only set through TF_PLUGIN_CACHE_DIR; IDEs, GUI apps and wrappers that drop the environment still download providers per directory.",
-                details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path
+                details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path, actions: cleanIdle
             )
         }
         return CheckResult(
             id: id, title: title, status: .warning,
             finding: "No provider plugin cache configured: every `terraform init` (each worktree, each module) downloads its own provider binaries.",
-            details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path
+            details: details, estimatedSavingsBytes: savings, fix: fix, isAutoFixable: true, fixTargetPath: path, actions: cleanIdle
         )
     }
 
@@ -209,6 +210,15 @@ public struct CargoBuildCacheCheck: DoctorCheck {
             : "Use sccache: \(installHint)It adds `[build] rustc-wrapper = \"\(sccache ?? "/opt/homebrew/bin/sccache")\"` to \(path.abbreviatingHome) "
                 + "(file backed up first). Compiled crates are shared between projects and worktrees with a 10 GB cap (`SCCACHE_CACHE_SIZE`)."
         let canFix = !usesSccache && sccache != nil && wrapper == nil
+        let cleanTargets: [CheckAction] = (usage?.count ?? 0) > 0 ? [.cleanArtifacts(kinds: [.cargoTarget], minimumIdleDays: 14)] : []
+        var install: [CheckAction] = []
+        if sccache == nil, wrapper == nil {
+            if let brew = ProcessRunner.locate("brew", environment: context.environment, home: context.home) {
+                install = [.run(id: "install-sccache", title: "Install sccache", executable: brew, arguments: ["install", "sccache"])]
+            } else {
+                install = [.open(id: "sccache-website", title: "sccache website", target: "https://github.com/mozilla/sccache")]
+            }
+        }
 
         if !shared.isEmpty {
             let stale = "A shared build dir never goes stale: every build touches it, so idle-day cleanup never applies and it grows until cleaned. "
@@ -218,12 +228,15 @@ public struct CargoBuildCacheCheck: DoctorCheck {
                 return CheckResult(
                     id: id, title: title, status: .warning,
                     finding: "Shared build dir \(largest.location.path.abbreviatingHome) holds \(ByteFormat.string(largest.bytes)).",
-                    details: details, fix: stale, isAutoFixable: false, fixTargetPath: path
+                    details: details, fix: stale, isAutoFixable: false, fixTargetPath: path,
+                    actions: [.open(id: "reveal-shared-target", title: "Show shared build dir", target: largest.location.path),
+                              .open(id: "open-cargo-config", title: "Open Cargo config", target: path)]
                 )
             }
             return CheckResult(
                 id: id, title: title, status: .info, finding: "A shared Cargo build dir is configured.",
-                details: details, fix: stale, isAutoFixable: false, fixTargetPath: path
+                details: details, fix: stale, isAutoFixable: false, fixTargetPath: path,
+                actions: shared.first.map { [.open(id: "reveal-shared-target", title: "Show shared build dir", target: $0.path)] } ?? []
             )
         }
         if usesSccache {
@@ -232,7 +245,8 @@ public struct CargoBuildCacheCheck: DoctorCheck {
         return CheckResult(
             id: id, title: title, status: .info,
             finding: "Each Rust project and worktree compiles its dependencies into its own target/ (cleaned by `diskcare clean --kind cargo-target`).",
-            details: details, estimatedSavingsBytes: nil, fix: fix, isAutoFixable: canFix, fixTargetPath: path
+            details: details, estimatedSavingsBytes: nil, fix: fix, isAutoFixable: canFix, fixTargetPath: path,
+            actions: install + cleanTargets
         )
     }
 
