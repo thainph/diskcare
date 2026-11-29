@@ -158,8 +158,7 @@ final class AppModel {
         let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report)
         let url = Self.snapshotURL
         Task.detached(priority: .background) {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+            try? DurableFile.writeJSON(snapshot, to: url.path)
         }
     }
 
@@ -169,8 +168,7 @@ final class AppModel {
     func restoreSnapshot() async -> TimeInterval? {
         let url = Self.snapshotURL
         let restored = await Task.detached(priority: .userInitiated) { () -> Snapshot? in
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return try? JSONDecoder().decode(Snapshot.self, from: data)
+            DurableFile.loadJSON(Snapshot.self, from: url.path)
         }.value
         guard let snapshot = restored else { return nil }
         // A scan that finished meanwhile is newer.
@@ -544,6 +542,7 @@ final class AppModel {
         content.body = lines.joined(separator: " ")
         if alert == .critical { content.sound = .default }
         let identifier = alert == .forecast ? "space-forecast" : "low-space"
+        DiskCareLog.alerts.notice("Sent \(identifier, privacy: .public) notification")
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
     }
 
