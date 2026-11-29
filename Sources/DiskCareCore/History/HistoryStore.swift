@@ -113,8 +113,12 @@ public final class HistoryStore: @unchecked Sendable {
         do {
             return try open(path: path)
         } catch let error as SQLiteError where error.isCorruption {
-            DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)); starting a new one")
-            setAside(path)
+            guard setAside(path) else {
+                // Never delete what cannot be moved: leave it in place and keep this run's history in memory.
+                DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)) and cannot be moved aside; using a temporary in-memory history")
+                return try open(path: ":memory:")
+            }
+            DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)); set aside, starting a new one")
             return try open(path: path)
         }
     }
@@ -134,14 +138,18 @@ public final class HistoryStore: @unchecked Sendable {
 
     static let walSizeLimit = 4 << 20
 
-    /// Moves the database and its WAL aside (replacing an older corrupt copy); the shared-memory index is rebuilt.
-    private static func setAside(_ path: String) {
-        for suffix in ["", "-wal"] {
-            let target = path + corruptSuffix + suffix
-            unlink(target)
-            if rename(path + suffix, target) != 0 { unlink(path + suffix) }
+    /// Moves the database and its WAL aside as `.corrupt` (atomically replacing an older corrupt copy); the
+    /// shared-memory index is rebuilt by SQLite. Nothing is deleted: when a move fails, everything is put back
+    /// where it was and false is returned.
+    static func setAside(_ path: String) -> Bool {
+        let target = path + corruptSuffix
+        guard rename(path, target) == 0 else { return false }
+        if rename(path + "-wal", target + "-wal") != 0, errno != ENOENT {
+            _ = rename(target, path)
+            return false
         }
         unlink(path + "-shm")
+        return true
     }
 
     /// Applies each migration newer than `PRAGMA user_version`, one transaction per step.
@@ -344,6 +352,7 @@ public final class HistoryStore: @unchecked Sendable {
             )
         } }
         maintain(checkpoint: false)
+        compactIfDue()
     }
 
     /// Stores the size of every entry of a cache scan; returns the cache scan id.
@@ -560,22 +569,46 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     /// Copies the WAL into the database and truncates it (a long-lived connection otherwise lets it grow past
-    /// the database itself), then reclaims free pages once pruning has left many behind.
+    /// the database itself). Cheap: runs after every scan.
     public func checkpoint() throws {
         try locked {
             let busy = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }.first ?? 0
             if busy != 0 { DiskCareLog.history.info("WAL checkpoint incomplete: a reader is active") }
-            let freePages = try database.query("PRAGMA freelist_count") { $0.int(0) }.first ?? 0
-            let pages = try database.query("PRAGMA page_count") { $0.int(0) }.first ?? 0
-            guard freePages >= Self.vacuumMinimumFreePages, freePages * 4 >= pages else { return }
-            try database.execute("VACUUM")
-            _ = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }
-            DiskCareLog.history.info("History vacuumed: \(freePages) of \(pages) pages were free")
+        }
+    }
+
+    /// Rewrites the file to give back pages pruning freed — but only rarely: at most once per
+    /// `vacuumInterval`, only when at least a quarter of the file (and 1 MB) is free, and only on AC power
+    /// outside Low Power Mode. Called from the periodic free-space sample, never from a scan the user started.
+    /// Returns whether it vacuumed.
+    @discardableResult
+    public func compactIfDue(now: Date = Date(), powerAllows: Bool = PowerState.allowsMaintenance) -> Bool {
+        guard powerAllows else { return false }
+        do {
+            return try locked {
+                if let last = try database.query("SELECT value FROM watch_state WHERE key = ?", [.text(Self.lastVacuumKey)], map: { $0.text(0) }).first
+                    .flatMap(Double.init), now.timeIntervalSince1970 - last < Self.vacuumInterval { return false }
+                let freePages = try database.query("PRAGMA freelist_count") { $0.int(0) }.first ?? 0
+                let pages = try database.query("PRAGMA page_count") { $0.int(0) }.first ?? 0
+                guard freePages >= Self.vacuumMinimumFreePages, freePages * 4 >= pages else { return false }
+                try database.execute("VACUUM")
+                _ = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }
+                try database.run("INSERT OR REPLACE INTO watch_state (key, value) VALUES (?, ?)",
+                                 [.text(Self.lastVacuumKey), .text(String(now.timeIntervalSince1970))])
+                DiskCareLog.history.info("History vacuumed: \(freePages) of \(pages) pages were free")
+                return true
+            }
+        } catch {
+            // A full disk ends here (VACUUM needs room for a copy): try again next time.
+            DiskCareLog.history.error("History compaction failed: \(String(describing: error), privacy: .public)")
+            return false
         }
     }
 
     /// 1 MB at the default 4 KB page size: below that, a VACUUM is not worth rewriting the file.
     static let vacuumMinimumFreePages: Int64 = 256
+    static let vacuumInterval: TimeInterval = 7 * 86_400
+    static let lastVacuumKey = "maintenance.last-vacuum"
 
     /// Deletes history older than `keepDays`. Beyond `fullResolutionDays` keeps only the last scan
     /// (and cache scan) of each local day, and the last free-space sample of each hour.

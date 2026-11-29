@@ -45,12 +45,12 @@ public struct DeletionLog: Sendable {
         ((path as NSString).deletingPathExtension) + ".1." + ((path as NSString).pathExtension.isEmpty ? "jsonl" : (path as NSString).pathExtension)
     }
 
-    /// Serializes appends in this process: rotation and the torn-line repair look at the file's end.
-    private static let lock = NSLock()
+    /// Sidecar file whose `flock` serializes appends across threads and processes (the app and the CLI):
+    /// the size check, the rotation and the write happen under it, so two writers never both rotate.
+    public var lockPath: String { path + ".lock" }
 
-    /// Best effort: a failing log (full disk) never blocks a cleanup. Each record is one `write(2)` to an
-    /// `O_APPEND` descriptor. A line torn by a crash or a full disk is closed with a newline first, so it
-    /// cannot swallow the next record.
+    /// Best effort: a failing log (full disk) never blocks a cleanup for long. A line torn by a crash or a full
+    /// disk is closed with a newline first, so it cannot swallow the next record.
     public func append(_ record: DeletionRecord) {
         Self.logOutcome(record)
         let encoder = JSONEncoder()
@@ -59,27 +59,36 @@ public struct DeletionLog: Sendable {
         guard var line = try? encoder.encode(record) else { return }
         line.append(0x0A)
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        Self.lock.withLock {
-            var descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+        // Each call opens its own descriptor, so the flock also excludes other threads of this process.
+        let lock = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard lock >= 0 else {
+            DiskCareLog.storage.error("Deletion log lock unavailable: \(String(cString: strerror(errno)), privacy: .public)")
+            return
+        }
+        defer { close(lock) }  // closing releases the lock
+        while flock(lock, LOCK_EX) != 0 {
+            guard errno == EINTR else { return }
+        }
+        // Opened under the lock: another process may just have rotated the file.
+        var descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return }
+        defer { close(descriptor) }
+        var info = stat()
+        if fstat(descriptor, &info) == 0, info.st_size >= rotationBytes {
+            close(descriptor)
+            rename(path, rotatedPath)
+            descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { return }
-            defer { close(descriptor) }
-            var info = stat()
-            if fstat(descriptor, &info) == 0, info.st_size >= rotationBytes {
-                close(descriptor)
-                rename(path, rotatedPath)
-                descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
-                guard descriptor >= 0 else { return }
-                info.st_size = 0
-            }
-            var last: UInt8 = 0x0A
-            if info.st_size > 0, pread(descriptor, &last, 1, info.st_size - 1) == 1, last != 0x0A {
-                line.insert(0x0A, at: line.startIndex)
-            }
-            do {
-                try DurableFile.writeAll(line, to: descriptor)
-            } catch {
-                DiskCareLog.storage.error("Deletion log write failed: \(String(describing: error), privacy: .public)")
-            }
+            info.st_size = 0
+        }
+        var last: UInt8 = 0x0A
+        if info.st_size > 0, pread(descriptor, &last, 1, info.st_size - 1) == 1, last != 0x0A {
+            line.insert(0x0A, at: line.startIndex)
+        }
+        do {
+            try DurableFile.writeAll(line, to: descriptor)
+        } catch {
+            DiskCareLog.storage.error("Deletion log write failed: \(String(describing: error), privacy: .public)")
         }
     }
 

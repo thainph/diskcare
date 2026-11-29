@@ -47,6 +47,24 @@ private func pragma(_ store: HistoryStore, _ name: String) throws -> Int64 {
         #expect(try pragma(store, "user_version") == HistoryStore.schemaVersion)
     }
 
+    /// A corrupt database that cannot be moved aside (read-only folder) is left untouched; history for this run
+    /// is kept in memory instead.
+    @Test func corruptDatabaseThatCannotBeMovedIsNeverDeleted() throws {
+        let path = temporaryDatabase()
+        let folder = (path as NSString).deletingLastPathComponent
+        defer { chmod(folder, 0o700); removeDatabase(path) }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let garbage = Data(repeating: 0x5A, count: 8_192)
+        try garbage.write(to: URL(fileURLWithPath: path))
+        chmod(folder, 0o500)
+
+        let store = try HistoryStore(path: path)
+        try store.record(report: report(at: Date(), artifacts: 1), freeBytes: 1)
+        #expect(try store.scans().count == 1)
+        #expect(FileManager.default.contents(atPath: path) == garbage)
+        #expect(!FileManager.default.fileExists(atPath: path + HistoryStore.corruptSuffix))
+    }
+
     @Test func damagedPagesAreDetectedAndRecovered() throws {
         let path = temporaryDatabase()
         defer { removeDatabase(path) }
@@ -167,8 +185,38 @@ private func pragma(_ store: HistoryStore, _ name: String) throws -> Int64 {
 
         try store.record(report: report(at: now, artifacts: 1), freeBytes: 1)
         #expect(try store.scans().count == 1, "history older than 90 days is gone")
+        let freed = try pragma(store, "freelist_count")
+        #expect(freed > 0, "a scan never vacuums: that stays out of the user-initiated path")
+
+        #expect(!store.compactIfDue(now: now, powerAllows: false), "not on battery / Low Power Mode")
+        #expect(try pragma(store, "freelist_count") == freed)
+        #expect(store.compactIfDue(now: now, powerAllows: true))
         #expect(try pragma(store, "freelist_count") == 0, "freed pages were reclaimed")
         #expect(fileSize(path) < before / 4)
+    }
+
+    @Test func compactionRunsAtMostOncePerInterval() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path, minimumStoredBytes: 0)
+        let now = Date()
+        func freeManyPages() throws {
+            try store.locked {
+                try store.database.run("INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count) VALUES (?, '[]', 0, 0, 0)", [.double(1)])
+                let id = store.database.lastInsertRowID
+                try store.database.run("INSERT INTO artifact_sizes (scan_id, path, kind, bytes) VALUES (?, ?, 'cargo-target', 1)",
+                                       (0..<8_000).map { [.int(id), .text("/w/\(String(repeating: "p", count: 100))/\($0)")] })
+                try store.database.run("DELETE FROM scans WHERE id = ?", [.int(id)])
+            }
+        }
+        try freeManyPages()
+        #expect(store.compactIfDue(now: now, powerAllows: true))
+        try freeManyPages()
+        #expect(!store.compactIfDue(now: now.addingTimeInterval(6 * 86_400), powerAllows: true), "within a week of the last one")
+        #expect(try pragma(store, "freelist_count") > 0)
+        #expect(store.compactIfDue(now: now.addingTimeInterval(8 * 86_400), powerAllows: true))
+        // Few free pages: never worth a rewrite.
+        #expect(!store.compactIfDue(now: now.addingTimeInterval(30 * 86_400), powerAllows: true))
     }
 
     @Test func corruptionCodesAreRecognised() {

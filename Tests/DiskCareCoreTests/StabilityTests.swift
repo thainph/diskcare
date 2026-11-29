@@ -97,6 +97,21 @@ private func remove(_ path: String) {
         #expect(FileManager.default.fileExists(atPath: inFlight), "may belong to a concurrent writer")
     }
 
+    /// When the unreadable file cannot be moved aside (read-only folder), it is never deleted nor overwritten.
+    @Test func unreadableFileThatCannotBeMovedIsKept() throws {
+        let folder = try temporaryFolder("durable")
+        defer { remove(folder) }
+        let path = folder + "/kept.json"
+        try Data("garbage".utf8).write(to: URL(fileURLWithPath: path))
+        chmod(folder, 0o500)
+        defer { chmod(folder, 0o700) }
+        #expect(DurableFile.loadJSON([String].self, from: path) == nil)
+        chmod(folder, 0o700)
+        #expect(FileManager.default.contents(atPath: path) == Data("garbage".utf8))
+        #expect(throws: (any Error).self) { try DurableFile.writeJSON(["new"], to: path) }
+        #expect(FileManager.default.contents(atPath: path) == Data("garbage".utf8), "not overwritten either")
+    }
+
     @Test func squashMergeCacheSurvivesACorruptFile() throws {
         let folder = try temporaryFolder("squash")
         defer { remove(folder) }
@@ -151,6 +166,41 @@ private func remove(_ path: String) {
         let log = DeletionLog(path: folder + "/deletions.jsonl", rotationBytes: 1 << 30)
         DispatchQueue.concurrentPerform(iterations: 200) { log.append(record("/p\($0)", "ok")) }
         #expect(Set(log.records().map(\.path)).count == 200)
+    }
+
+    /// Writers on separate descriptors (as the app and the CLI are) rotate exactly once between them: no record
+    /// is lost to a second rotation replacing the first one's `.1` file.
+    @Test func concurrentWritersRotateOnceAndLoseNothing() throws {
+        let folder = try temporaryFolder("log")
+        defer { remove(folder) }
+        let probe = DeletionLog(path: folder + "/probe.jsonl")
+        probe.append(record("/p000", "ok"))
+        let lineBytes = try #require(try FileManager.default.attributesOfItem(atPath: probe.path)[.size] as? Int)
+        // 400 lines; the limit sits at 70% of them, so one rotation is needed and a second would lose records.
+        let log = DeletionLog(path: folder + "/deletions.jsonl", rotationBytes: Int64(lineBytes * 280))
+        DispatchQueue.concurrentPerform(iterations: 400) { log.append(record(String(format: "/p%03d", $0), "ok")) }
+        let paths = log.records().map(\.path)
+        #expect(paths.count == 400)
+        #expect(Set(paths).count == 400)
+    }
+
+    /// Another process holding the log's lock (the CLI mid-append) makes this writer wait instead of racing it.
+    @Test func appendWaitsForALockHeldByAnotherProcess() throws {
+        let folder = try temporaryFolder("log")
+        defer { remove(folder) }
+        let log = DeletionLog(path: folder + "/deletions.jsonl")
+        let holder = Process()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        holder.arguments = ["-e", #"use Fcntl ":flock"; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; print "locked\n"; $| = 1; sleep 1"#, log.lockPath]
+        let output = Pipe()
+        holder.standardOutput = output
+        try holder.run()
+        _ = output.fileHandleForReading.availableData  // "locked"
+        let clock = ContinuousClock.now
+        log.append(record("/after", "ok"))
+        #expect(ContinuousClock.now - clock >= .milliseconds(500), "blocked until the other process released the lock")
+        #expect(log.records().map(\.path) == ["/after"])
+        holder.waitUntilExit()
     }
 
     @Test func reportsDeletionsThatNeverFinished() throws {
