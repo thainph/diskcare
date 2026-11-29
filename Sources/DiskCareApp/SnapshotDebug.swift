@@ -95,7 +95,7 @@ enum SnapshotDebug {
             model.caches.selection = previous
             // Docker with one named volume picked, and its review (red permanent-deletion warning).
             if let report = model.dockerReport, report.available,
-               let volume = report.unusedVolumeGroups.filter({ !$0.isAnonymous }).flatMap(\.volumes).max(by: { $0.bytes < $1.bytes }) {
+               let volume = report.unusedVolumeGroups.filter({ !$0.isAnonymous }).flatMap(\.volumes).max(by: { ($0.bytes ?? 0) < ($1.bytes ?? 0) }) {
                 let previousDocker = model.dockerSelection
                 model.selectedSection = .docker
                 model[dockerVolume: volume.name] = true
