@@ -362,6 +362,8 @@ struct RestPage: View {
         }
         // The explorer runs on demand: an unexplained drop in free space is looked into once the page shows.
         .onChange(of: isVisible, initial: true) { _, shown in if shown { model.explainIfWanted() } }
+        // Also when the request comes while the page is already showing.
+        .onChange(of: model.isExplainWanted) { _, wanted in if wanted, isVisible { model.explainIfWanted() } }
     }
 
     private func content(explanation: DiskExplanation?, apps: [CacheItem], systemBytes: Int64?) -> some View {
