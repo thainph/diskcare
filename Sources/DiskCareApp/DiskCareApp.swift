@@ -77,7 +77,8 @@ private struct MenuBarLabel: View {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        UNUserNotificationCenter.current().delegate = self
+        // UserNotifications throws outside an app bundle (`swift run`, `--snapshot` from .build/debug).
+        if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
         // Menu bar only: no Dock icon even when launched as a bare executable.
         NSApp.setActivationPolicy(.accessory)
         if CommandLine.arguments.contains("--show") {

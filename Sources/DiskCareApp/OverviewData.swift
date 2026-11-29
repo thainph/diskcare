@@ -306,7 +306,8 @@ extension AppModel {
 
     /// The largest growers among the shown rows, for the verdict sentence.
     private var topGrowers: [GrowthFeedItem] {
-        Array((growth.visible(at: settings.growthSensitivity)?.shown ?? []).sorted { $0.delta > $1.delta }.prefix(2))
+        // Named items only: a remainder row ("Other Docker data") does not say what to look at.
+        Array((growth.visible(at: settings.growthSensitivity)?.shown ?? []).filter { !$0.isRemainder }.sorted { $0.delta > $1.delta }.prefix(2))
     }
 
     /// One sentence: is the disk OK, and if it is filling up, what is filling it.

@@ -346,7 +346,7 @@ struct SensitivityPicker: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(L("Sensitivity", "Độ nhạy")).font(.callout).foregroundStyle(.secondary)
+            Text(L("Sensitivity", "Độ nhạy")).font(.callout).foregroundStyle(.secondary).fixedSize()
             Picker(L("Sensitivity", "Độ nhạy"), selection: $sensitivity) {
                 ForEach(GrowthSensitivity.allCases, id: \.self) { Text($0.title).tag($0) }
             }
