@@ -57,6 +57,24 @@ final class CachesModel {
         onScanned?(report)
     }
 
+    /// Measures only these entries again (after cleaning them) and merges them into the report; recorded
+    /// like a cache scan, the other entries keeping their last size.
+    func remeasure(_ entryIDs: Set<String>) async {
+        guard let report, !entryIDs.isEmpty, !isScanning else { return }
+        isScanning = true
+        let roots = scanRoots()
+        var options = CacheScanner.Options(
+            definitions: CacheCatalog.definitions(scanRoots: roots).filter { entryIDs.contains($0.id) }, priority: .userInitiated
+        )
+        options.scanRoots = roots
+        options.terraformDirs = terraformDirs()
+        let fresh = await CacheScanner.scan(options)
+        let merged = report.merging(fresh, measured: entryIDs)
+        apply(merged)
+        isScanning = false
+        onScanned?(merged)
+    }
+
     /// Shows a previously saved report (app launch) until the next scan finishes.
     func restore(_ report: CacheReport) {
         guard self.report == nil else { return }

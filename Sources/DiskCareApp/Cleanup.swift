@@ -329,13 +329,8 @@ struct SelectionBar: View {
         }
         .disabled(model.isCleaning || model.isScanning)
         .foregroundStyle(.white)
-        .padding(.vertical, 12)
-        .padding(.horizontal, 16)
         // Opaque: the bar floats over the list and must stay readable (glass renders poorly here).
-        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .shadow(color: .black.opacity(0.25), radius: 15, y: 8)
-        .padding(.horizontal, Metrics.pagePadding)
-        .padding(.bottom, 16)
+        .bottomBarSurface()
     }
 }
 

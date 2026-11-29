@@ -29,12 +29,18 @@ public struct DockerCleaner: Sendable {
         self.init(transport: transport, backup: DockerVolumeBackup(transport: transport, directory: backupDirectory))
     }
 
-    public func execute(_ plan: DockerCleanupPlan, progress: (@Sendable (DockerCleanupOutcome) -> Void)? = nil) -> [DockerCleanupOutcome] {
-        plan.items.map { item in
+    /// Runs the plan in order; with `control`, stops before the next item once cancelled.
+    public func execute(
+        _ plan: DockerCleanupPlan, control: CleanupControl? = nil, progress: (@Sendable (DockerCleanupOutcome) -> Void)? = nil
+    ) -> [DockerCleanupOutcome] {
+        var outcomes: [DockerCleanupOutcome] = []
+        for item in plan.items {
+            guard control?.begin(item.id) ?? true else { break }
             let outcome = execute(item)
             progress?(outcome)
-            return outcome
+            outcomes.append(outcome)
         }
+        return outcomes
     }
 
     public func execute(_ item: DockerCleanupItem) -> DockerCleanupOutcome {

@@ -112,6 +112,7 @@ public enum CacheCleaner {
         resolver: CommandResolver = .standard(),
         home: String = NSHomeDirectory(),
         log: DeletionLog? = nil,
+        control: CleanupControl? = nil,
         progress: (@Sendable (CacheCleanOutcome) -> Void)? = nil
     ) -> CacheCleanResult {
         let log = log ?? DeletionLog(path: home + "/Library/Application Support/DiskCare/deletions.jsonl")
@@ -120,6 +121,7 @@ public enum CacheCleaner {
         DispatchQueue.concurrentPerform(iterations: targets.count) { index in
             // Logged before as well, so a crash mid-delete still leaves a trace.
             let target = targets[index]
+            guard control?.begin(target.id) ?? true else { return }
             for path in target.paths {
                 log.append(DeletionRecord(
                     path: path, bytes: target.paths.count == 1 ? target.bytes : 0, mode: mode.rawValue,

@@ -39,6 +39,8 @@ struct ListItemRow: View {
     let bytes: Int64?
     let actionTitle: String
     var isDisabled = false
+    /// Part of the running cleanup: shown instead of the action.
+    var cleanupState: RowCleanupState?
     let action: () -> Void
 
     var body: some View {
@@ -57,10 +59,14 @@ struct ListItemRow: View {
                 }
                 Spacer(minLength: 8)
                 Text(bytes.map(ByteFormat.string) ?? "—").fontWeight(.bold).monospacedDigit().frame(minWidth: 76, alignment: .trailing)
-                Button(actionTitle, action: action)
-                    .controlSize(.small)
-                    .secondaryActionStyle()
-                    .disabled(isDisabled)
+                if let cleanupState {
+                    RowCleanupBadge(state: cleanupState)
+                } else {
+                    Button(actionTitle, action: action)
+                        .controlSize(.small)
+                        .secondaryActionStyle()
+                        .disabled(isDisabled)
+                }
             }
             .padding(.vertical, 10)
         }
@@ -82,9 +88,6 @@ struct CachesPage: View {
         Page(title: MainSection.caches.title, subtitle: model.size(of: .caches).map(ByteFormat.string)) {
             Text(L("Package manager, browser and Xcode caches. Safe items are preselected.",
                    "Cache của trình quản lý gói, trình duyệt và Xcode. Mục An toàn được chọn sẵn."))
-            if let message = model.lastCleanupMessage {
-                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-            }
             ForEach(model.pageHints(.caches), id: \.checkID) { hint in
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
@@ -137,7 +140,8 @@ struct CachesPage: View {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
                     ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
+                                cleanupState: model.cleanupState(cacheIDs: ids)) {
                         model.reviewCaches(ids)
                     }
                 }
@@ -165,9 +169,6 @@ struct DockerPage: View {
 
     var body: some View {
         Page(title: MainSection.docker.title, subtitle: model.size(of: .docker).map(ByteFormat.string)) {
-            if let message = model.lastCleanupMessage {
-                StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-            }
             if let report = model.dockerReport {
                 if report.available {
                     Text(intro(report))
@@ -207,7 +208,8 @@ struct DockerPage: View {
             ListGroupCard(tier: L("Safe", "An toàn"), style: .ok, note: L("re-created on the next build", "tạo lại khi build"),
                           selectAll: { model.dockerBuildCacheSelected = true }) {
                 ListItemRow(isSelected: $model.dockerBuildCacheSelected, name: L("Build cache", "Build cache"),
-                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
+                            cleanupState: model.cleanupState(dockerPrefix: "pruneBuildCache:")) {
                     model.reviewDocker(DockerCleanupSelection(buildCache: true))
                 }
             }
@@ -221,7 +223,8 @@ struct DockerPage: View {
                 if model.dockerImagesBytes > 0 {
                     ListItemRow(isSelected: $model.dockerImagesSelected, name: model.dockerImagesTitle,
                                 detail: AppModel.shortList(report.unusedImages.map { $0.tags.first ?? $0.shortID }, limit: 4),
-                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
+                                cleanupState: model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:")) {
                         model.reviewDocker(DockerCleanupSelection(images: true, containers: true))
                     }
                 }
@@ -242,7 +245,8 @@ struct DockerPage: View {
                 ForEach(named, id: \.name) { volume in
                     ListItemRow(isSelected: $model[dockerVolume: volume.name], name: L("Volume \(volume.name)", "Volume \(volume.name)"),
                                 detail: L("no container uses it · may hold a database", "không container nào dùng · có thể chứa database"),
-                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: model.isCleaning) {
+                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: model.isCleaning,
+                                cleanupState: model.cleanupState(dockerPrefix: "removeVolume:" + volume.name)) {
                         model.reviewDocker(DockerCleanupSelection(volumes: [volume.name]))
                     }
                 }

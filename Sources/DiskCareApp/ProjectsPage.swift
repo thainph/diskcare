@@ -13,9 +13,6 @@ struct ProjectsPage: View {
         let staleCount = groups.reduce(0) { $0 + $1.staleWorktrees(idleDays: model.settings.idleDays).count }
         ScrollViewReader { proxy in
             Page(title: MainSection.projects.title, subtitle: summary(groups, stale: staleCount)) {
-                if let message = model.lastCleanupMessage {
-                    StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-                }
                 let idleBuilds = model.idleBuildPaths.intersection(model.visibleBuilds.map(\.path))
                 if staleCount > 0 || !idleBuilds.isEmpty {
                     HStack(spacing: 10) {
@@ -250,14 +247,19 @@ private struct WorktreeRow: View {
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             .frame(minWidth: 84, alignment: .trailing)
-            HStack(spacing: 6) {
-                Button(L("Clean build", "Dọn build")) { model.reviewProjectBuilds(actions?.artifacts ?? []) }
-                    .disabled((actions?.artifacts ?? []).isEmpty)
-                    .secondaryActionStyle()
-                removeButton(actions)
+            // While it is being cleaned the row says so instead of offering actions.
+            if let state = model.cleanupState(under: worktree.isMain ? (actions?.artifacts ?? []).map(\.path) : [worktree.path]) {
+                RowCleanupBadge(state: state)
+            } else {
+                HStack(spacing: 6) {
+                    Button(L("Clean build", "Dọn build")) { model.reviewProjectBuilds(actions?.artifacts ?? []) }
+                        .disabled((actions?.artifacts ?? []).isEmpty)
+                        .secondaryActionStyle()
+                    removeButton(actions)
+                }
+                .controlSize(.small)
+                .disabled(model.isCleaning || model.isScanning)
             }
-            .controlSize(.small)
-            .disabled(model.isCleaning || model.isScanning)
         }
         .padding(.vertical, 10)
         .padding(.leading, 52).padding(.trailing, 16)
@@ -439,10 +441,14 @@ private struct BuildFolderRow: View {
             }
             Spacer(minLength: 8)
             Text(ByteFormat.string(build.bytes)).fontWeight(.semibold).monospacedDigit()
-            Button(L("Clean", "Dọn")) { model.reviewProjectBuilds([build]) }
-                .controlSize(.small)
-                .secondaryActionStyle()
-                .disabled(model.isCleaning)
+            if let state = model.cleanupState(under: [build.path]) {
+                RowCleanupBadge(state: state)
+            } else {
+                Button(L("Clean", "Dọn")) { model.reviewProjectBuilds([build]) }
+                    .controlSize(.small)
+                    .secondaryActionStyle()
+                    .disabled(model.isCleaning)
+            }
         }
         .padding(.vertical, 10)
         .padding(.leading, 52).padding(.trailing, 16)

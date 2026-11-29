@@ -16,6 +16,7 @@ struct MenuContent: View {
             if let status = model.scanStatus {
                 ScanStatusView(status: status, compact: true)
             }
+            CleanupStatusLine(model: model)
             abnormal
             VStack(spacing: 4) {
                 Button {

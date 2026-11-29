@@ -77,7 +77,11 @@ struct MainWindow: View {
                 .background(Palette.pageBackground.ignoresSafeArea())
                 // Always visible without scrolling: pinned to the bottom of the window.
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if model.reviewRequest == nil, let selection = model.pageSelection(section) {
+                    if let progress = model.cleanupProgress {
+                        CleanupProgressBar(model: model, progress: progress)
+                    } else if let result = model.cleanupResult {
+                        CleanupResultBar(model: model, result: result)
+                    } else if model.reviewRequest == nil, let selection = model.pageSelection(section) {
                         SelectionBar(model: model, section: section, selection: selection)
                     }
                 }

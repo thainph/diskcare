@@ -13,9 +13,6 @@ struct OverviewView: View {
                 if let status = model.scanStatus {
                     Card { ScanStatusView(status: status) }
                 }
-                if let message = model.lastCleanupMessage {
-                    StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-                }
                 StatusCard(model: model)
             }
             .padding(Metrics.pagePadding)
@@ -34,6 +31,9 @@ private struct StatusCard: View {
             HStack(alignment: .center, spacing: 24) {
                 summary.frame(maxWidth: .infinity, alignment: .leading)
                 QuickCleanButton(model: model).frame(width: 260)
+            }
+            if model.cleanupProgress != nil || model.cleanupResult != nil {
+                CleanupStatusLine(model: model)
             }
             let rows = model.abnormalRows
             if !rows.isEmpty {

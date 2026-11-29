@@ -131,6 +131,16 @@ public struct CacheReport: Sendable, Codable {
 
     public func entry(id: String) -> CacheEntry? { entries.first { $0.id == id } }
 
+    /// This report with the entries `measured` taken from `fresh` (a scan of just those, e.g. after cleaning
+    /// them); a measured entry absent from `fresh` is gone (emptied). Dated like `fresh`.
+    public func merging(_ fresh: CacheReport, measured: Set<String>) -> CacheReport {
+        let kept = entries.filter { !measured.contains($0.id) }
+        return CacheReport(
+            scannedAt: fresh.scannedAt, durationSeconds: fresh.durationSeconds,
+            entries: (kept + fresh.entries.filter { measured.contains($0.id) }).sorted { $0.bytes > $1.bytes }
+        )
+    }
+
     public func item(id: String) -> CacheItem? {
         let entryID = id.split(separator: "/", maxSplits: 1).first.map(String.init) ?? id
         return entry(id: entryID)?.items.first { $0.id == id }

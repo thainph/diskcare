@@ -20,23 +20,27 @@ final class AppModel {
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
-    private(set) var report: ScanReport? {
+    var report: ScanReport? {
         // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
         didSet {
-            planCache = nil; manualCache = nil; worktreeCache = nil
+            planCache = nil; manualCache = nil; worktreeCache = nil; duplicationCache = nil
             pruneSelections()
         }
     }
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
-    private(set) var dockerReport: DockerReport?
+    var dockerReport: DockerReport?
     private(set) var space: VolumeSpace?
     /// Trend of the periodic free-space samples (nil until there are enough).
     private(set) var forecast: SpaceForecast?
     private(set) var lastScanAt: Date?
     private(set) var isScanning = false
-    private(set) var isCleaning = false
-    private(set) var lastCleanupMessage: String?
+    var isCleaning: Bool { cleanupProgress != nil }
+    /// The cleanup running now: what is done, what is being deleted, what was freed (`CleanupRun.swift`).
+    var cleanupProgress: CleanupProgress?
+    /// How the last cleanup ended, shown at the bottom of the window until dismissed.
+    var cleanupResult: CleanupResult?
+    @ObservationIgnored var cleanupControls: [CleanupControl] = []
     /// Build folders ticked on the Projects page (artifact paths), kept across rescans by path.
     var selectedPlanPaths: Set<String> = []
     /// Worktrees ticked on the Projects page (paths).
@@ -159,7 +163,7 @@ final class AppModel {
             .appendingPathComponent("Library/Application Support/DiskCare/last-scan.json")
     }
 
-    private func saveSnapshot() {
+    func saveSnapshot() {
         let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report)
         let url = Self.snapshotURL
         Task.detached(priority: .background) {
@@ -205,7 +209,6 @@ final class AppModel {
     /// What "Quick clean" cleans: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
 
-    func dismissCleanupMessage() { lastCleanupMessage = nil }
 
     /// `df` free space; alerts use this.
     var freeBytes: Int64? { space?.availableBytes }
@@ -486,52 +489,6 @@ final class AppModel {
     }
 
     // MARK: Cleaning
-
-    /// Cleans the reviewed projects, caches and Docker parts, then rescans. They run one after the
-    /// other so the free-space delta and the message cover all of them.
-    /// - Parameter dockerPlan: built when the review opened, so exactly what was shown is removed.
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil) {
-        let socketPath = dockerReport?.socketPath
-        let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
-        guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
-        isCleaning = true
-        lastCleanupMessage = nil
-        let roots = report?.cleanupRoots ?? [NSHomeDirectory()]
-        let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
-        let before = freeBytes
-        Task {
-            let (outcomes, cacheResult, dockerOutcomes) = await Task.detached(priority: .userInitiated) {
-                let docker = socketPath.flatMap { path in dockerPlan.map { DockerCleaner(socketPath: path).execute($0) } } ?? []
-                return (Cleaner.execute(projects, roots: roots, mode: mode), CacheCleaner.clean(targets, mode: mode), docker)
-            }.value
-            refreshFreeSpace()
-            let failures = outcomes.filter { !$0.succeeded }.map { (URL(fileURLWithPath: $0.candidate.path).lastPathComponent, $0.error ?? "error") }
-                + cacheResult.outcomes.filter { !$0.succeeded }.map { ($0.target.title, $0.error ?? "error") }
-                + dockerOutcomes.filter { !$0.succeeded }.map { ($0.item.label, $0.error ?? "error") }
-            let total = outcomes.count + cacheResult.outcomes.count + dockerOutcomes.count
-            var message = L("Cleaned \(total - failures.count) of \(total)", "Đã dọn \(total - failures.count)/\(total) mục")
-            if let before, let after = freeBytes, after > before {
-                message += L(", +\(ByteFormat.string(after - before)) free", ", trống thêm \(ByteFormat.string(after - before))")
-            }
-            if mode == .trash { message += L(" (empty the Trash to reclaim)", " (dọn Thùng rác để lấy lại chỗ)") }
-            if let first = failures.first { message += L(". Failed: \(first.0) – \(first.1)", ". Lỗi: \(first.0) – \(first.1)") }
-            lastCleanupMessage = message
-            isCleaning = false
-            // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
-            if !projects.isEmpty {
-                selectedPlanPaths.removeAll()
-                worktreeSelection.removeAll()
-            }
-            let cleanedCaches = Set(targets.map(\.id))
-            caches.selection.subtract(cleanedCaches)
-            seenSafeCacheIDs.subtract(cleanedCaches)
-            if !dockerItems.isEmpty {
-                dockerSelection = DockerCleanupSelection()
-                sawDockerBuildCache = false
-            }
-            scan(priority: .background)
-        }
-    }
 
     // MARK: Notifications
 
