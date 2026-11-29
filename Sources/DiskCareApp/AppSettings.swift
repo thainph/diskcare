@@ -44,6 +44,14 @@ final class AppSettings {
     var language: AppLanguage {
         didSet { defaults.set(language.rawValue, forKey: AppLanguage.defaultsKey) }
     }
+    /// How small a change the Overview "What changed" list, the abnormal mark and live alerts report.
+    var growthSensitivity: GrowthSensitivity {
+        didSet { defaults.set(growthSensitivity.rawValue, forKey: Keys.growthSensitivity) }
+    }
+    /// One notification a day at 9:00 summarising what grew. TODO(integration): schedule it.
+    var dailyGrowthSummary: Bool {
+        didSet { defaults.set(dailyGrowthSummary, forKey: Keys.dailyGrowthSummary) }
+    }
     /// The first-run welcome screen was completed (shown once).
     var hasCompletedWelcome: Bool {
         didSet { defaults.set(hasCompletedWelcome, forKey: Keys.hasCompletedWelcome) }
@@ -61,6 +69,8 @@ final class AppSettings {
             Keys.criticalSpacePercent: 8,
             Keys.scanIntervalHours: 6,
             Keys.hasCompletedWelcome: false,
+            Keys.growthSensitivity: GrowthSensitivity.default.rawValue,
+            Keys.dailyGrowthSummary: true,
         ])
         roots = defaults.stringArray(forKey: Keys.roots) ?? []
         idleDays = defaults.integer(forKey: Keys.idleDays)
@@ -72,6 +82,8 @@ final class AppSettings {
         criticalSpacePercent = defaults.integer(forKey: Keys.criticalSpacePercent)
         scanIntervalHours = defaults.integer(forKey: Keys.scanIntervalHours)
         hasCompletedWelcome = defaults.bool(forKey: Keys.hasCompletedWelcome)
+        growthSensitivity = GrowthSensitivity(rawValue: defaults.integer(forKey: Keys.growthSensitivity)) ?? .default
+        dailyGrowthSummary = defaults.bool(forKey: Keys.dailyGrowthSummary)
         ignoredProjects = Set(defaults.stringArray(forKey: Keys.ignoredProjects) ?? [])
         language = defaults.string(forKey: AppLanguage.defaultsKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
     }
@@ -113,5 +125,7 @@ final class AppSettings {
         static let scanIntervalHours = "scanIntervalHours"
         static let hasCompletedWelcome = "hasCompletedWelcome"
         static let ignoredProjects = "ignoredProjects"
+        static let growthSensitivity = "growthSensitivity"
+        static let dailyGrowthSummary = "dailyGrowthSummary"
     }
 }

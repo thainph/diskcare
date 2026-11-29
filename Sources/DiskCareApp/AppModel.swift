@@ -34,8 +34,20 @@ final class AppModel {
     var selectedPlanPaths: Set<String> = []
     /// The review sheet (one confirmation for everything selected) is open.
     var isReviewing = false
-    /// Part of the Clean up page shown (All, Projects, Caches, Docker).
+    /// Part of the All items tab shown (All, Projects, Caches, Docker).
     var cleanupFilter: CleanupFilter = .all
+    /// Search text of the All items tab; set when a row elsewhere jumps to one item.
+    var cleanupSearch = ""
+    /// All items tab: only items that grew over the growth period.
+    var growingOnly = false
+    /// Tab shown in Details.
+    var detailsTab: DetailsTab = .all
+    /// Docker parts picked for the review sheet: build cache (safe) and unused images, stopped
+    /// containers and anonymous volumes (re-downloaded when needed).
+    var selectedDockerBuildCache = false
+    var selectedDockerImages = false
+    /// Overview "Clean up" checkboxes the user changed (row id → checked); others keep their default.
+    var overviewPicks: [String: Bool] = [:]
 
     // Selection state exposed as key paths (`$model[planSelected: path]`). Closure-based
     // `Binding(get:set:)` of Bool crashes the Swift 6.3 optimizer with the macOS 26 SDK.
@@ -80,6 +92,9 @@ final class AppModel {
     init(settings: AppSettings) {
         self.settings = settings
         refreshFreeSpace()
+        growth.cacheInfo = { [weak self] id in
+            self?.caches.report?.entry(id: id).map { ($0.title, $0.paths.first) }
+        }
         // Persist the FSEvents position so changes made while the app is closed are replayed next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.growth.stopWatching() }
@@ -166,6 +181,8 @@ final class AppModel {
         if let caches = snapshot.caches { self.caches.restore(caches) }
         lastScanAt = snapshot.report?.scannedAt
         if let report { growth.startWatching(report) }
+        // Cache titles for feed rows are known now.
+        growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }
     }
 
@@ -208,9 +225,34 @@ final class AppModel {
     /// Quick clean from the project list: pick exactly these project items, then review.
     func reviewProjects(_ paths: [String]) {
         guard !paths.isEmpty else { return }
-        caches.selection.removeAll()
-        selectedPlanPaths = Set(paths)
+        review(cacheIDs: [], projectPaths: paths)
+    }
+
+    /// Picks exactly these items, nothing else, then opens the review sheet.
+    func review(cacheIDs: [String], projectPaths: [String], dockerBuildCache: Bool = false, dockerImages: Bool = false) {
+        caches.selection = Set(cacheIDs)
+        selectedPlanPaths = Set(projectPaths)
+        selectedDockerBuildCache = dockerBuildCache
+        selectedDockerImages = dockerImages
+        guard selectionCount > 0 else { return }
         isReviewing = true
+    }
+
+    /// Opens Details on a tab, optionally searching All items for one thing.
+    func showDetails(_ tab: DetailsTab, search: String? = nil) {
+        detailsTab = tab
+        if let search {
+            cleanupFilter = .all
+            cleanupSearch = search
+        }
+        selectedSection = .details
+    }
+
+    /// Details › The rest, exploring the home folder right away.
+    func explainTheRest() {
+        showDetails(.rest)
+        guard !explain.isRunning else { return }
+        Task { await explainDiskUsage(priority: .userInitiated) }
     }
 
     /// From Prevention: review every build folder of these kinds in projects idle long enough.
@@ -237,23 +279,32 @@ final class AppModel {
         }
     }
 
-    /// What "Clean safely" cleans: caches re-created automatically.
-    var safeCleanBytes: Int64 { caches.report?.safeReclaimableBytes ?? 0 }
+    /// Docker build cache: rebuilt on the next build, so it counts as safe.
+    var dockerBuildCacheBytes: Int64 { dockerReport.map { $0.available ? $0.buildCache.reclaimableBytes : 0 } ?? 0 }
 
-    /// One-click path from the Overview and the menu: pick only safe caches, then review.
+    /// Unused images, stopped containers and anonymous volumes: pulled or recreated when needed.
+    var dockerImagesBytes: Int64 { max(0, (dockerReport?.safeReclaimableBytes ?? 0) - dockerBuildCacheBytes) }
+
+    /// What "Clean safely" cleans: caches re-created automatically and the Docker build cache.
+    var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
+
+    /// One-click path from the menu: pick only safe caches and the Docker build cache, then review.
     func reviewSafeClean() {
-        selectNoPlan()
-        caches.selectAllSafe()
-        selectedSection = .cleanup
-        isReviewing = true
+        review(cacheIDs: caches.report?.allSafeIDs ?? [], projectPaths: [], dockerBuildCache: dockerBuildCacheBytes > 0)
     }
 
-    /// Selected projects and caches: one review, one confirmation, one run.
+    var selectedDockerBytes: Int64 {
+        (selectedDockerBuildCache ? dockerBuildCacheBytes : 0) + (selectedDockerImages ? dockerImagesBytes : 0)
+    }
+
+    /// Selected projects, caches and Docker parts: one review, one confirmation, one run.
     var selectionBytes: Int64 {
-        selectedPlan.reduce(0) { $0 + $1.bytes } + caches.selectedBytes
+        selectedPlan.reduce(0) { $0 + $1.bytes } + caches.selectedBytes + selectedDockerBytes
     }
 
-    var selectionCount: Int { selectedPlan.count + caches.selectedTargets.count }
+    var selectionCount: Int {
+        selectedPlan.count + caches.selectedTargets.count + (selectedDockerBuildCache ? 1 : 0) + (selectedDockerImages ? 1 : 0)
+    }
 
     func dismissCleanupMessage() { lastCleanupMessage = nil }
 
@@ -458,8 +509,8 @@ final class AppModel {
         content.title = L("\(lost) of free space went somewhere new", "\(lost) dung lượng trống đã đi đâu đó mới")
         let top = result.unexplained.prefix(3).map { "\($0.path.abbreviatingHome) \(ByteFormat.string($0.bytes))" }
         content.body = top.isEmpty
-            ? L("Your projects and caches do not explain it. Open DiskCare › Insights › Where is the rest?",
-                "Dự án và cache không giải thích được. Mở DiskCare › Phân tích › Phần còn lại ở đâu?")
+            ? L("Your projects and caches do not explain it. Open DiskCare › Details › The rest.",
+                "Dự án và cache không giải thích được. Mở DiskCare › Chi tiết › Phần còn lại.")
             : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ") + "."
         try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "explain", content: content, trigger: nil))
     }
@@ -498,23 +549,28 @@ final class AppModel {
 
     // MARK: Cleaning
 
-    /// Cleans the reviewed projects and caches, then rescans. Projects and caches run one after the
-    /// other so the free-space delta and the message cover both.
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget]) {
-        guard !isCleaning, !(projects.isEmpty && targets.isEmpty) else { return }
+    /// Cleans the reviewed projects, caches and Docker parts, then rescans. They run one after the
+    /// other so the free-space delta and the message cover all of them.
+    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker: DockerCleanupSelection = DockerCleanupSelection()) {
+        let dockerPlan = dockerReport.map { DockerCleanupPlanner.plan($0, selection: docker) }
+        let socketPath = dockerReport?.socketPath
+        let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
+        guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
         isCleaning = true
         lastCleanupMessage = nil
         let roots = report?.roots ?? settings.roots.map(ScanOptions.normalize)
         let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
         let before = freeBytes
         Task {
-            let (outcomes, cacheResult) = await Task.detached(priority: .userInitiated) {
-                (Cleaner.execute(projects, roots: roots, mode: mode), CacheCleaner.clean(targets, mode: mode))
+            let (outcomes, cacheResult, dockerOutcomes) = await Task.detached(priority: .userInitiated) {
+                let docker = socketPath.flatMap { path in dockerPlan.map { DockerCleaner(socketPath: path).execute($0) } } ?? []
+                return (Cleaner.execute(projects, roots: roots, mode: mode), CacheCleaner.clean(targets, mode: mode), docker)
             }.value
             refreshFreeSpace()
             let failures = outcomes.filter { !$0.succeeded }.map { (URL(fileURLWithPath: $0.candidate.path).lastPathComponent, $0.error ?? "error") }
                 + cacheResult.outcomes.filter { !$0.succeeded }.map { ($0.target.title, $0.error ?? "error") }
-            let total = outcomes.count + cacheResult.outcomes.count
+                + dockerOutcomes.filter { !$0.succeeded }.map { ($0.item.label, $0.error ?? "error") }
+            let total = outcomes.count + cacheResult.outcomes.count + dockerOutcomes.count
             var message = L("Cleaned \(total - failures.count) of \(total)", "Đã dọn \(total - failures.count)/\(total) mục")
             if let before, let after = freeBytes, after > before {
                 message += L(", +\(ByteFormat.string(after - before)) free", ", trống thêm \(ByteFormat.string(after - before))")
@@ -525,6 +581,8 @@ final class AppModel {
             isCleaning = false
             selectedPlanPaths.removeAll()
             caches.selection.removeAll()
+            selectedDockerBuildCache = false
+            selectedDockerImages = false
             scan(priority: .background)
         }
     }

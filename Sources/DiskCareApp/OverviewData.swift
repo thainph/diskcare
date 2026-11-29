@@ -56,57 +56,148 @@ struct SpaceSegment: Identifiable {
 
     /// Unmeasured space is striped so it reads differently from measured parts without relying on color.
     var isHatched: Bool { kind == .system }
+
+    /// Feed category whose growth this part's legend shows; nil for applications and free space.
+    var growthCategory: GrowthCategory? {
+        switch kind {
+        case .applications, .free: nil
+        case .projects: .projects
+        case .appData: .appData
+        case .caches: .caches
+        case .docker: .docker
+        case .otherInHome: .otherInHome
+        case .system: .system
+        }
+    }
 }
 
-/// What the Overview and the menu suggest doing next, one per safety tier.
-struct OverviewSuggestion: Identifiable {
-    enum Action {
-        /// Select only safe caches and open the review sheet.
-        case cleanSafely
-        /// Open the Clean up page on this tab.
-        case review(CleanupFilter)
-        /// Report only: reveal the folders.
-        case showInFinder([String])
-    }
 
-    let tier: SafetyTier
-    let bytes: Int64
-    let title: String
-    let detail: String
-    let action: Action
+/// Overall state for the status pill: free space, the forecast and unacknowledged abnormal growth.
+enum DiskStatus {
+    case ok, attention, critical
 
-    var id: Int { tier.rawValue }
-
-    var tierLabel: String {
-        switch tier {
-        case .safe: L("Safe", "An toàn")
-        case .rebuild: L("Re-download", "Cần tải lại")
-        case .reportOnly: L("Report only", "Chỉ xem")
+    init(level: SpaceLevel) {
+        switch level {
+        case .ok: self = .ok
+        case .low: self = .attention
+        case .critical: self = .critical
         }
     }
 
-    var systemImage: String {
-        switch tier {
-        case .safe: "checkmark.shield"
-        case .rebuild: "arrow.down.circle"
-        case .reportOnly: "eye"
+    var title: String {
+        switch self {
+        case .ok: "OK"
+        case .attention: L("Needs attention", "Cần chú ý")
+        case .critical: L("Critical", "Nguy cấp")
         }
+    }
+
+    var color: Color {
+        switch self {
+        case .ok: .green
+        case .attention: .orange
+        case .critical: .red
+        }
+    }
+}
+
+extension GrowthCategory {
+    var title: String {
+        switch self {
+        case .projects: L("Projects", "Dự án")
+        case .caches: L("Cache", "Cache")
+        case .docker: "Docker"
+        case .appData: L("App data", "Dữ liệu ứng dụng")
+        case .otherInHome: L("Other in home", "Khác trong home")
+        case .system: L("System", "Hệ thống")
+        }
+    }
+
+    /// Same colors as the space breakdown.
+    var color: Color {
+        switch self {
+        case .projects: SpaceSource.projects.color
+        case .caches: SpaceSource.caches.color
+        case .docker: SpaceSource.docker.color
+        case .appData: .pink
+        case .otherInHome: .gray
+        case .system: Color.secondary
+        }
+    }
+}
+
+extension GrowthFeedItem {
+    /// "New", "4× faster than usual", "Grew 6 GB in 1h"; nil for ordinary growth.
+    var reasonText: String? {
+        switch reason {
+        case .new: return L("New", "Mới xuất hiện")
+        case .fasterThanUsual(let multiplier):
+            let times = multiplier.formatted(.number.precision(.fractionLength(0...1)))
+            return L("\(times)× faster than usual", "Nhanh gấp \(times) lần thường lệ")
+        case .spike(let bytes, let seconds):
+            let minutes = max(1, Int((seconds / 60).rounded()))
+            let period = minutes >= 60 ? L("\(minutes / 60)h", "\(minutes / 60) giờ") : L("\(minutes) min", "\(minutes) phút")
+            return L("Grew \(ByteFormat.string(bytes)) in \(period)", "Tăng \(ByteFormat.string(bytes)) trong \(period)")
+        case nil: return nil
+        }
+    }
+
+    /// "1.1 GB → 3.7 GB", "not there → 9.8 GB".
+    var changeText: String {
+        let then = isNew || bytesThen == 0 ? L("not there", "chưa có") : ByteFormat.string(bytesThen)
+        return "\(then) → \(ByteFormat.string(bytesNow))"
     }
 
     var actionTitle: String {
         switch action {
-        case .cleanSafely: L("Clean", "Dọn")
-        case .review: L("Review", "Xem lại")
-        case .showInFinder: L("Show in Finder", "Mở trong Finder")
+        case .clean: L("Clean", "Dọn")
+        case .reveal: L("Show in Finder", "Mở Finder")
+        case .prevent: L("Prevent", "Phòng ngừa")
+        case .explain: L("Explain", "Giải thích")
+        }
+    }
+}
+
+/// How cleaning a suggestion comes back; the chip on each "Clean up" row.
+enum CleanTier: Int, Comparable {
+    case safe, rebuild, reinstall, redownload
+
+    var title: String {
+        switch self {
+        case .safe: L("Safe", "An toàn")
+        case .rebuild: L("Rebuild needed", "Cần build lại")
+        case .reinstall: L("Reinstall needed", "Cần cài lại")
+        case .redownload: L("Re-download needed", "Cần tải lại")
         }
     }
 
-    /// Where the menu sends the user for this suggestion.
-    var section: MainSection {
-        switch action {
-        case .cleanSafely, .review: .cleanup
-        case .showInFinder: .insights
-        }
+    var color: Color { self == .safe ? .green : .blue }
+
+    static func < (lhs: CleanTier, rhs: CleanTier) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+/// One row of the Overview "Clean up" list: what it selects in the review sheet.
+struct CleanupSuggestion: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+    let tier: CleanTier
+    let bytes: Int64
+    var cacheIDs: [String] = []
+    var projectPaths: [String] = []
+    var dockerBuildCache = false
+    var dockerImages = false
+    /// Feed item ids this row cleans, to flag it when one of them just grew abnormally.
+    var growthIDs: Set<String> = []
+
+    var isPreselected: Bool { tier == .safe }
+
+    /// Checkbox key: the user's choice, or the default when untouched.
+    var pick: Pick { Pick(id: id, preselected: isPreselected) }
+
+    struct Pick: Hashable {
+        let id: String
+        let preselected: Bool
     }
 }
 
@@ -168,92 +259,231 @@ extension AppModel {
         L("Clean \(ByteFormat.string(safeCleanBytes)) safely", "Dọn an toàn \(ByteFormat.string(safeCleanBytes))")
     }
 
-    /// At most one suggestion per tier, in tier order; tiers with nothing to show are left out.
-    var suggestions: [OverviewSuggestion] {
-        [safeSuggestion, rebuildSuggestion, appDataSuggestion].compactMap { $0 }
+    var diskStatus: DiskStatus {
+        let level = DiskStatus(level: spaceLevel)
+        guard level == .ok else { return level }
+        let fillsSoon = (forecast?.daysUntilFull ?? .infinity) < 14
+        return fillsSoon || growth.abnormalCount(at: settings.growthSensitivity) > 0 ? .attention : .ok
     }
 
-    private var safeSuggestion: OverviewSuggestion? {
-        guard let cacheReport = caches.report, safeCleanBytes > 0 else { return nil }
+    /// "▼ 3.3 GB/day · full in ~13 days"; nil until there are enough samples.
+    var shortTrendText: String? {
+        guard let forecast else { return nil }
+        let perDay = forecast.bytesPerDay
+        if abs(perDay) < 200_000_000 { return L("Steady", "Ổn định") }
+        let rate = ByteFormat.string(Int64(abs(perDay)))
+        guard perDay < 0 else { return L("▲ \(rate)/day", "▲ \(rate)/ngày") }
+        var text = L("▼ \(rate)/day", "▼ \(rate)/ngày")
+        if let days = forecast.daysUntilFull, days < 60 {
+            text += L(" · full in ~\(max(1, Int(days.rounded()))) days", " · đầy sau ~\(max(1, Int(days.rounded()))) ngày")
+        }
+        return text
+    }
+
+    /// The largest growers among the shown rows, for the verdict sentence.
+    private var topGrowers: [GrowthFeedItem] {
+        Array((growth.visible(at: settings.growthSensitivity)?.shown ?? []).sorted { $0.delta > $1.delta }.prefix(2))
+    }
+
+    /// One sentence: is the disk OK, and if it is filling up, what is filling it.
+    var verdict: String {
+        let filling = (forecast?.bytesPerDay ?? 0) < -200_000_000 || (growth.feed?.freeSpaceDrop ?? 0) >= 1_000_000_000
+        let opening: String
+        switch spaceLevel {
+        case .critical: opening = L("The disk is almost out of space.", "Ổ gần hết chỗ.")
+        case .low: opening = L("The disk is low on space.", "Ổ sắp đầy.")
+        case .ok:
+            guard filling else {
+                return growth.feed == nil
+                    ? L("The disk is fine. Changes appear after the next scans.", "Ổ đang ổn. Biến động sẽ hiện sau vài lần quét.")
+                    : L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
+            }
+            opening = L("The disk is filling up.", "Ổ đang đầy dần.")
+        }
+        let growers = topGrowers.map { "\($0.title) (\(signedBytes($0.delta)))" }
+        guard !growers.isEmpty else { return opening }
+        let list = growers.joined(separator: L(" and ", " và "))
+        let days = growth.feed?.days ?? growth.days
+        return opening + L(" Mostly \(list) over the last \(days) days.", " Phần lớn do \(list) trong \(days) ngày qua.")
+    }
+
+    /// Every cleanable item in Details › All items (the sidebar count).
+    var detailsItemCount: Int {
+        let entries = (caches.report?.entries ?? []).filter { $0.bytes > 0 && $0.tier != .reportOnly }.count
+        return entries + plan.count + (dockerBuildCacheBytes > 0 ? 1 : 0) + (dockerImagesBytes > 0 ? 1 : 0)
+    }
+
+    // MARK: Clean up list
+
+    /// Ranked "Clean up" rows: safe first, then by size; at most `limit`.
+    func cleanupSuggestions(limit: Int = 6) -> [CleanupSuggestion] {
+        var rows: [CleanupSuggestion] = []
+        if let safe = safeCachesSuggestion { rows.append(safe) }
+        if dockerBuildCacheBytes > 0 {
+            rows.append(CleanupSuggestion(
+                id: "docker-build-cache", title: L("Docker build cache", "Docker build cache"),
+                detail: L("Re-created on the next build", "Tạo lại ở lần build sau"), tier: .safe, bytes: dockerBuildCacheBytes,
+                dockerBuildCache: true, growthIDs: ["docker:build-cache", "docker:total"]
+            ))
+        }
+        if let report = dockerReport, dockerImagesBytes > 0 {
+            rows.append(CleanupSuggestion(
+                id: "docker-images", title: L("\(report.unusedImages.count) unused Docker images", "\(report.unusedImages.count) image Docker không dùng"),
+                detail: L("No container uses them · pulled again when needed", "Không container nào dùng · tải lại khi cần"),
+                tier: .redownload, bytes: dockerImagesBytes, dockerImages: true,
+                growthIDs: Set(report.unusedImages.map { "docker:image:\($0.id)" }).union(["docker:total"])
+            ))
+        }
+        rows += projectSuggestions + regenerableCacheSuggestions
+        let ordered = rows.filter { $0.bytes > 0 }.sorted { $0.tier == .safe && $1.tier != .safe || ($0.tier == .safe) == ($1.tier == .safe) && $0.bytes > $1.bytes }
+        return Array(ordered.prefix(limit))
+    }
+
+    /// Feed ids that are abnormal right now and not ignored.
+    var abnormalGrowthIDs: Set<String> {
+        let sensitivity = settings.growthSensitivity
+        return Set((growth.visible(at: sensitivity)?.shown ?? []).filter { $0.isAbnormal(at: sensitivity) }.map(\.id))
+    }
+
+    subscript(overviewPick pick: CleanupSuggestion.Pick) -> Bool {
+        get { overviewPicks[pick.id] ?? pick.preselected }
+        set { overviewPicks[pick.id] = newValue }
+    }
+
+    /// Opens the review sheet with exactly these rows.
+    func review(_ rows: [CleanupSuggestion]) {
+        review(
+            cacheIDs: rows.flatMap(\.cacheIDs), projectPaths: rows.flatMap(\.projectPaths),
+            dockerBuildCache: rows.contains(where: \.dockerBuildCache), dockerImages: rows.contains(where: \.dockerImages)
+        )
+    }
+
+    private var safeCachesSuggestion: CleanupSuggestion? {
+        guard let cacheReport = caches.report, cacheReport.safeReclaimableBytes > 0 else { return nil }
         // Largest safe caches first, by entry title ("npm, Chrome, uv…").
         var bytesByEntry: [String: Int64] = [:]
+        var entryIDs: Set<String> = []
         for id in cacheReport.allSafeIDs {
-            if let entry = cacheReport.entry(id: id) {
-                bytesByEntry[entry.title, default: 0] += entry.bytes
-            } else if let item = cacheReport.item(id: id), let entry = cacheReport.entry(id: item.entryID) {
-                bytesByEntry[entry.title, default: 0] += item.bytes
-            }
+            let entry = cacheReport.entry(id: id) ?? cacheReport.item(id: id).flatMap { cacheReport.entry(id: $0.entryID) }
+            guard let entry else { continue }
+            bytesByEntry[entry.title, default: 0] += cacheReport.entry(id: id)?.bytes ?? cacheReport.item(id: id)?.bytes ?? 0
+            entryIDs.insert(entry.id)
         }
-        let names = bytesByEntry.sorted { $0.value > $1.value }.map(\.key)
-        let list = Self.shortList(names, limit: 4)
-        return OverviewSuggestion(
-            tier: .safe, bytes: safeCleanBytes,
-            title: L("Developer caches", "Cache lập trình"),
-            detail: L("\(list). Re-created automatically.", "\(list). Tự tạo lại khi cần."),
-            action: .cleanSafely
+        let list = Self.shortList(bytesByEntry.sorted { $0.value > $1.value }.map(\.key), limit: 4)
+        return CleanupSuggestion(
+            id: "safe-caches", title: L("Developer caches", "Cache lập trình"),
+            detail: L("\(list) · re-created when needed", "\(list) · tự tạo lại khi cần"), tier: .safe,
+            bytes: cacheReport.safeReclaimableBytes, cacheIDs: cacheReport.allSafeIDs,
+            growthIDs: Set(entryIDs.map { "cache:\($0)" })
         )
     }
 
-    /// The largest group that needs a re-download or rebuild: one cache's old items, or the project plan.
-    private var rebuildSuggestion: OverviewSuggestion? {
-        var best: OverviewSuggestion?
-        for entry in caches.report?.entries ?? [] where entry.safety == .regenerable {
-            let items = entry.recommendedItems.filter { !$0.isPreselectable }
+    /// The project plan, one row per kind of build folder ("14 node_modules", "api-gateway/target").
+    private var projectSuggestions: [CleanupSuggestion] {
+        let groups = Dictionary(grouping: plan) { candidate in candidate.action == .removeWorktree ? "worktree" : candidate.kind?.rawValue ?? "other" }
+        return groups.map { key, items in
             let bytes = items.reduce(Int64(0)) { $0 + $1.bytes }
-            guard bytes > (best?.bytes ?? 0) else { continue }
-            let names = Self.shortList(items.map(\.name), limit: 3)
-            best = OverviewSuggestion(
-                tier: .rebuild, bytes: bytes,
-                title: L("Old \(entry.title)", "\(entry.title) cũ"),
-                detail: L("\(items.count) unused: \(names). Downloaded again if needed.",
-                          "\(items.count) mục không dùng: \(names). Sẽ tải lại nếu cần."),
-                action: .review(.caches)
+            let kind = items.first?.kind
+            let names = Set(items.map { URL(fileURLWithPath: $0.path).lastPathComponent })
+            let title: String
+            if key == "worktree" {
+                title = L("\(items.count) merged worktrees", "\(items.count) worktree đã merge")
+            } else if items.count == 1, let only = items.first {
+                title = shortPath(only.path, components: 2)
+            } else {
+                title = "\(items.count) \(names.count == 1 ? names.first ?? "" : kind?.displayName ?? "")"
+            }
+            let detail = key == "worktree"
+                ? L("Removes the worktree, keeps the branch", "Xoá worktree, giữ branch")
+                : L("Projects untouched for \(settings.idleDays)+ days · \(kind?.restoreHint ?? "")",
+                    "Dự án không đụng tới hơn \(settings.idleDays) ngày · \(kind?.restoreHint ?? "")")
+            return CleanupSuggestion(
+                id: "projects:\(key)", title: title, detail: detail, tier: kind.map(Self.tier) ?? .rebuild, bytes: bytes,
+                projectPaths: items.map(\.path), growthIDs: Set(items.map { "artifact:\($0.path)" })
             )
         }
-        if planBytes > (best?.bytes ?? 0) {
-            let days = settings.idleDays
-            best = OverviewSuggestion(
-                tier: .rebuild, bytes: planBytes,
-                title: L("Project build files", "File build của dự án"),
-                detail: L("\(plan.count) \(plan.count == 1 ? "folder" : "folders") in projects untouched for \(days)+ days. Rebuilt on next install or build.",
-                          "\(plan.count) thư mục trong dự án hơn \(days) ngày không đụng tới. Build lại khi cài hoặc build lần sau."),
-                action: .review(.projects)
-            )
-        }
-        return best
     }
 
-    /// Big app data DiskCare never cleans: shown so the user knows where the space is.
-    private var appDataSuggestion: OverviewSuggestion? {
-        guard let entry = caches.report?.entry(id: Self.appDataEntryID), entry.bytes >= 1_000_000_000 else { return nil }
-        let top = entry.items.prefix(2)
-        let detail = top.isEmpty
-            ? L("Apps' own data. Clean it from inside each app.", "Dữ liệu riêng của ứng dụng. Hãy dọn từ bên trong từng ứng dụng.")
-            : L("\(top.map { "\($0.name) \(ByteFormat.string($0.bytes))" }.joined(separator: ", ")). Clean these from inside each app.",
-                "\(top.map { "\($0.name) \(ByteFormat.string($0.bytes))" }.joined(separator: ", ")). Hãy dọn từ bên trong từng ứng dụng.")
-        return OverviewSuggestion(
-            tier: .reportOnly, bytes: entry.bytes,
-            title: L("Big app data", "Dữ liệu ứng dụng lớn"),
-            detail: detail,
-            action: .showInFinder(top.isEmpty ? entry.paths : top.map(\.path))
-        )
+    private static func tier(_ kind: ArtifactKind) -> CleanTier {
+        switch kind {
+        case .nodeModules, .composerVendor, .pythonVenv, .cocoaPods: .reinstall
+        case .terraform, .terragruntCache: .redownload
+        default: .rebuild
+        }
+    }
+
+    /// Unused parts of regenerable caches (old toolchains, browsers, provider versions), one row per cache.
+    private var regenerableCacheSuggestions: [CleanupSuggestion] {
+        let safe = Set(caches.report?.allSafeIDs ?? [])
+        return (caches.report?.entries ?? []).filter { $0.tier == .rebuild }.compactMap { entry in
+            let items = entry.recommendedItems.filter { $0.isCleanable && !safe.contains($0.id) }
+            guard !items.isEmpty else { return nil }
+            let names = Self.shortList(items.map(\.name), limit: 3)
+            return CleanupSuggestion(
+                id: "cache:\(entry.id)", title: L("Old \(entry.title)", "\(entry.title) cũ"),
+                detail: L("\(items.count) unused: \(names) · downloaded again if needed", "\(items.count) mục không dùng: \(names) · tải lại khi cần"),
+                tier: .redownload, bytes: items.reduce(0) { $0 + $1.bytes }, cacheIDs: items.map(\.id),
+                growthIDs: ["cache:\(entry.id)"]
+            )
+        }
     }
 
     /// "npm, uv, Cargo and 3 more".
-    private static func shortList(_ names: [String], limit: Int) -> String {
+    static func shortList(_ names: [String], limit: Int) -> String {
         let shown = names.prefix(limit).joined(separator: ", ")
         guard names.count > limit else { return shown }
         return L("\(shown) and \(names.count - limit) more", "\(shown) và \(names.count - limit) mục khác")
     }
 
-    /// Runs a suggestion's action in the main window.
-    func perform(_ suggestion: OverviewSuggestion) {
-        switch suggestion.action {
-        case .cleanSafely: reviewSafeClean()
-        case .review(let filter):
-            cleanupFilter = filter
-            selectedSection = .cleanup
-        case .showInFinder(let paths): NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
+    // MARK: Feed actions
+
+    /// Runs a "What changed" row's button.
+    func perform(_ item: GrowthFeedItem) {
+        switch item.action {
+        case .clean: clean(item)
+        case .reveal: reveal(item)
+        case .prevent: showDetails(.prevention)
+        case .explain: explainTheRest()
         }
+    }
+
+    /// The review sheet for exactly this item when DiskCare can clean it, otherwise All items searched for it.
+    private func clean(_ item: GrowthFeedItem) {
+        let (source, name) = Self.split(item.id)
+        switch source {
+        case "artifact" where selectableCandidates.contains { $0.path == name }:
+            reviewProjects([name])
+        case "cache":
+            if let entry = caches.report?.entry(id: name) {
+                let ids = entry.isCleanable ? [entry.id] : entry.recommendedItems.filter(\.isCleanable).map(\.id)
+                if !ids.isEmpty { return review(cacheIDs: ids, projectPaths: []) }
+            }
+            showDetails(.all, search: item.title)
+        case "docker":
+            let buildCache = name.hasPrefix("build-cache") || name == "total"
+            let images = !name.hasPrefix("build-cache")
+            if (buildCache && dockerBuildCacheBytes > 0) || (images && dockerImagesBytes > 0) {
+                review(cacheIDs: [], projectPaths: [], dockerBuildCache: buildCache && dockerBuildCacheBytes > 0,
+                       dockerImages: images && dockerImagesBytes > 0)
+            } else {
+                cleanupFilter = .docker
+                showDetails(.all)
+            }
+        default:
+            showDetails(.all, search: item.path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? item.title)
+        }
+    }
+
+    private func reveal(_ item: GrowthFeedItem) {
+        let (source, name) = Self.split(item.id)
+        let path = item.path ?? (source == "cache" ? caches.report?.entry(id: name)?.paths.first : nil)
+        guard let path else { return showDetails(.rest) }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// "artifact:/a/b" → ("artifact", "/a/b").
+    private static func split(_ id: String) -> (String, String) {
+        guard let colon = id.firstIndex(of: ":") else { return (id, "") }
+        return (String(id[..<colon]), String(id[id.index(after: colon)...]))
     }
 }

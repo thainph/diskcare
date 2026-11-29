@@ -2,7 +2,7 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
-/// Glanceable popover: disk state, one safe primary action and up to three suggestions.
+/// Glanceable popover: disk state and trend, one verdict, the top changes and one safe primary action.
 /// Anything that needs a decision opens the main window, where the user reviews each item.
 struct MenuContent: View {
     @Bindable var model: AppModel
@@ -12,27 +12,25 @@ struct MenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            if let message = model.lowSpaceMessage {
-                StatusBanner(message: message, isError: true)
-            } else if let forecast = model.forecastText {
-                StatusBanner(message: forecast + ".", isError: true)
-            }
+            Text(model.verdict).font(.callout).fixedSize(horizontal: false, vertical: true)
             if let status = model.scanStatus {
                 ScanStatusView(status: status, compact: true)
             }
-            growthAlert
-            LaunchAtLoginBanner()
-            Button {
-                model.reviewSafeClean()
-                showMain()
-            } label: {
-                Text(safeCleanLabel).frame(maxWidth: .infinity)
+            changes
+            VStack(spacing: 4) {
+                Button {
+                    model.reviewSafeClean()
+                    showMain()
+                } label: {
+                    Text(safeCleanLabel).frame(maxWidth: .infinity)
+                }
+                .primaryActionStyle()
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.safeCleanBytes == 0 || model.isCleaning)
+                Text(L("Developer caches + Docker build cache · always reviewed first", "Cache lập trình + Docker build cache · có bước xem lại"))
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .primaryActionStyle()
-            .controlSize(.large)
-            .keyboardShortcut(.defaultAction)
-            .disabled(model.safeCleanBytes == 0 || model.isCleaning)
-            suggestionList
             footer
         }
         .padding(18)
@@ -49,13 +47,16 @@ struct MenuContent: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(model.freeBytes.map(ByteFormat.string) ?? "–")
                         .font(.title.weight(.bold)).monospacedDigit()
-                    Text(L("free", "trống")).font(.callout).foregroundStyle(.secondary)
+                    if let total = model.totalBytes {
+                        Text(L("free / \(ByteFormat.string(total))", "trống / \(ByteFormat.string(total))"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                 }
                 HStack(spacing: 6) {
-                    StatusPill(level: model.spaceLevel)
-                    if let total = model.totalBytes {
-                        Text(L("of \(ByteFormat.string(total))", "trên \(ByteFormat.string(total))"))
-                            .font(.caption).foregroundStyle(.secondary)
+                    StatusPill(status: model.diskStatus)
+                    if let trend = model.shortTrendText {
+                        Text(trend).font(.caption.weight(.semibold)).monospacedDigit()
+                            .foregroundStyle((model.forecast?.bytesPerDay ?? 0) < -200_000_000 ? Color.orange : .secondary)
                     }
                 }
                 LastScanLabel(model: model)
@@ -70,33 +71,39 @@ struct MenuContent: View {
         return model.caches.report == nil ? L("Measuring caches…", "Đang đo cache…") : L("Nothing safe to clean", "Không có gì cần dọn")
     }
 
+    /// The top three shown rows, abnormal first; each opens the Overview.
     @ViewBuilder
-    private var suggestionList: some View {
-        let suggestions = model.suggestions
-        if !suggestions.isEmpty {
+    private var changes: some View {
+        let sensitivity = model.settings.growthSensitivity
+        if let visible = model.growth.visible(at: sensitivity) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(L("Suggestions", "Gợi ý"))
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    .textCase(.uppercase)
-                    .padding(.horizontal, 8).padding(.top, 2).padding(.bottom, 2)
-                ForEach(suggestions) { suggestion in
-                    SuggestionRow(suggestion: suggestion) { open(suggestion) }
+                HStack {
+                    Text(L("What changed · \(model.growth.days) days", "Biến động \(model.growth.days) ngày"))
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        .textCase(.uppercase)
+                    Spacer()
+                    if let unexplained = model.growth.feed?.unexplainedBytes, unexplained >= 1_000_000_000 {
+                        Text(L("\(ByteFormat.string(unexplained)) unknown", "\(ByteFormat.string(unexplained)) chưa rõ"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                if visible.shown.isEmpty {
+                    Text(L("Nothing grew above the threshold.", "Không có mục nào tăng quá ngưỡng."))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                }
+                ForEach(visible.shown.prefix(3)) { item in
+                    ChangeRow(item: item, abnormal: item.isAbnormal(at: sensitivity)) { openMain(.overview) }
+                }
+                if visible.shown.count > 3 {
+                    Button(L("+\(visible.shown.count - 3) more · see all", "+\(visible.shown.count - 3) mục khác · xem tất cả")) { openMain(.overview) }
+                        .buttonStyle(.link).font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
                 }
             }
             .padding(6)
             .contentSurface(cornerRadius: 14)
-        }
-    }
-
-    @ViewBuilder
-    private var growthAlert: some View {
-        if let alert = model.growth.liveAlerts.first {
-            Button {
-                openMain(.insights)
-            } label: {
-                StatusBanner(message: alert.alert.message, isError: true)
-            }
-            .buttonStyle(.plain)
         }
     }
 
@@ -135,20 +142,6 @@ struct MenuContent: View {
         .secondaryActionStyle()
     }
 
-    /// Clean opens the review sheet; Review goes to Clean up; report-only items to Insights.
-    private func open(_ suggestion: OverviewSuggestion) {
-        switch suggestion.action {
-        case .cleanSafely:
-            model.reviewSafeClean()
-            showMain()
-        case .review(let filter):
-            model.cleanupFilter = filter
-            openMain(.cleanup)
-        case .showInFinder:
-            openMain(suggestion.section)
-        }
-    }
-
     private func openMain(_ section: MainSection) {
         model.selectedSection = section
         showMain()
@@ -161,34 +154,39 @@ struct MenuContent: View {
     }
 }
 
-/// A suggestion as a menu row: tier (icon and words, not just color), title, size.
-private struct SuggestionRow: View {
-    let suggestion: OverviewSuggestion
+/// A change as a menu row: warning icon (with a label, not just color), title, reason, delta.
+private struct ChangeRow: View {
+    let item: GrowthFeedItem
+    let abnormal: Bool
     let action: () -> Void
     @State private var isHovered = false
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: suggestion.systemImage)
-                    .foregroundStyle(suggestion.tier.color)
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .opacity(abnormal ? 1 : 0)
                     .frame(width: 16)
+                    .accessibilityLabel(abnormal ? L("Abnormal", "Bất thường") : "")
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(suggestion.title).lineLimit(1)
-                    Text(suggestion.tierLabel).font(.caption).foregroundStyle(.secondary)
+                    Text(item.title).lineLimit(1).truncationMode(.middle)
+                    Text(item.reasonText ?? item.category.title).font(.caption)
+                        .foregroundStyle(abnormal ? Color.orange : .secondary)
                 }
                 Spacer(minLength: 8)
-                Text(ByteFormat.string(suggestion.bytes)).fontWeight(.semibold).monospacedDigit()
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                Text(signedBytes(item.delta)).fontWeight(abnormal ? .bold : .semibold).monospacedDigit()
+                    .foregroundStyle(abnormal ? Color.orange : .primary)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .background(isHovered ? Color.primary.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(isHovered ? Color.primary.opacity(0.08) : abnormal ? Color.orange.opacity(0.08) : .clear,
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help(suggestion.detail)
-        .accessibilityLabel("\(suggestion.title), \(suggestion.tierLabel), \(ByteFormat.string(suggestion.bytes))")
+        .help(item.detail)
+        .accessibilityElement(children: .combine)
     }
 }
