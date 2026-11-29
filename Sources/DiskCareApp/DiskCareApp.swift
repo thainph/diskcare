@@ -22,6 +22,8 @@ struct DiskCareApp: App {
         }
         // The aurora runs under the title bar; the traffic lights sit on the sidebar.
         .windowStyle(.hiddenTitleBar)
+        // No title bar to grab: the window moves by any empty area (header, sidebar, page background).
+        .windowBackgroundDragBehavior(.enabled)
         .defaultSize(width: 1180, height: 780)
         .defaultLaunchBehavior(.suppressed)
 

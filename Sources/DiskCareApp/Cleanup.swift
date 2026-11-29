@@ -396,7 +396,7 @@ struct ReviewSheet: View {
                 Button(L("Cancel", "Huỷ")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .secondaryActionStyle()
-                Button(confirmTitle) {
+                Button(confirmTitle, role: .destructive) {
                     model.cleanReviewed(projects: request.projects, caches: request.cacheTargets, docker: request.docker)
                     dismiss()
                 }

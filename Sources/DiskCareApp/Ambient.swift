@@ -294,6 +294,8 @@ enum AmbientArt {
     private final class Cache: @unchecked Sendable {
         let lock = NSLock()
         var images: [Key: CGImage] = [:]
+        /// Keys from the oldest drawn to the newest.
+        var order: [Key] = []
     }
 
     private static let cache = Cache()
@@ -309,9 +311,10 @@ enum AmbientArt {
         let image = await Task.detached(priority: .utility) { draw(key) }.value
         if let image {
             cache.lock.withLock {
-                // A handful of sizes per kind: drop the oldest ones when the window is resized a lot.
-                if cache.images.count > 48 { cache.images.removeAll() }
+                // A handful of sizes per kind: when the window is resized a lot, the oldest bitmaps go first.
+                if cache.images[key] == nil { cache.order.append(key) }
                 cache.images[key] = image
+                while cache.order.count > 48 { cache.images[cache.order.removeFirst()] = nil }
             }
         }
         return image
@@ -453,6 +456,9 @@ struct WindowActivityReader: NSViewRepresentable {
         var onChange: ((Bool) -> Void)?
         private var observers: [NSObjectProtocol] = []
         private var last: Bool?
+
+        // Only observes: clicks and drags go to the window (it moves by its background).
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

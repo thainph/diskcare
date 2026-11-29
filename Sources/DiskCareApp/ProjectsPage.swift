@@ -323,11 +323,12 @@ private struct WorktreeRow: View, Equatable {
     @ViewBuilder
     private var removeButton: some View {
         if row.isPrunable {
-            IconAction(systemImage: "trash", label: L("Remove", "Xoá") + " · " + row.removeHelp, tint: Theme.destructive) { model.reviewPrunes(row.prunes) }
+            IconAction(systemImage: "trash", label: L("Forget missing worktree", "Bỏ worktree đã mất"), tint: Theme.destructive,
+                       hint: row.removeHelp) { model.reviewPrunes(row.prunes) }
                 .disabled(row.prunes.isEmpty)
         } else {
-            IconAction(systemImage: "trash", label: L("Remove worktree", "Xoá worktree") + (row.removeHelp.isEmpty ? "" : " · " + row.removeHelp),
-                       tint: Theme.destructive) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
+            IconAction(systemImage: "trash", label: L("Remove worktree", "Xoá worktree"), tint: Theme.destructive,
+                       hint: row.removeHelp.isEmpty ? nil : row.removeHelp) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
                 .disabled(row.removal == nil)
         }
     }

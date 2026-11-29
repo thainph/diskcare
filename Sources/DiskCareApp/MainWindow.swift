@@ -18,6 +18,16 @@ enum MainSection: String, CaseIterable, Identifiable {
         }
     }
 
+    /// For narrow places (the sidebar when the full title does not fit).
+    var shortTitle: String {
+        switch self {
+        case .projects: L("Projects", "Dự án")
+        case .caches: L("Caches", "Cache")
+        case .rest: L("Other", "Còn lại")
+        default: title
+        }
+    }
+
     /// Same color as the section's part of the breakdown bar.
     var color: Color {
         switch self {
@@ -84,6 +94,8 @@ struct MainWindow: View {
         .background(WindowActivityReader { isActive = $0 })
         .environment(\.ambientMotion, isActive && !reduceMotion)
         .frame(minWidth: 960, minHeight: 640)
+        // A menu bar app's windows get no full screen by default; the main window does.
+        .windowFullScreenBehavior(.enabled)
         .sheet(item: $model.reviewRequest) { ReviewSheet(model: model, request: $0) }
         .doctorDialogs(model.doctor) { [model] in model.report }
         .id(model.settings.language)
@@ -134,7 +146,8 @@ private struct Sidebar: View {
                 .frame(width: 32, height: 32)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("DiskCare").font(Theme.font(14, .bold))
-                    Text("Disk care for developers").font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                    Text(L("Disk care for developers", "Chăm sóc ổ đĩa cho lập trình viên")).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .lineLimit(1).minimumScaleFactor(0.9)
                 }
             }
             .padding(.horizontal, 16).padding(.bottom, 18)
@@ -150,7 +163,7 @@ private struct Sidebar: View {
             MonitoringStatus(model: model)
                 .padding(.horizontal, 10).padding(.bottom, 14)
         }
-        .frame(width: 220)
+        .frame(width: 248)
         .frame(maxHeight: .infinity)
         .background(Theme.sidebar)
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.glassBorder).frame(width: 1) }
@@ -314,9 +327,13 @@ private struct SidebarRow: View {
         } label: {
             HStack(spacing: 10) {
                 marker
-                Text(section.title).lineLimit(1)
-                    .font(Theme.font(14, isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Theme.foreground : Theme.foreground.opacity(0.82))
+                // The full name when it fits, else the short one: never truncated.
+                ViewThatFits(in: .horizontal) {
+                    Text(section.title).fixedSize()
+                    Text(section.shortTitle).fixedSize()
+                }
+                .font(Theme.font(14, isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Theme.foreground : Theme.foreground.opacity(0.82))
                 Spacer(minLength: 4)
                 trailing
             }

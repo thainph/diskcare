@@ -92,7 +92,11 @@ struct OverviewInputs {
         switch level {
         case .critical: L("The disk is almost out of space.", "Ổ gần hết chỗ.")
         case .low: L("The disk is low on space.", "Ổ sắp đầy.")
-        case .ok: isFillingUp ? L("The disk is filling up.", "Ổ đang đầy dần.") : L("The disk is fine.", "Ổ đang ổn.")
+        case .ok:
+            if isFillingUp { L("The disk is filling up.", "Ổ đang đầy dần.") }
+            // Next to a "Needs attention" pill: not "fine", the next line says what grew.
+            else if !abnormalRows.isEmpty { L("The disk has room, but", "Ổ còn chỗ, nhưng") }
+            else { L("The disk is fine.", "Ổ đang ổn.") }
         }
     }
 }

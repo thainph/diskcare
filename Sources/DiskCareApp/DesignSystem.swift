@@ -196,6 +196,8 @@ struct IconAction: View {
     let systemImage: String
     let label: String
     var tint: Color = Theme.mutedForeground
+    /// Why it cannot be used (or what it does), in the tooltip and for VoiceOver.
+    var hint: String?
     let action: () -> Void
 
     var body: some View {
@@ -206,8 +208,9 @@ struct IconAction: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(IconActionStyle(tint: tint))
-        .help(label)
+        .help(hint.map { label + " · " + $0 } ?? label)
         .accessibilityLabel(label)
+        .accessibilityHint(hint ?? "")
     }
 }
 
@@ -217,7 +220,8 @@ private struct IconActionStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isEnabled ? tint : Theme.border)
+            // Disabled stays visible (same glyph, faded), so the row still shows the action exists.
+            .foregroundStyle(isEnabled ? tint : Theme.mutedForeground.opacity(0.45))
             .background(configuration.isPressed ? Theme.muted : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
     }
 }
