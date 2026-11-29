@@ -334,7 +334,7 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(worktree(idle: 5, state: WorktreeBranchState(upstreamGone: "origin/x")).staleness(idleDays: 30, now: now).isStale)
     }
 
-    @Test func removableOnlyWhenNothingIsLost() {
+    @Test func removableWhenGitRemovesItWithoutForce() {
         let merged = WorktreeBranchState(mergedInto: "main")
         #expect(worktree(idle: 40, state: merged).isRemovable)
         #expect(worktree(idle: 40, state: WorktreeBranchState(upstreamGone: "origin/f")).isRemovable)
@@ -344,9 +344,9 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(!worktree(idle: 40, state: WorktreeBranchState(upstreamGone: "origin/f"), detached: true).isRemovable,
                 "commits only reachable from a detached HEAD")
         #expect(worktree(idle: 40, state: merged, detached: true).isRemovable)
-        #expect(!worktree(idle: 40, state: merged, ignored: nil).isRemovable, "ignored files not read")
-        let secrets = worktree(idle: 40, state: merged, ignored: [".env.local", "data/"])
-        #expect(!secrets.isRemovable && secrets.isBlockedByIgnoredFiles)
+        #expect(worktree(idle: 40, state: merged, ignored: nil).isRemovable, "ignored files are only listed")
+        #expect(worktree(idle: 40, state: merged, ignored: [".env.local", "data/", ".claude/"]).isRemovable,
+                "anything inside the worktree folder may go")
     }
 
     @Test func unavailableWorktreesAreNeverStale() {
@@ -400,11 +400,11 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(try git(repo, "branch", "--list", "out").contains("out"))
     }
 
-    @Test func ignoredUserFilesBlockWorktreeRemoval() throws {
+    @Test func ignoredFilesAreListedAndRemovedWithTheWorktree() throws {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(atPath: base) }
         let repo = try makeRepository(in: base)
-        try write(repo + "/.gitignore", "node_modules/\n.env.local\ndata/\n.DS_Store\n")
+        try write(repo + "/.gitignore", "node_modules/\n.env.local\ndata/\n.DS_Store\n.claude/\n")
         try git(repo, "commit", "-qam", "ignore more")
         try addWorktree(repo, at: base + "/wt-env", branch: "env", file: "e.txt")
         try addWorktree(repo, at: base + "/wt-build", branch: "build", file: "b.txt")
@@ -414,26 +414,28 @@ private func analyze(_ roots: [String]) -> ScanReport {
         try write(base + "/wt-build/.DS_Store", "")
         try write(base + "/wt-env/.env.local", "SECRET=1\n")
         try write(base + "/wt-env/data/dev.sqlite", "db")
+        try write(base + "/wt-env/.claude/settings.local.json", "{}")
 
-        #expect(WorktreeGit.ignoredUserFiles(base + "/wt-build") == [], "build folders and Finder litter only")
-        #expect(Set(WorktreeGit.ignoredUserFiles(base + "/wt-env") ?? []) == [".env.local", "data/"])
+        #expect(WorktreeGit.ignoredUserFiles(base + "/wt-build") == [], "build folders and Finder litter are not listed")
+        #expect(Set(WorktreeGit.ignoredUserFiles(base + "/wt-env") ?? []) == [".env.local", "data/", ".claude/"])
 
         let report = analyze([base])
         let group = try #require(report.repositories?.first)
         let env = try #require(group.worktrees.first { $0.path.hasSuffix("wt-env") })
-        #expect(env.isBlockedByIgnoredFiles && !env.isRemovable)
-        #expect(WorktreeCleanup.removalCandidates(report, idleDays: 0).map(\.path) == [scanned(base + "/wt-build")])
-        #expect(CleanupPlanner.manualCandidates(report)[scanned(base + "/wt-env")]?.contains { $0.action == .removeWorktree } != true)
+        #expect(env.isRemovable && env.manualRemovalBlocker == nil)
+        #expect(Set(env.ignoredUserFiles ?? []) == [".env.local", "data/", ".claude/"], "listed for the review sheet")
+        #expect(Set(WorktreeCleanup.removalCandidates(report, idleDays: 0).map(\.path)) == [scanned(base + "/wt-build"), scanned(base + "/wt-env")])
 
-        // Even when asked directly, the cleaner re-checks and refuses.
-        let forced = CleanupCandidate(action: .removeWorktree, path: scanned(base + "/wt-env"), kind: nil, bytes: 0, hardlinkedBytes: 0,
-                                      idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
-        let outcome = Cleaner.execute([forced], roots: report.cleanupRoots, mode: .delete, log: DeletionLog(path: base + "/log")).first
-        #expect(outcome?.succeeded == false && outcome?.error?.contains(".env.local") == true)
-        #expect(FileManager.default.fileExists(atPath: base + "/wt-env/.env.local"))
+        let candidate = CleanupCandidate(action: .removeWorktree, path: scanned(base + "/wt-env"), kind: nil, bytes: 0, hardlinkedBytes: 0,
+                                         idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
+        let outcome = Cleaner.execute([candidate], roots: report.cleanupRoots, mode: .delete, log: DeletionLog(path: base + "/log")).first
+        #expect(outcome?.succeeded == true, "\(outcome?.error ?? "")")
+        #expect(!FileManager.default.fileExists(atPath: base + "/wt-env"))
+        let branches = try git(repo, "branch", "--list", "env")
+        #expect(branches.contains("env"))
     }
 
-    @Test func manualRemovalAllowsCleanUnmergedWorktreesOnly() throws {
+    @Test func manualRemovalAllowsAnyCleanWorktree() throws {
         let base = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(atPath: base) }
         let repo = try makeRepository(in: base)
@@ -443,8 +445,10 @@ private func analyze(_ roots: [String]) -> ScanReport {
         try addWorktree(repo, at: base + "/wt-dirty", branch: "dirty", file: "d.txt")
         try addWorktree(repo, at: base + "/wt-env", branch: "env", file: "e.txt")
         try addWorktree(repo, at: base + "/wt-locked", branch: "locked", file: "l.txt")
+        try addWorktree(repo, at: base + "/wt-modified", branch: "modified", file: "t.txt")
+        try write(base + "/wt-modified/t.txt", "edited, not committed")  // tracked change
         try write(base + "/wt-wip/node_modules/m.js", "m")
-        try write(base + "/wt-dirty/edit.txt", "wip")
+        try write(base + "/wt-dirty/edit.txt", "wip")  // untracked file
         try write(base + "/wt-env/.env.local", "SECRET=1")
         try git(repo, "worktree", "lock", base + "/wt-locked")
 
@@ -454,14 +458,14 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(try info("wt-wip").manualRemovalBlocker == nil)
         #expect(try !info("wt-wip").isRemovable, "not suggested automatically: the branch is not finished")
         #expect(try info("wt-dirty").manualRemovalBlocker == .uncommittedChanges(1))
-        #expect(try info("wt-env").manualRemovalBlocker == .ignoredUserFiles([".env.local"]))
+        #expect(try info("wt-env").manualRemovalBlocker == nil, "an ignored .env.local does not block")
         #expect(try info("wt-locked").manualRemovalBlocker == .locked)
         #expect(group.worktrees[0].manualRemovalBlocker == .mainCheckout)
 
         let actions = WorktreeCleanup.manualActions(report)
         #expect(actions[scanned(base + "/wt-wip")]?.removal != nil)
         #expect(actions[scanned(base + "/wt-wip")]?.artifacts.map(\.path) == [scanned(base + "/wt-wip/node_modules")])
-        #expect(actions[scanned(base + "/wt-dirty")]?.removal == nil && actions[scanned(base + "/wt-env")]?.removal == nil)
+        #expect(actions[scanned(base + "/wt-dirty")]?.removal == nil && actions[scanned(base + "/wt-env")]?.removal != nil)
         #expect(actions[scanned(repo)] == nil, "never the main checkout")
 
         // The cleaner checks again from git and refuses everything but the clean unmerged worktree.
@@ -469,17 +473,19 @@ private func analyze(_ roots: [String]) -> ScanReport {
             CleanupCandidate(action: .removeWorktree, path: scanned(path), kind: nil, bytes: 0, hardlinkedBytes: 0,
                              idleDays: nil, workspacePath: nil, mainRepositoryPath: repo, reason: "test")
         }
-        let names = ["wt-wip", "wt-dirty", "wt-env", "wt-locked", "repo"]
+        let names = ["wt-wip", "wt-dirty", "wt-env", "wt-locked", "wt-modified", "repo"]
         let candidates = names.map { candidate(base + "/" + $0) }  // spelled before anything is removed
         let outcomes = Cleaner.execute(candidates, roots: [base], mode: .delete, log: DeletionLog(path: base + "/log"))
         let byName = Dictionary(uniqueKeysWithValues: outcomes.map { (($0.candidate.path as NSString).lastPathComponent, $0) })
         #expect(byName["wt-wip"]?.succeeded == true)
         #expect(byName["wt-dirty"]?.error?.contains("uncommitted") == true)
-        #expect(byName["wt-env"]?.error?.contains(".env.local") == true)
+        #expect(byName["wt-env"]?.succeeded == true)
         #expect(byName["wt-locked"]?.error == "locked")
+        #expect(byName["wt-modified"]?.error?.contains("uncommitted") == true)
         #expect(byName["repo"]?.error == "main checkout")
         #expect(!FileManager.default.fileExists(atPath: base + "/wt-wip"))
-        for kept in ["/wt-dirty/edit.txt", "/wt-env/.env.local", "/wt-locked/l.txt", "/repo/README"] {
+        #expect(!FileManager.default.fileExists(atPath: base + "/wt-env"))
+        for kept in ["/wt-dirty/edit.txt", "/wt-locked/l.txt", "/wt-modified/t.txt", "/repo/README"] {
             #expect(FileManager.default.fileExists(atPath: base + kept), "\(kept)")
         }
         let branches = try git(repo, "branch", "--list", "wip")

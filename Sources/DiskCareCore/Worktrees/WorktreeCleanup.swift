@@ -29,9 +29,9 @@ public enum WorktreeCleanup {
         return candidates.sorted { $0.bytes > $1.bytes }
     }
 
-    /// `git worktree remove` (no `--force`) of stale worktrees that lose nothing by it: finished branch
-    /// (merged, squash-merged, upstream gone), clean, unlocked, no ignored files beyond build folders, on a
-    /// branch (`WorktreeInfo.isRemovable`). The branch is kept. Idle-only worktrees get build cleanup only.
+    /// `git worktree remove` (no `--force`) of stale worktrees with a finished branch (merged, squash-merged,
+    /// upstream gone) that git removes without force: clean, unlocked, on a branch (`WorktreeInfo.isRemovable`).
+    /// The branch is kept. Idle-only worktrees get build cleanup only.
     public static func removalCandidates(
         _ report: ScanReport, idleDays: Int, excludedWorkspaces: Set<String> = [], now: Date = Date()
     ) -> [CleanupCandidate] {
@@ -53,7 +53,7 @@ public enum WorktreeCleanup {
     public struct ManualActions: Sendable {
         /// Its build folders (regenerable, whatever the git state).
         public var artifacts: [CleanupCandidate] = []
-        /// `git worktree remove` when nothing would be lost (`WorktreeInfo.manualRemovalBlocker`), even unmerged.
+        /// `git worktree remove` when allowed (`WorktreeInfo.manualRemovalBlocker`), even unmerged.
         public var removal: CleanupCandidate?
 
         public var artifactBytes: Int64 { artifacts.reduce(0) { $0 + $1.bytes } }

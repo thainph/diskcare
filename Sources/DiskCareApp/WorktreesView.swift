@@ -443,8 +443,6 @@ private struct WorktreeRow: View {
         case .locked: L("locked", "đã khoá")
         case .unknownState: L("git state unknown", "chưa đọc được trạng thái git")
         case .uncommittedChanges(let count): L("\(count) uncommitted changes", "có \(count) thay đổi chưa commit")
-        case .ignoredUserFiles(let files):
-            L("ignored files: ", "có file bị ignore: ") + files.prefix(2).joined(separator: ", ") + (files.count > 2 ? "…" : "")
         case .detachedUnmerged: L("detached HEAD with unmerged commits", "HEAD tách rời có commit chưa merge")
         case nil: ""
         }
@@ -476,10 +474,6 @@ private struct WorktreeRow: View {
         case "unreachable": chips.append((L("missing: drive unplugged?", "không thấy: ổ ngoài chưa cắm?"), .secondary))
         case "unreadable": chips.append((L("needs Full Disk Access", "cần quyền Truy cập toàn bộ ổ đĩa"), .secondary))
         default: break
-        }
-        if worktree.isBlockedByIgnoredFiles, let files = worktree.ignoredUserFiles {
-            let shown = files.prefix(2).joined(separator: ", ") + (files.count > 2 ? "…" : "")
-            chips.append((L("kept: ignored files \(shown)", "giữ lại: file bị ignore \(shown)"), .purple))
         }
         if worktree.isOutsideScanRoots { chips.append((L("outside the home scan", "ngoài phạm vi quét"), .secondary)) }
         return chips

@@ -545,6 +545,23 @@ struct ReviewSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
+            if !ignoredWithRemovals.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("Ignored files deleted with these worktrees (not via the Trash):", "File bị ignore sẽ bị xoá cùng worktree (không qua Thùng rác):"))
+                        .font(.callout.weight(.medium))
+                    ForEach(ignoredWithRemovals.prefix(5), id: \.name) { item in
+                        Text("\(item.name): " + item.files.prefix(4).joined(separator: ", ")
+                             + (item.files.count > 4 ? L(" and \(item.files.count - 4) more", " và \(item.files.count - 4) mục khác") : ""))
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    }
+                    if ignoredWithRemovals.count > 5 {
+                        Text(L("…and \(ignoredWithRemovals.count - 5) more worktrees", "…và \(ignoredWithRemovals.count - 5) worktree khác"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 12) {
                 Text(L("How", "Cách xoá")).font(.callout).foregroundStyle(.secondary)
                 Picker(L("How", "Cách xoá"), selection: $settings.moveToTrash) {
@@ -624,6 +641,15 @@ struct ReviewSheet: View {
     private var unmergedRemovals: [WorktreeInfo] {
         let paths = Set(projects.filter { $0.action == .removeWorktree }.map(\.path))
         return model.repositories.flatMap(\.linkedWorktrees).filter { paths.contains($0.path) && !$0.isFinished }
+    }
+
+    /// Ignored files beyond build folders in the worktrees to remove (`.env.local`, `.claude/`…): they go too.
+    private var ignoredWithRemovals: [(name: String, files: [String])] {
+        let paths = Set(projects.filter { $0.action == .removeWorktree }.map(\.path))
+        return model.repositories.flatMap(\.linkedWorktrees).compactMap { worktree in
+            guard paths.contains(worktree.path), let files = worktree.ignoredUserFiles, !files.isEmpty else { return nil }
+            return ((worktree.path as NSString).lastPathComponent, files)
+        }
     }
 
     private var safeIDs: Set<String> { Set(model.caches.report?.allSafeIDs ?? []) }

@@ -57,8 +57,9 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
     /// Why DiskCare leaves this checkout alone (not measured, never cleaned): in a folder the user excluded,
     /// or gone from a volume that may just be unmounted. Nil for normal checkouts.
     public let unavailableReason: String?
-    /// Ignored files `git worktree remove` would delete and no tool rebuilds (`.env.local`, a dev database),
-    /// read for finished, clean worktrees only; nil when not read. Any of them blocks whole-worktree removal.
+    /// Ignored files `git worktree remove` deletes with the worktree beyond build folders (`.env.local`,
+    /// `.claude/`, plans): listed in the review so the user sees them, never a reason to refuse (anything
+    /// inside the worktree folder may go). Read for clean worktrees only; nil when not read.
     public let ignoredUserFiles: [String]?
 
     public init(
@@ -116,9 +117,10 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
         branchState.mergedInto != nil || branchState.squashMergedInto != nil || branchState.upstreamGone != nil
     }
 
-    /// Why `git worktree remove` (never `--force`) of this checkout would lose something or fail; nil when a
-    /// removal picked by hand is safe. The branch and its commits are kept either way, so an unmerged branch
-    /// is allowed by hand; automatic suggestions also need `isFinished` (`isRemovable`).
+    /// Why `git worktree remove` (never `--force`) of this checkout is refused; nil when a removal picked by
+    /// hand is allowed: a linked worktree, not locked, no uncommitted tracked or untracked changes (git refuses
+    /// those), on a branch or merged. Ignored files inside it go with it. The branch and its commits are kept,
+    /// so an unmerged branch is allowed by hand; automatic suggestions also need `isFinished` (`isRemovable`).
     public var manualRemovalBlocker: WorktreeRemovalBlocker? {
         if isMain { return .mainCheckout }
         if let reason = unavailableReason { return .unavailable(reason) }
@@ -126,8 +128,6 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
         if isLocked { return .locked }
         guard let changes = uncommittedChanges else { return .unknownState }
         if changes > 0 { return .uncommittedChanges(changes) }
-        guard let ignored = ignoredUserFiles else { return .unknownState }
-        if !ignored.isEmpty { return .ignoredUserFiles(ignored) }
         // A detached HEAD's commits would only be reachable from the removed worktree.
         if isDetached, branchState.mergedInto == nil, branchState.squashMergedInto == nil { return .detachedUnmerged }
         return nil
@@ -137,11 +137,6 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
     /// (merged, squash-merged, upstream gone). Idle-only worktrees get build cleanup suggested instead.
     public var isRemovable: Bool { manualRemovalBlocker == nil && isFinished }
 
-    /// Finished and clean, but holding ignored files nobody can rebuild: shown with them, not offered for removal.
-    public var isBlockedByIgnoredFiles: Bool {
-        if case .ignoredUserFiles = manualRemovalBlocker { return true }
-        return false
-    }
 }
 
 /// Why a worktree cannot be removed (`WorktreeInfo.manualRemovalBlocker`).
@@ -153,8 +148,6 @@ public enum WorktreeRemovalBlocker: Sendable, Equatable {
     /// `git status` could not be read (or ignored files were not listed).
     case unknownState
     case uncommittedChanges(Int)
-    /// Ignored files git would delete with the worktree and no tool rebuilds.
-    case ignoredUserFiles([String])
     case detachedUnmerged
 
     public var text: String {
@@ -165,7 +158,6 @@ public enum WorktreeRemovalBlocker: Sendable, Equatable {
         case .locked: "locked"
         case .unknownState: "git state unknown"
         case .uncommittedChanges(let count): "\(count) uncommitted changes"
-        case .ignoredUserFiles(let files): "ignored files: " + files.prefix(3).joined(separator: ", ") + (files.count > 3 ? "…" : "")
         case .detachedUnmerged: "detached HEAD with unmerged commits"
         }
     }

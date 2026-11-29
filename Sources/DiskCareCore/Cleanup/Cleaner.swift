@@ -210,9 +210,9 @@ public enum Cleaner {
     }()
 
     /// `git worktree remove`, never `--force`, after checking again what a removal picked by hand needs
-    /// (`WorktreeInfo.manualRemovalBlocker`): a linked worktree, not locked, clean, no ignored file beyond
-    /// build folders (git deletes those, bypassing the Trash), on a branch or merged. An unmerged branch is
-    /// fine: the branch and its commits stay.
+    /// (`WorktreeInfo.manualRemovalBlocker`): a linked worktree, not locked, clean, on a branch or merged.
+    /// Ignored files go with the folder (listed in the review). An unmerged branch is fine: the branch and its
+    /// commits stay.
     private static func removeWorktree(_ candidate: CleanupCandidate, guardrail: DeletionGuard) -> CleanupOutcome {
         func fail(_ error: String) -> CleanupOutcome { CleanupOutcome(candidate: candidate, succeeded: false, error: error) }
         if let problem = guardrail.approveRemoval(candidate.path).problem { return fail(problem) }
