@@ -82,12 +82,14 @@ final class CachesModel {
     }
 
     private func apply(_ report: CacheReport) {
-        self.report = report
+        // Unchanged values are not assigned: every assignment re-renders the pages showing them.
+        if report != self.report { self.report = report }
         // Drop selections that no longer exist or are no longer cleanable.
-        selection = selection.filter { id in
+        let kept = selection.filter { id in
             if let entry = report.entry(id: id) { return entry.isCleanable }
             return report.item(id: id).flatMap { report.entry(id: $0.entryID) }?.safety.isCleanable ?? false
         }
+        if kept != selection { selection = kept }
     }
 
     func isSelected(_ id: String) -> Bool { selection.contains(id) }

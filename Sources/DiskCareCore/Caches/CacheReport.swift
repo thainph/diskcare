@@ -10,7 +10,7 @@ public enum CacheCleanMethod: String, Sendable, Codable {
 }
 
 /// A separately cleanable part of a cache: one browser revision, one DerivedData project…
-public struct CacheItem: Sendable, Codable, Identifiable {
+public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     /// `<entry id>/<directory name>`, e.g. `playwright/chromium-1228`.
     public let id: String
     public let entryID: String
@@ -87,7 +87,7 @@ extension Array where Element == CacheItem {
     }
 }
 
-public struct CacheEntry: Sendable, Codable, Identifiable {
+public struct CacheEntry: Sendable, Codable, Identifiable, Equatable {
     public let id: String
     public let title: String
     public let category: CacheCategory
@@ -116,7 +116,7 @@ public struct CacheEntry: Sendable, Codable, Identifiable {
     }
 }
 
-public struct CacheReport: Sendable, Codable {
+public struct CacheReport: Sendable, Codable, Equatable {
     public let scannedAt: Date
     public let durationSeconds: Double
     /// Existing caches only, largest first.

@@ -293,7 +293,8 @@ final class AppModel {
 
         scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
-        self.dockerReport = dockerReport
+        // Unchanged reports are not assigned: every assignment re-renders what shows them.
+        if dockerReport != self.dockerReport { self.dockerReport = dockerReport }
         growth.didScanDocker(dockerReport)
         lastScanAt = Date()
         refreshFreeSpace()
@@ -337,7 +338,8 @@ final class AppModel {
     }
 
     func refreshFreeSpace() {
-        space = VolumeSpace.measure(at: NSHomeDirectory())
+        let measured = VolumeSpace.measure(at: NSHomeDirectory())
+        if measured != space { space = measured }
     }
 
     /// Checks free space every 15 minutes, independently of scans: records a sample, updates the
@@ -355,7 +357,8 @@ final class AppModel {
     func checkSpace() async {
         refreshFreeSpace()
         guard let space else { return }
-        forecast = await growth.record(FreeSample(date: Date(), space: space))
+        let forecast = await growth.record(FreeSample(date: Date(), space: space))
+        if forecast != self.forecast { self.forecast = forecast }
         evaluateSpaceAlerts()
         postDailySummaryIfDue()
         await exploreIfUnexplained(space)

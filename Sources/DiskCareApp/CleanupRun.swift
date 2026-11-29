@@ -176,7 +176,7 @@ extension AppModel {
         }
         if !docker.isEmpty {
             let fresh = await DockerScanner.scan()
-            dockerReport = fresh
+            if fresh != dockerReport { dockerReport = fresh }
             growth.didScanDocker(fresh)
         }
         preselectSafe()
