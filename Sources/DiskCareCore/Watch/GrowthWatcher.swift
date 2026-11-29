@@ -135,6 +135,9 @@ public final class GrowthWatcher: @unchecked Sendable {
     /// Last full walk (the scan's for artifacts it measured).
     private var lastWalk: [String: Date] = [:]
     private var discoveryWatcher: FSEventsWatcher?
+    /// Last event id the discovery stream handled: it lags the main stream by up to `discoveryLatency`, so the
+    /// saved id is the older of the two and a restart replays what discovery had not seen yet.
+    private var discoveryEventID: FSEventStreamEventId?
     /// Only touched on `measureQueue`: allocated bytes of the files directly in each directory when last listed.
     private var directoryBytes: [String: Int64] = [:]
     private static let maxRememberedDirectories = 100_000
@@ -211,7 +214,21 @@ public final class GrowthWatcher: @unchecked Sendable {
                     guard let self else { return }
                     queue.async { self.handleDiscovery(batch) }
                 }
-                if discovery.start() { discoveryWatcher = discovery }
+                if discovery.start() {
+                    discoveryWatcher = discovery
+                    discoveryEventID = since ?? FSEventsWatcher.currentEventID
+                } else {
+                    // Without discovery the narrow stream would miss new projects: watch the roots instead.
+                    watcher.stop()
+                    let fallback = FSEventsWatcher(
+                        paths: roots, sinceWhen: since, latency: configuration.latency, exclusionPaths: exclusions
+                    ) { [weak self] batch in
+                        guard let self else { return }
+                        queue.async { self.handle(batch) }
+                    }
+                    guard fallback.start() else { return false }
+                    self.watcher = fallback
+                }
             }
             return true
         }
@@ -230,7 +247,13 @@ public final class GrowthWatcher: @unchecked Sendable {
         }
         current?.stop()
         discovery?.stop()
-        if let current { saveEventID(current.lastEventID) }
+        if let current {
+            let pendingDiscovery = queue.sync { () -> FSEventStreamEventId? in
+                defer { discoveryEventID = nil }
+                return discoveryEventID
+            }
+            saveEventID(min(current.lastEventID, pendingDiscovery ?? .max))
+        }
     }
 
     /// Resets baselines after a new full scan (roots stay those given at init).
@@ -315,7 +338,7 @@ public final class GrowthWatcher: @unchecked Sendable {
         process(directories: batch.directories, subtrees: batch.subtreesChanged, replayed: replayed) { _ in true }
         if batch.historyDone || Date().timeIntervalSince(lastEventSave) > Self.eventIDSaveInterval {
             lastEventSave = Date()
-            saveEventID(batch.lastEventID)
+            saveEventID(min(batch.lastEventID, discoveryEventID ?? .max))
         }
     }
 
@@ -324,6 +347,7 @@ public final class GrowthWatcher: @unchecked Sendable {
         let watched = watchedPaths
         func uncovered(_ path: String) -> Bool { !watched.contains { path == $0 || path.hasPrefix($0 + "/") } }
         process(directories: batch.directories.filter(uncovered), subtrees: batch.subtreesChanged, replayed: false, uncovered)
+        if discoveryEventID != nil { discoveryEventID = max(discoveryEventID ?? 0, batch.lastEventID) }
     }
 
     /// Handles a discovery-stream batch as if FSEvents delivered it (tests).
