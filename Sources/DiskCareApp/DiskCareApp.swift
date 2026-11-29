@@ -8,6 +8,23 @@ struct DiskCareApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State private var model = AppModel(settings: AppSettings())
 
+    init() {
+        // On case-insensitive APFS `Contents/MacOS/diskcare` is this binary, not the CLI (which lives in
+        // `Contents/Resources/diskcare`): answer CLI-style flags and exit instead of starting the menu bar app.
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.contains("--version") {
+            print(DiskCareVersion.current)
+            exit(0)
+        }
+        // Anything else that is not one of the app's own flags or a system launch argument (`-NS…`, `-Apple…`,
+        // `-psn_…`) was meant for the CLI (`diskcare scan …`).
+        let systemPrefixes = ["-NS", "-Apple", "-psn"]
+        if let first = arguments.first, !["--show", "--snapshot"].contains(first), !systemPrefixes.contains(where: first.hasPrefix) {
+            FileHandle.standardError.write(Data("This is the DiskCare app. The command-line tool is \(Bundle.main.bundlePath)/Contents/Resources/diskcare\n".utf8))
+            exit(64)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuContent(model: model)
