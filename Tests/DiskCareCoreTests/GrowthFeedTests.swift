@@ -68,12 +68,16 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
         ]), freeBytes: nil)
         try store.record(caches: caches(at: now - 8 * day, [("homebrew", 1 * GB), ("cargo", 2 * GB)]))
         try store.record(caches: caches(at: now - hour, [("homebrew", 4 * GB), ("cargo", 2 * GB)]))
-        for (offset, free) in [(8 * day, 200 * GB), (7 * day - hour, 100 * GB), (3 * day, 90 * GB), (0.5 * hour, 70 * GB)] {
+        // The sample next to the baseline scan (8 days ago) counts; the first one after `since` must not.
+        for (offset, free) in [(9 * day, 300 * GB), (8 * day - 0.5 * hour, 100 * GB), (7 * day - hour, 200 * GB), (3 * day, 90 * GB), (0.5 * hour, 70 * GB)] {
             try store.record(sample: FreeSample(date: now - offset, availableBytes: free - 5 * GB, importantBytes: free))
         }
 
         let feed = try GrowthFeedBuilder.build(store, days: 7, now: now)
-        #expect(feed.freeSpaceDrop == 30 * GB, "first sample after `since` minus the latest; older samples ignored")
+        #expect(feed.freeSpaceDrop == 30 * GB, "free space at the baseline scan minus the latest sample")
+        #expect(feed.freeSpaceCoversBaseline)
+        #expect(feed.isReconciled)
+        #expect(feed.reconciliationGap == 0)
         #expect(Set(feed.items.map(\.id)) == ["artifact:/w/a/target", "artifact:/w/c/.next", "cache:homebrew", "other:projects"])
         let byID = Dictionary(uniqueKeysWithValues: feed.items.map { ($0.id, $0) })
         #expect(byID["artifact:/w/a/target"]?.delta == 15 * GB)
@@ -290,6 +294,136 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
         #expect(feed.items.isEmpty)
         #expect(feed.freeSpaceDrop == 0)
         #expect(feed.unexplainedBytes == 0)
+        #expect(!feed.freeSpaceCoversBaseline)
+    }
+
+    @Test func freeSpaceFallsBackToTheBaselineScan() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        // No sample near the baseline (the first is 34 h old), but the baseline scan recorded free space.
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 10 * GB)]), freeBytes: 60 * GB)
+        try store.record(report: scan(at: now - hour, [("/w/a/target", .cargoTarget, 20 * GB)]), freeBytes: 55 * GB)
+        try store.record(sample: FreeSample(date: now - 34 * hour, availableBytes: 40 * GB, importantBytes: 42 * GB))
+        try store.record(sample: FreeSample(date: now - 0.5 * hour, availableBytes: 48 * GB, importantBytes: 50 * GB))
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.freeSpaceDrop == 10 * GB, "60 GB at the baseline scan, 50 GB in the latest sample")
+        #expect(feed.freeSpaceCoversBaseline)
+        #expect(feed.unexplainedBytes == 0)
+        #expect(feed.isReconciled)
+    }
+
+    @Test func overExplanationStaysVisible() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        // Items grew 23 GB while free space rose: never hidden by the clamp on `unexplainedBytes`.
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 1 * GB)]), freeBytes: 50 * GB)
+        try store.record(report: scan(at: now - hour, [("/w/a/target", .cargoTarget, 24 * GB)]), freeBytes: 52 * GB)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.freeSpaceDrop == -2 * GB)
+        #expect(feed.unexplainedBytes == 0)
+        #expect(feed.reconciliationGap == -25 * GB)
+        #expect(!feed.isReconciled)
+    }
+
+    @Test func noFreeSpaceAtTheBaselineIsReported() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 10 * GB)]), freeBytes: nil)
+        try store.record(report: scan(at: now - hour, [("/w/a/target", .cargoTarget, 20 * GB)]), freeBytes: nil)
+        try store.record(sample: FreeSample(date: now - 34 * hour, availableBytes: 40 * GB, importantBytes: 42 * GB))
+        try store.record(sample: FreeSample(date: now - 0.5 * hour, availableBytes: 48 * GB, importantBytes: 30 * GB))
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(!feed.freeSpaceCoversBaseline, "the only samples are long after the baseline scan")
+        #expect(!feed.isReconciled)
+    }
+
+    @Test func newlyScannedRootIsNotGrowth() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(roots: ["/w"], at: now - 8 * day, [("/w/a/target", .cargoTarget, 10 * GB)]), freeBytes: nil)
+        try store.record(report: scan(roots: ["/w", "/x"], at: now - hour, [
+            ("/w/a/target", .cargoTarget, 12 * GB), ("/x/big/node_modules", .nodeModules, 30 * GB),
+        ]), freeBytes: nil)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.items.map(\.id) == ["artifact:/w/a/target"], "/x was not scanned at the baseline")
+        #expect(feed.items.allSatisfy { $0.reason != .new })
+        #expect(feed.categoryDeltas[.projects] == 2 * GB)
+    }
+
+    @Test func alertsAfterTheLatestScanAreListed() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 5 * GB), ("/w/b/target", .cargoTarget, 3 * GB)]), freeBytes: nil)
+        try store.record(report: scan(at: now - 3 * hour, [("/w/a/target", .cargoTarget, 5 * GB), ("/w/b/target", .cargoTarget, 4 * GB)]), freeBytes: nil)
+        func alert(_ path: String, at date: Date, bytes: Int64, baseline: Int64, growth: Int64) -> GrowthWatcher.Alert {
+            GrowthWatcher.Alert(
+                measurement: GrowthWatcher.Measurement(path: path, kind: .cargoTarget, bytes: bytes, previousBytes: bytes - growth,
+                                                       baselineBytes: baseline, measuredAt: date),
+                reason: .fastGrowth(bytes: growth, window: hour)
+            )
+        }
+        // Unchanged in the scans, then a spike: listed from the alert.
+        try store.recordAlert(alert("/w/a/target", at: now - hour, bytes: 11 * GB, baseline: 5 * GB, growth: 6 * GB))
+        // Grew in the scans and after: the row takes the newest size, without counting twice.
+        try store.recordAlert(alert("/w/b/target", at: now - 2 * hour, bytes: 7 * GB, baseline: 4 * GB, growth: 3 * GB))
+        try store.recordAlert(alert("/w/b/target", at: now - hour, bytes: 9 * GB, baseline: 4 * GB, growth: 2 * GB))
+        // Created after the scan.
+        try store.recordAlert(alert("/w/c/target", at: now - hour, bytes: 6 * GB, baseline: 0, growth: 6 * GB))
+        // Seen by the latest scan already: only marks the row, adds nothing.
+        try store.recordAlert(alert("/w/d/target", at: now - 5 * hour, bytes: 8 * GB, baseline: 0, growth: 8 * GB))
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        let byID = Dictionary(uniqueKeysWithValues: feed.items.map { ($0.id, $0) })
+        #expect(byID["artifact:/w/a/target"]?.delta == 6 * GB)
+        #expect(byID["artifact:/w/a/target"]?.reason == .spike(bytes: 6 * GB, seconds: hour))
+        #expect(byID["artifact:/w/b/target"]?.bytesThen == 3 * GB)
+        #expect(byID["artifact:/w/b/target"]?.bytesNow == 9 * GB)
+        #expect(byID["artifact:/w/c/target"]?.delta == 6 * GB)
+        #expect(byID["artifact:/w/c/target"]?.action == .prevent(checkID: "cargo-build-cache"))
+        #expect(byID["artifact:/w/d/target"] == nil)
+        #expect(feed.items.filter { $0.id.hasPrefix("artifact:") }.count == 3)
+        #expect(feed.categoryDeltas[.projects] == 6 * GB + 6 * GB + 6 * GB)
+    }
+
+    @Test func itemsCarryKindAndNameForLocalization() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        func volumes(_ bytes: Int64) -> [TrackedObjectSize] {
+            [TrackedObjectSize(id: "volume:pg", title: "pg", path: nil, bytes: bytes),
+             TrackedObjectSize(id: "image:sha256:a", title: "Image aaaa", path: nil, bytes: bytes)]
+        }
+        try store.record(objects: volumes(1 * GB), source: .docker, totalBytes: 2 * GB, at: now - 8 * day)
+        try store.record(objects: volumes(3 * GB), source: .docker, totalBytes: 6 * GB, at: now - hour)
+        try store.record(objects: [TrackedObjectSize(id: "/u/Movies", title: "Other files in Movies", path: "/u/Movies", bytes: GB)],
+                         source: .home, totalBytes: GB, at: now - 8 * day)
+        try store.record(objects: [TrackedObjectSize(id: "/u/Movies", title: "Other files in Movies", path: "/u/Movies", bytes: 2 * GB)],
+                         source: .home, totalBytes: 2 * GB, at: now - hour)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        let byID = Dictionary(uniqueKeysWithValues: feed.items.map { ($0.id, $0) })
+        #expect(byID["docker:volume:pg"]?.kind == .dockerVolume)
+        #expect(byID["docker:volume:pg"]?.name == "pg")
+        #expect(byID["docker:image:sha256:a"]?.kind == .dockerImage)
+        #expect(byID["docker:image:sha256:a"]?.name == "aaaa", "older rows stored an English prefix")
+        #expect(byID["home:/u/Movies"]?.kind == .homeFolderRest)
+        #expect(byID["home:/u/Movies"]?.name == "Movies")
+        #expect(feed.items.allSatisfy { $0.kind != nil })
     }
 }
 

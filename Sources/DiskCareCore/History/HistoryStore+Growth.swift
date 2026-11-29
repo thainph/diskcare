@@ -28,6 +28,8 @@ public enum TrackedObjectSource: String, Sendable, Codable, CaseIterable {
 
 extension HistoryStore {
     static let appDataEntryID = "app-data"
+    /// Title prefix marking a home folder's "files outside its listed subfolders" row.
+    static let homeRestTitlePrefix = "Other files in "
 
     // MARK: Per-object recording
 
@@ -45,7 +47,7 @@ extension HistoryStore {
         let objects = explanation.unexplained.map { directory in
             let name = (directory.path as NSString).lastPathComponent
             return TrackedObjectSize(
-                id: directory.path, title: directory.isRemainder ? "Other files in \(name)" : name,
+                id: directory.path, title: directory.isRemainder ? Self.homeRestTitlePrefix + name : name,
                 path: directory.path, bytes: directory.bytes
             )
         }
@@ -168,14 +170,14 @@ extension DockerReport {
         var objects: [TrackedObjectSize] = []
         if let images {
             objects += images.map { image in
-                TrackedObjectSize(id: "image:\(image.id)", title: image.tags.first ?? "Image \(image.shortID)", path: nil, bytes: image.uniqueBytes)
+                TrackedObjectSize(id: "image:\(image.id)", title: image.tags.first ?? image.shortID, path: nil, bytes: image.uniqueBytes)
             }
         } else if let total = summary(.images)?.totalBytes {
             objects.append(TrackedObjectSize(id: "images", title: "Docker images", path: nil, bytes: total))
         }
         if let volumes {
             objects += volumes.compactMap { volume in
-                volume.bytes.map { TrackedObjectSize(id: "volume:\(volume.name)", title: "Volume \(volume.name)", path: nil, bytes: $0) }
+                volume.bytes.map { TrackedObjectSize(id: "volume:\(volume.name)", title: volume.name, path: nil, bytes: $0) }
             }
         }
         if let total = summary(.buildCache)?.totalBytes {
