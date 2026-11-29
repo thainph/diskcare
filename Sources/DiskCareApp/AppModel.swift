@@ -20,7 +20,10 @@ final class AppModel {
         onScanned: { [weak self] report in self?.growth.didScanCaches(report) }
     )
 
-    private(set) var report: ScanReport?
+    private(set) var report: ScanReport? {
+        // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
+        didSet { planCache = nil; manualCache = nil; worktreeCache = nil }
+    }
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
     private(set) var dockerReport: DockerReport?
@@ -150,12 +153,14 @@ final class AppModel {
 
     @ObservationIgnored private var manualCache: (scannedAt: Date, candidates: [String: [CleanupCandidate]])?
 
-    /// Suggested items first, then anything picked by hand from the project list.
+    /// Suggested items first, then stale-worktree actions, then anything picked by hand from the project list.
     var selectableCandidates: [CleanupCandidate] {
-        let suggested = plan
-        let known = Set(suggested.map(\.path))
-        return suggested + manualCandidates.values.joined().filter { !known.contains($0.path) }
+        var known = Set(plan.map(\.path))
+        let worktree = worktreeCandidates.all.filter { known.insert($0.path).inserted }
+        return plan + worktree + manualCandidates.values.joined().filter { !known.contains($0.path) }
     }
+
+    @ObservationIgnored var worktreeCache: (key: WorktreeKey, value: WorktreeCandidates)?
 
     // MARK: Snapshot
 
@@ -442,7 +447,14 @@ final class AppModel {
         }
 
         scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Scanning your home folder", "Đang quét thư mục nhà"))
-        report = await DiskAnalyzer.analyze(scope.scanOptions(priority: priority, progress: progress))
+        let homeReport = await DiskAnalyzer.analyze(scope.scanOptions(priority: priority, progress: progress))
+        // Worktrees of the scanned repositories: the ones the home scan skipped (outside home, or in an
+        // excluded folder) are measured on their own.
+        scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
+        report = await WorktreeDiscovery.discover(
+            homeReport, skippedPaths: scope.excludedPaths, unreadablePaths: scope.unreadableForWorktrees,
+            priority: priority, progress: progress
+        )
         scanScope = scope
 
         scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
@@ -623,7 +635,7 @@ final class AppModel {
         guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
         isCleaning = true
         lastCleanupMessage = nil
-        let roots = report?.roots ?? [NSHomeDirectory()]
+        let roots = report?.cleanupRoots ?? [NSHomeDirectory()]
         let mode: CleanupMode = settings.moveToTrash ? .trash : .delete
         let before = freeBytes
         Task {

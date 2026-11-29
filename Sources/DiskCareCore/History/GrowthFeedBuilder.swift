@@ -60,6 +60,7 @@ public enum GrowthFeedBuilder {
             guard row.comparison.delta > 0 else { continue }
             items.append(row.item(spike: row.alertPath.flatMap { spikes[$0] }))
         }
+        items = try groupRepositories(items, store: store, artifacts: artifacts)
         // The project scans set the window; without them, the oldest baseline of the other sources.
         let free = try freeSpace(
             store, window: window, baseline: artifacts.baseline?.scannedAt ?? baselines.values.min(), baselineFree: artifacts.baseline?.freeBytes
@@ -203,7 +204,13 @@ public enum GrowthFeedBuilder {
         }
     }
 
+    /// Everything in the scan but artifacts, for scans recorded before `project_bytes` (one remainder).
     private static let otherProjectsID = "other:projects"
+    /// The scan's remainder split like the space breakdown: files in projects (source, not build folders)…
+    static let otherProjectFilesID = "other:project-files"
+    /// …and the rest of the scanned home folder.
+    static let otherHomeFilesID = "other:home-files"
+    private static let remainderIDs: Set<String> = [otherProjectsID, otherProjectFilesID, otherHomeFilesID]
 
     struct ArtifactRows {
         var rows: [Row] = []
@@ -223,8 +230,8 @@ public enum GrowthFeedBuilder {
         let roots = Set(latest.roots)
         var kinds: [String: ArtifactKind] = [:]
         guard let result = try compare(
-            dates: scans.map(\.scannedAt), window: window, requiresBoth: [otherProjectsID],
-            isMeasured: { index, id in id == otherProjectsID || scans[index].covers(String(id.dropFirst("artifact:".count))) },
+            dates: scans.map(\.scannedAt), window: window, requiresBoth: remainderIDs,
+            isMeasured: { index, id in remainderIDs.contains(id) || scans[index].covers(String(id.dropFirst("artifact:".count))) },
             load: { index in
                 let scan = scans[index]
                 var sizes: [String: Int64] = [:]
@@ -233,19 +240,32 @@ public enum GrowthFeedBuilder {
                     kinds[path] = kinds[path] ?? size.kind
                 }
                 if Set(scan.roots) == roots {
-                    sizes[otherProjectsID] = scan.scannedBytes - sizes.values.reduce(0, +)
+                    let artifacts = sizes.values.reduce(0, +)
+                    if let projectBytes = scan.projectBytes {
+                        // Artifacts lie in projects (or count as projects when loose), like the breakdown.
+                        sizes[otherProjectFilesID] = projectBytes - artifacts
+                        sizes[otherHomeFilesID] = scan.scannedBytes - projectBytes
+                    } else {
+                        sizes[otherProjectsID] = scan.scannedBytes - artifacts
+                    }
                 }
                 return sizes
             }
         ) else { return ArtifactRows(latest: latest) }
 
         let rows = result.comparisons.map { comparison in
-            guard comparison.id != otherProjectsID else {
-                return Row(
-                    comparison: comparison, title: "Other files in project folders",
-                    detail: latest.roots.map(\.abbreviatingHome).joined(separator: ", "), category: .projects,
-                    action: .reveal, path: latest.roots.count == 1 ? latest.roots[0] : nil, kind: .otherProjectFiles
-                )
+            let rootsText = latest.roots.map(\.abbreviatingHome).joined(separator: ", ")
+            let rootPath = latest.roots.count == 1 ? latest.roots[0] : nil
+            // Scans from before `project_bytes` have one remainder: project folders, or all of home since the home scan.
+            let legacyIsHome = latest.roots == [ScanOptions.normalize(NSHomeDirectory())]
+            switch comparison.id {
+            case otherProjectFilesID, otherProjectsID where !legacyIsHome:
+                return Row(comparison: comparison, title: "Other files in projects", detail: "Source and data, not build folders",
+                           category: .projects, action: .reveal, path: rootPath, kind: .otherProjectFiles)
+            case otherHomeFilesID, otherProjectsID:
+                return Row(comparison: comparison, title: "Other files in your home folder", detail: rootsText,
+                           category: .otherInHome, action: .explain, path: rootPath, kind: .otherScannedFiles)
+            default: break
             }
             let path = String(comparison.id.dropFirst("artifact:".count))
             return artifactRow(comparison, path: path, kind: kinds[path], satisfiedChecks: satisfiedChecks)
@@ -268,16 +288,23 @@ public enum GrowthFeedBuilder {
     }
 
     /// Live alerts after the latest scan: the artifact's row takes the newest measured size, and an
-    /// artifact without a row (created or grown since the scan) gets one. Growth after the scan is not
+    /// artifact without a row (created or grown since the scan) gets one. A worktree created since the scan
+    /// gets a `.worktree` row measuring all of it, so artifacts discovered inside it are left to that row. Growth after the scan is not
     /// in the scan totals, so it does not overlap `other:projects`. Alerts the latest scan already saw
     /// only mark their row as a spike (see `spikesByPath`).
     static func applyAlerts(_ alerts: [GrowthWatcher.Alert], to artifacts: ArtifactRows, satisfiedChecks: Set<String>) -> [Row] {
         let scannedAt = artifacts.latest?.scannedAt ?? .distantPast
         var newest: [String: GrowthWatcher.Measurement] = [:]
+        var worktrees: [String: GrowthWatcher.Measurement] = [:]
         for alert in alerts where alert.measurement.measuredAt > scannedAt {
             let measurement = alert.measurement
+            if case .worktreeAdded = alert.reason {
+                if measurement.measuredAt >= worktrees[measurement.path]?.measuredAt ?? .distantPast { worktrees[measurement.path] = measurement }
+                continue
+            }
             if measurement.measuredAt >= newest[measurement.path]?.measuredAt ?? .distantPast { newest[measurement.path] = measurement }
         }
+        newest = newest.filter { path, _ in !worktrees.keys.contains { path.hasPrefix($0 + "/") } }
         var rows = artifacts.rows.map { row -> Row in
             guard let path = row.alertPath, let measurement = newest.removeValue(forKey: path) else { return row }
             var updated = row
@@ -294,7 +321,74 @@ public enum GrowthFeedBuilder {
             let comparison = Comparison(id: "artifact:" + path, bytesThen: then, bytesNow: measurement.bytes, isNew: false, usualGrowth: nil)
             rows.append(artifactRow(comparison, path: path, kind: measurement.kind, satisfiedChecks: satisfiedChecks))
         }
+        for (path, measurement) in worktrees.sorted(by: { $0.key < $1.key }) {
+            let comparison = Comparison(id: "worktree:" + path, bytesThen: 0, bytesNow: measurement.bytes, isNew: true, usualGrowth: nil)
+            let name = (path as NSString).lastPathComponent
+            rows.append(Row(comparison: comparison, title: "New worktree \(name)", detail: path.abbreviatingHome, category: .projects,
+                            action: .worktrees, path: path, kind: .worktree, name: name))
+        }
         return rows
+    }
+
+    /// Replaces the rows inside each repository's checkouts by one `.repository` row when the repository
+    /// gained worktrees or has several growing rows. The repository row's sizes are the sums of its rows, so
+    /// `grownBytes`, the category deltas and the reconciliation are unchanged: grouping only moves rows.
+    /// (Repository totals, which also count source files, would overlap "other files in project folders".)
+    static func groupRepositories(_ items: [GrowthFeedItem], store: HistoryStore, artifacts: ArtifactRows) throws -> [GrowthFeedItem] {
+        guard let latest = artifacts.latest else { return items }
+        let now = try store.repositorySizes(scanID: latest.id)
+        let then = try artifacts.baseline.map { try store.repositorySizes(scanID: $0.id) } ?? [:]
+        // Checkout path → repository, deepest checkout wins (worktrees kept inside the main checkout).
+        var owner: [String: String] = [:]
+        for repository in now.values {
+            for path in repository.worktreePaths { owner[path] = repository.mainPath }
+        }
+        let checkouts = owner.keys.sorted { $0.count > $1.count }
+        func repository(of item: GrowthFeedItem) -> String? {
+            guard let path = item.path else { return nil }
+            switch item.kind {
+            case .artifact:
+                return checkouts.first { path.hasPrefix($0 + "/") }.flatMap { owner[$0] }
+            case .worktree:
+                // Created after the scan: not in the recorded checkouts yet.
+                return GitInspector.mainRepository(ofWorktree: path).map { main in now[main]?.mainPath ?? main }
+            default:
+                return nil
+            }
+        }
+
+        var grouped: [String: [GrowthFeedItem]] = [:]
+        var rest: [GrowthFeedItem] = []
+        for item in items {
+            if let main = repository(of: item) { grouped[main, default: []].append(item) } else { rest.append(item) }
+        }
+        for (main, children) in grouped {
+            let live = children.count(where: { $0.kind == .worktree })
+            let worktreesNow = (now[main]?.worktreeCount ?? 0) + live
+            // Only repositories with linked worktrees are recorded: absent from a baseline that recorded
+            // others (and covered the repository) means none then. A baseline from before v4 says nothing.
+            var worktreesThen: Int?
+            if let baseline = artifacts.baseline, !then.isEmpty {
+                worktreesThen = then[main]?.worktreeCount ?? (baseline.covers(main) ? 0 : nil)
+            }
+            if worktreesThen == nil, live > 0 { worktreesThen = worktreesNow - live }
+            let growth = RepositoryGrowth(mainPath: main, worktreesThen: worktreesThen, worktreesNow: worktreesNow, children: children)
+            guard growth.worktreesAdded > 0 || children.count >= 2 else {
+                rest += children
+                continue
+            }
+            let name = (main as NSString).lastPathComponent
+            var item = GrowthFeedItem(
+                id: "repo:" + main, title: name,
+                detail: "\(worktreesNow) worktrees · \(children.count) growing item\(children.count == 1 ? "" : "s")",
+                category: .projects, bytesThen: children.reduce(0) { $0 + $1.bytesThen }, bytesNow: children.reduce(0) { $0 + $1.bytesNow },
+                reason: growth.worktreesAdded > 0 ? .worktreesAdded(count: growth.worktreesAdded) : nil,
+                action: .worktrees, path: main, kind: .repository, name: name
+            )
+            item.repository = growth
+            rest.append(item)
+        }
+        return rest
     }
 
     /// One row per cache entry. The app-data entry is left to its per-app rows unless those have no history yet.
@@ -457,7 +551,10 @@ public enum GrowthFeedBuilder {
             case .fastGrowth(let bytes, let window): (bytes, window)
             // A size crossing has no window of its own: report the jump since the previous measurement.
             case .crossedSize: (max(0, measurement.bytes - measurement.previousBytes), 3_600)
+            // Worktree rows are new rows of their own, not spikes of an artifact.
+            case .worktreeAdded: (-1, 0)
             }
+            guard spike.bytes >= 0 else { continue }
             if spike.bytes > best[measurement.path]?.bytes ?? -1 { best[measurement.path] = spike }
         }
         return best.mapValues { .spike(bytes: $0.bytes, seconds: $0.seconds) }

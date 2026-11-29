@@ -22,15 +22,19 @@ public struct DeletionGuard: Sendable {
     /// Directories a removed path must lie strictly inside (scan roots, or a cache entry's paths).
     let roots: [FileID]
     /// Protected locations and every ancestor of them: never removed or emptied.
-    let protectedChain: Set<FileID>
+    var protectedChain: Set<FileID> { chains.value.protected }
     /// The roots and every ancestor of them: never removed (emptying a root is allowed).
-    let rootChain: Set<FileID>
+    var rootChain: Set<FileID> { chains.value.roots }
+
+    /// Resolved on the first check, not when the guard is made: listing code builds guards it may never use,
+    /// and resolving touches ~50 locations.
+    private let chains: Lazy<(protected: Set<FileID>, roots: Set<FileID>)>
 
     public init(roots: [String], home: String = NSHomeDirectory(), environment: [String: String] = ProcessInfo.processInfo.environment) {
         let rootIDs = roots.compactMap { Self.identity(followingLinks: $0) }
         self.roots = rootIDs
-        rootChain = Set(roots.flatMap(Self.chain))
-        protectedChain = Set(Self.protectedLocations(home: home, environment: environment).flatMap(Self.chain))
+        let protected = Self.protectedLocations(home: home, environment: environment)
+        chains = Lazy { (Set(protected.flatMap(Self.chain)), Set(roots.flatMap(Self.chain))) }
     }
 
     /// Broad locations that merely contain caches or projects. The real home is always included,
@@ -147,16 +151,24 @@ public struct DeletionGuard: Sendable {
         return FileID(device: info.st_dev, inode: info.st_ino)
     }
 
-    /// Identities of an existing path and all its ancestors (resolved through links).
+    /// Identities of an existing path and all its ancestors (resolved through links). Only stats and
+    /// `realpath`: never opens the location, so ~/Desktop or ~/Documents without Full Disk Access cannot
+    /// raise a privacy prompt (or block a CLI waiting for one).
     static func chain(_ path: String) -> [FileID] {
         guard let start = identity(followingLinks: path) else { return [] }
         var ids = [start]
-        var current = canonicalTarget(path) ?? path
+        var current = realPath(path) ?? path
         while current != "/" {
             current = (current as NSString).deletingLastPathComponent
             if let id = identity(followingLinks: current) { ids.append(id) }
         }
         return ids
+    }
+
+    private static func realPath(_ path: String) -> String? {
+        guard let resolved = realpath(path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 
     /// Canonical path of whatever `path` points to (links followed).
@@ -184,5 +196,26 @@ extension String {
     /// A C string read into a fixed-size buffer (`F_GETPATH`, `proc_pidpath`).
     init(nullTerminated buffer: [CChar]) {
         self.init(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+}
+
+/// A value computed once, on first use, from any thread.
+final class Lazy<Value>: @unchecked Sendable {
+    private var make: (() -> Value)?
+    private var stored: Value?
+    private let lock = NSLock()
+
+    init(_ make: @escaping () -> Value) {
+        self.make = make
+    }
+
+    var value: Value {
+        lock.withLock {
+            if let stored { return stored }
+            let value = make!()
+            stored = value
+            make = nil
+            return value
+        }
     }
 }

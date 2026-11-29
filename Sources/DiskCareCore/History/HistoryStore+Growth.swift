@@ -129,6 +129,7 @@ extension HistoryStore {
         let (reason, bytes, window): (String, Int64, Double?) = switch alert.reason {
         case .crossedSize(let threshold): ("size", threshold, nil)
         case .fastGrowth(let bytes, let window): ("rate", bytes, window)
+        case .worktreeAdded(let count): ("worktree", Int64(count), nil)
         }
         try locked {
             try database.run(
@@ -160,9 +161,11 @@ extension HistoryStore {
                     path: row.text(1), kind: kind, bytes: row.int(3), previousBytes: row.int(4), baselineBytes: row.int(5),
                     measuredAt: Date(timeIntervalSince1970: row.double(0))
                 )
-                let reason: GrowthWatcher.AlertReason = row.text(6) == "rate"
-                    ? .fastGrowth(bytes: row.int(7), window: row.optionalDouble(8) ?? 3_600)
-                    : .crossedSize(threshold: row.int(7))
+                let reason: GrowthWatcher.AlertReason = switch row.text(6) {
+                case "rate": .fastGrowth(bytes: row.int(7), window: row.optionalDouble(8) ?? 3_600)
+                case "worktree": .worktreeAdded(count: Int(row.int(7)))
+                default: .crossedSize(threshold: row.int(7))
+                }
                 return GrowthWatcher.Alert(measurement: measurement, reason: reason)
             }
         }.compactMap { $0 }

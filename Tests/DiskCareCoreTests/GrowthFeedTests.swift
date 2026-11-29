@@ -78,18 +78,20 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
         #expect(feed.freeSpaceCoversBaseline)
         #expect(feed.isReconciled)
         #expect(feed.reconciliationGap == 0)
-        #expect(Set(feed.items.map(\.id)) == ["artifact:/w/a/target", "artifact:/w/c/.next", "cache:homebrew", "other:projects"])
+        #expect(Set(feed.items.map(\.id)) == ["artifact:/w/a/target", "artifact:/w/c/.next", "cache:homebrew", "other:home-files"])
         let byID = Dictionary(uniqueKeysWithValues: feed.items.map { ($0.id, $0) })
         #expect(byID["artifact:/w/a/target"]?.delta == 15 * GB)
         #expect(byID["artifact:/w/c/.next"]?.reason == .new)
         #expect(byID["artifact:/w/c/.next"]?.action == .clean)
         #expect(byID["cache:homebrew"]?.delta == 3 * GB)
-        // Everything else in the roots: 40 - 29 now, 20 - 12 then.
-        #expect(byID["other:projects"]?.delta == 3 * GB)
+        // Everything else in the roots (no repository here, loose build folders count as projects): 40 - 29 now, 20 - 12 then.
+        #expect(byID["other:home-files"]?.delta == 3 * GB)
+        #expect(byID["other:home-files"]?.category == .otherInHome)
         #expect(byID["artifact:/w/b/node_modules"] == nil, "shrinking items are not listed")
         #expect(feed.items.first?.id == "artifact:/w/a/target")
 
-        #expect(feed.categoryDeltas[.projects] == 20 * GB, "includes the shrunk node_modules (-1 GB)")
+        #expect(feed.categoryDeltas[.projects] == 17 * GB, "includes the shrunk node_modules (-1 GB)")
+        #expect(feed.categoryDeltas[.otherInHome] == 3 * GB)
         #expect(feed.categoryDeltas[.caches] == 3 * GB)
         #expect(feed.unexplainedBytes == 7 * GB)
         #expect(feed.grownBytes == 24 * GB)
@@ -97,6 +99,37 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
         #expect(feed.grownBytes - feed.shrunkBytes + feed.unexplainedBytes == feed.freeSpaceDrop)
         let visible = feed.visible(at: .verySensitive)
         #expect(visible.explainedBytes == feed.grownBytes)
+    }
+
+    @Test func remainderSplitsIntoProjectFilesAndTheRestOfHome() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        func report(at date: Date, scanned: Int64, repo: Int64, target: Int64) -> ScanReport {
+            var stats = ScanStats()
+            stats.bytes = scanned
+            var totals = Totals(), artifactTotals = Totals()
+            totals.bytes = repo
+            artifactTotals.bytes = target
+            return ScanReport(
+                roots: ["/w"], scannedAt: date, stats: stats, gitDurationSeconds: 0,
+                artifacts: [ArtifactEntry(path: "/w/app/target", kind: .cargoTarget, totals: artifactTotals, workspacePath: "/w/app", projectLastChangeAt: nil)],
+                workspaces: [WorkspaceEntry(path: "/w/app", kind: .repository, mainRepositoryPath: nil, totals: totals, artifactBytes: target,
+                                            artifactCount: 1, lastSourceChangeAt: nil)]
+            )
+        }
+        try store.record(report: report(at: now - 8 * day, scanned: 50 * GB, repo: 10 * GB, target: 6 * GB), freeBytes: nil)
+        try store.record(report: report(at: now - hour, scanned: 60 * GB, repo: 13 * GB, target: 7 * GB), freeBytes: nil)
+        #expect(try store.scans().last?.projectBytes == 13 * GB)
+
+        let feed = try GrowthFeedBuilder.build(store, days: 7, now: now)
+        let byID = Dictionary(uniqueKeysWithValues: feed.items.map { ($0.id, $0) })
+        #expect(byID["other:project-files"]?.delta == 2 * GB, "repository source: (13 − 7) − (10 − 6)")
+        #expect(byID["other:project-files"]?.category == .projects)
+        #expect(byID["other:home-files"]?.delta == 7 * GB, "home outside projects: (60 − 13) − (50 − 10)")
+        #expect(byID["other:home-files"]?.category == .otherInHome)
+        #expect(feed.categoryDeltas[.projects] == 3 * GB && feed.categoryDeltas[.otherInHome] == 7 * GB)
     }
 
     @Test func preventionChecksDecideTheAction() throws {

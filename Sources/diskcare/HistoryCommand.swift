@@ -147,6 +147,7 @@ struct History: ParsableCommand {
         case .new: "new"
         case .fasterThanUsual(let multiplier): "\(Int(multiplier.rounded()))× usual"
         case .spike(let bytes, let seconds): "spike \(ByteFormat.string(bytes))/\(Int((seconds / 60).rounded())) min"
+        case .worktreesAdded(let count): "+\(count) worktree\(count == 1 ? "" : "s")"
         case nil: ""
         }
         return abnormal ? "! " + text : text

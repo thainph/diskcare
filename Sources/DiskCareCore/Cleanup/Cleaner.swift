@@ -43,14 +43,18 @@ public enum Cleaner {
     ) -> [CleanupOutcome] {
         let artifacts = candidates.filter { $0.action == .deleteArtifact }
         let worktrees = candidates.filter { $0.action == .removeWorktree }
+        let prunes = candidates.filter { $0.action == .pruneWorktrees }
         let results = LockedArray<CleanupOutcome?>(repeating: nil, count: candidates.count)
         let guardrail = DeletionGuard(roots: roots)
+        // A worktree measured by its own extra scan is itself a root: check its removal against its parent.
+        let worktreeRoots = roots.map { root in worktrees.contains { $0.path == root } ? (root as NSString).deletingLastPathComponent : root }
+        let worktreeGuard = DeletionGuard(roots: worktreeRoots)
 
         // Logged before as well, so a crash mid-delete still leaves a trace.
         @Sendable func start(_ candidate: CleanupCandidate, mode: String) -> CleanupCandidate {
             log.append(DeletionRecord(
                 path: candidate.path, bytes: candidate.bytes, mode: mode,
-                source: candidate.action == .removeWorktree ? "worktree" : "artifact", result: "started"
+                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: "started"
             ))
             return candidate
         }
@@ -59,7 +63,7 @@ public enum Cleaner {
             let candidate = outcome.candidate
             log.append(DeletionRecord(
                 path: candidate.path, bytes: candidate.bytes, mode: mode,
-                source: candidate.action == .removeWorktree ? "worktree" : "artifact", result: outcome.error ?? "ok"
+                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: outcome.error ?? "ok"
             ))
             progress?(outcome)
             return outcome
@@ -73,7 +77,11 @@ public enum Cleaner {
         // Worktrees of one repository share git locks: remove sequentially.
         for (offset, candidate) in worktrees.enumerated() {
             _ = start(candidate, mode: "git worktree remove")
-            results[artifacts.count + offset] = finish(removeWorktree(candidate, guardrail: guardrail), mode: "git worktree remove")
+            results[artifacts.count + offset] = finish(removeWorktree(candidate, guardrail: worktreeGuard), mode: "git worktree remove")
+        }
+        for (offset, candidate) in prunes.enumerated() {
+            _ = start(candidate, mode: "git worktree prune")
+            results[artifacts.count + worktrees.count + offset] = finish(pruneWorktrees(candidate), mode: "git worktree prune")
         }
         return results.values.compactMap { $0 }
     }
@@ -208,28 +216,33 @@ public enum Cleaner {
         guard let repository = candidate.mainRepositoryPath else {
             return CleanupOutcome(candidate: candidate, succeeded: false, error: "main repository unknown")
         }
-        // Re-check right before removal: no --force, so git itself refuses dirty or untracked content.
-        guard let git = GitInspector.inspect(candidate.path), git.uncommittedChanges == 0, git.mergedInto != nil else {
+        // Re-check right before removal: no --force, so git itself refuses dirty, untracked or locked content.
+        // The branch keeps its commits; a detached HEAD must already be merged, or they would be lost.
+        guard let git = GitInspector.inspect(candidate.path), git.uncommittedChanges == 0 else {
             return CleanupOutcome(candidate: candidate, succeeded: false, error: "worktree changed since scan")
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = ["-C", repository, "worktree", "remove", candidate.path]
-        let errors = Pipe()
-        process.standardError = errors
-        process.standardOutput = FileHandle.nullDevice
-        do {
-            try process.run()
-            let message = errors.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                let text = String(decoding: message, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                return CleanupOutcome(candidate: candidate, succeeded: false, error: text)
-            }
-            return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
-        } catch {
-            return CleanupOutcome(candidate: candidate, succeeded: false, error: "\(error)")
+        if git.branch == "HEAD", git.mergedInto == nil,
+           WorktreeGit.branchState(candidate.path, branch: nil).squashMergedInto == nil {
+            return CleanupOutcome(candidate: candidate, succeeded: false, error: "detached HEAD with unmerged commits")
         }
+        if let error = WorktreeGit.remove(candidate.path, repository: repository) {
+            return CleanupOutcome(candidate: candidate, succeeded: false, error: error)
+        }
+        return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
+    }
+
+    /// `git worktree prune` only drops bookkeeping of worktrees whose directory is gone; re-checked first.
+    private static func pruneWorktrees(_ candidate: CleanupCandidate) -> CleanupOutcome {
+        guard let repository = candidate.mainRepositoryPath else {
+            return CleanupOutcome(candidate: candidate, succeeded: false, error: "main repository unknown")
+        }
+        guard let entries = WorktreeGit.list(repository), entries.contains(where: { $0.prunable != nil }) else {
+            return CleanupOutcome(candidate: candidate, succeeded: false, error: "nothing to prune any more")
+        }
+        if let error = WorktreeGit.prune(repository: repository) {
+            return CleanupOutcome(candidate: candidate, succeeded: false, error: error)
+        }
+        return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
     }
 
     /// Free space on the volume containing `path`, as `df` reports it. Use this to measure what a

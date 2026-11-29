@@ -46,6 +46,11 @@ public struct HomeScanScope: Sendable, Equatable {
         return excluded
     }
 
+    /// Never read, not even to measure a worktree the scan skipped (`WorktreeDiscovery`).
+    public var unreadableForWorktrees: [String] {
+        WorktreeDiscovery.defaultUnreadablePaths(home: home, fullDiskAccess: fullDiskAccess)
+    }
+
     public func scanOptions(priority: ScanPriority = .userInitiated, progress: ScanProgress? = nil) -> ScanOptions {
         ScanOptions(roots: roots, excludedPaths: excludedPaths, stayOnDevice: true, priority: priority, progress: progress)
     }
