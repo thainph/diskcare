@@ -10,14 +10,24 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                if let status = model.scanStatus {
-                    Card { ScanStatusView(status: status) }
-                }
+                ScanStatusCard(model: model)
                 StatusCard(model: model)
             }
             .padding(Metrics.pagePadding)
             .frame(maxWidth: 1120, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// The running scan, step by step; only this view follows its progress.
+private struct ScanStatusCard: View {
+    let model: AppModel
+
+    var body: some View {
+        if let status = model.scanStatus {
+            Card { ScanStatusView(status: status) }
+                .followsScanProgress(model)
         }
     }
 }

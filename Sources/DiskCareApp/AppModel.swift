@@ -279,6 +279,8 @@ final class AppModel {
     }
 
     private(set) var scanStatus: ScanStatus?
+    /// Views showing `scanStatus` on screen (`followsScanProgress`); the detail is not refreshed without one.
+    @ObservationIgnored var scanProgressViewers = 0
 
     /// Scans step by step — the home folder, then Docker, then caches — never several at once.
     func performScan(priority: ScanPriority) async {
@@ -289,10 +291,11 @@ final class AppModel {
         let scope = settings.scanScope()
         let totalSteps = 3
         let progress = ScanProgress()
+        // The file and repository counts, once a second and only while a window or the popover shows them.
         let ticker = Task { [weak self] in
             while !Task.isCancelled {
-                self?.refreshStatusDetail(progress)
-                try? await Task.sleep(for: .milliseconds(500))
+                if let self, scanProgressViewers > 0 { refreshStatusDetail(progress) }
+                try? await Task.sleep(for: .seconds(1))
             }
         }
         defer {

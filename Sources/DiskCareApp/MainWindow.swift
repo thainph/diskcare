@@ -75,16 +75,9 @@ struct MainWindow: View {
             detail(section)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Palette.pageBackground.ignoresSafeArea())
-                // Always visible without scrolling: pinned to the bottom of the window.
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if let progress = model.cleanupProgress {
-                        CleanupProgressBar(model: model, progress: progress)
-                    } else if let result = model.cleanupResult {
-                        CleanupResultBar(model: model, result: result)
-                    } else if model.reviewRequest == nil, let selection = model.pageSelection(section) {
-                        SelectionBar(model: model, section: section, selection: selection)
-                    }
-                }
+                // Always visible without scrolling: pinned to the bottom of the window. Its own view, so a
+                // checkbox or a progress update re-renders the bar, not the window.
+                .safeAreaInset(edge: .bottom, spacing: 0) { BottomBar(model: model, section: section) }
                 .navigationTitle(section.title)
                 // Each page has its own header: no second title in the toolbar.
                 .toolbar(removing: .title)
@@ -94,16 +87,8 @@ struct MainWindow: View {
                         ToolbarSpacer(.flexible)
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
-                        if let status = model.scanStatus {
-                            Text("\(status.title) (\(status.step)/\(status.totalSteps))")
-                                .font(.caption).foregroundStyle(.secondary)
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Text(model.lastScanText).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Button(L("Scan now", "Quét ngay")) { model.scan() }
-                            .help(L("Scan your home folder, caches and Docker again", "Quét lại thư mục nhà, cache và Docker"))
-                            .disabled(model.isScanning || model.isCleaning)
+                        ScanToolbarStatus(model: model)
+                        ScanNowButton(model: model)
                         Button {
                             openWindow(id: SettingsView.windowID)
                         } label: {
@@ -115,7 +100,7 @@ struct MainWindow: View {
         }
         .frame(minWidth: 900, minHeight: 620)
         .sheet(item: $model.reviewRequest) { ReviewSheet(model: model, request: $0) }
-        .doctorDialogs(model.doctor, report: model.report)
+        .doctorDialogs(model.doctor) { [model] in model.report }
         .id(model.settings.language)
     }
 
@@ -128,6 +113,50 @@ struct MainWindow: View {
         case .docker: DockerPage(model: model)
         case .rest: RestPage(model: model)
         }
+    }
+}
+
+/// What the bottom of the window shows: cleanup progress, the last cleanup's result, or the page's selection.
+private struct BottomBar: View {
+    let model: AppModel
+    let section: MainSection
+
+    var body: some View {
+        if let progress = model.cleanupProgress {
+            CleanupProgressBar(model: model, progress: progress)
+        } else if let result = model.cleanupResult {
+            CleanupResultBar(model: model, result: result)
+        } else if model.reviewRequest == nil, let selection = model.pageSelection(section) {
+            SelectionBar(model: model, section: section, selection: selection)
+        }
+    }
+}
+
+/// The running scan's step, or when the last one finished. Only this view follows the scan progress.
+private struct ScanToolbarStatus: View {
+    let model: AppModel
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let status = model.scanStatus {
+                Text("\(status.title) (\(status.step)/\(status.totalSteps))")
+                    .font(.caption).foregroundStyle(.secondary)
+                ProgressView().controlSize(.small)
+            } else {
+                Text(model.lastScanText).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .followsScanProgress(model)
+    }
+}
+
+private struct ScanNowButton: View {
+    let model: AppModel
+
+    var body: some View {
+        Button(L("Scan now", "Quét ngay")) { model.scan() }
+            .help(L("Scan your home folder, caches and Docker again", "Quét lại thư mục nhà, cache và Docker"))
+            .disabled(model.isScanning || model.isCleaning)
     }
 }
 

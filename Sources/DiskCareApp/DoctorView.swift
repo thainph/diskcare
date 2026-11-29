@@ -295,14 +295,15 @@ extension DoctorModel {
 
 extension View {
     /// Confirmations for prevention fixes and commands, attached once to the window.
-    func doctorDialogs(_ doctor: DoctorModel, report: ScanReport?) -> some View {
+    /// - Parameter report: read when a fix is confirmed, so the window does not re-render with every report.
+    func doctorDialogs(_ doctor: DoctorModel, report: @escaping @MainActor () -> ScanReport?) -> some View {
         modifier(DoctorDialogs(doctor: doctor, report: report))
     }
 }
 
 private struct DoctorDialogs: ViewModifier {
     @Bindable var doctor: DoctorModel
-    let report: ScanReport?
+    let report: @MainActor () -> ScanReport?
 
     func body(content: Content) -> some View {
         content
@@ -311,12 +312,12 @@ private struct DoctorDialogs: ViewModifier {
                   "Sửa \(doctor.pendingChange?.change.path.abbreviatingHome ?? "cấu hình")?"),
                 isPresented: $doctor.isConfirmingFix
             ) {
-                Button(L("Write config", "Ghi cấu hình")) { doctor.applyPendingFix(report: report) }
+                Button(L("Write config", "Ghi cấu hình")) { doctor.applyPendingFix(report: report()) }
             } message: {
                 Text(doctor.confirmMessage)
             }
             .confirmationDialog(doctor.pendingCommand?.label ?? "", isPresented: $doctor.isConfirmingCommand) {
-                Button(L("Run", "Chạy")) { doctor.runPendingCommand(report: report) }
+                Button(L("Run", "Chạy")) { doctor.runPendingCommand(report: report()) }
             } message: {
                 Text((doctor.pendingCommand?.explanation ?? "") + "\n\n" + (doctor.pendingCommand?.commandLine ?? ""))
             }

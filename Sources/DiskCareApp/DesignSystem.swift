@@ -75,6 +75,12 @@ extension View {
     func secondaryActionStyle() -> some View {
         buttonStyle(.bordered)
     }
+
+    /// Marks a view that shows the scan progress on screen, so the scan refreshes its detail line.
+    func followsScanProgress(_ model: AppModel) -> some View {
+        onAppear { model.scanProgressViewers += 1 }
+            .onDisappear { model.scanProgressViewers = max(0, model.scanProgressViewers - 1) }
+    }
 }
 
 /// How safe it is to clean a cache; drives grouping and preselection on the Caches page.
