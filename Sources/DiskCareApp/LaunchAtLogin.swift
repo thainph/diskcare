@@ -20,12 +20,17 @@ final class LaunchAtLogin {
 
     var requiresApproval: Bool { status == .requiresApproval }
 
+    /// Reads the status off the main thread: it is a round trip to the service management daemon
+    /// (about 8 ms), and the main window asks each time it opens.
     func refresh() {
-        status = SMAppService.mainApp.status
+        Task {
+            let current = await Task.detached(priority: .userInitiated) { SMAppService.mainApp.status }.value
+            if current != status { status = current }
+        }
     }
 
     func set(_ enabled: Bool) throws {
-        defer { refresh() }
+        defer { status = SMAppService.mainApp.status }
         if enabled {
             try SMAppService.mainApp.register()
         } else {

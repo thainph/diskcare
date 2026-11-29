@@ -161,19 +161,23 @@ private struct BottomBar: View {
     }
 }
 
-/// The running scan's step, or when the last one finished. Only this view follows the scan progress.
+/// The running scan's step, or when the last one finished. Only this view follows the scan progress. Its
+/// size never changes (fixed text width, spinner slot kept): a toolbar item that resizes makes the whole
+/// toolbar lay out again, 15-25 ms at each scan step.
 private struct ScanToolbarStatus: View {
     let model: AppModel
 
     var body: some View {
+        let status = model.scanStatus
         HStack(spacing: 8) {
-            if let status = model.scanStatus {
-                Text("\(status.title) (\(status.step)/\(status.totalSteps))")
-                    .font(.caption).foregroundStyle(.secondary)
-                ProgressView().controlSize(.small)
-            } else {
-                Text(model.lastScanText).font(.caption).foregroundStyle(.secondary)
+            Text(status.map { "\($0.title) (\($0.step)/\($0.totalSteps))" } ?? model.lastScanText)
+                .font(.caption).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(width: 280, alignment: .trailing)
+            ZStack {
+                if status != nil { ProgressView().controlSize(.small) }
             }
+            .frame(width: 16, height: 16)
         }
         .followsScanProgress(model)
     }
