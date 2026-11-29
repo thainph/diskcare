@@ -9,6 +9,12 @@ import Foundation
 /// rows always add up to its total change. Sources with fewer than two measurements contribute nothing
 /// and their growth stays in `GrowthFeed.unexplainedBytes`.
 ///
+/// The free-space drop is measured between the same two moments as the project scans (the free space
+/// nearest the baseline scan, and the latest sample), so items and drop cover one window. Other sources'
+/// baselines may sit a little apart from it. Artifacts in roots the baseline scan did not cover are left
+/// out: they were not measured then, so their size is not growth. Live watcher alerts after the latest
+/// scan update (or add) their artifact's row, so a spike is listed even before the next scan.
+///
 /// Space outside every measured source (system files, other users, snapshots, privacy-protected folders)
 /// is not estimated separately: measurements of the sources are taken at different times, so
 /// "used − measured" would only restate the unexplained remainder. It is left there, shown as
@@ -35,15 +41,17 @@ public enum GrowthFeedBuilder {
         let period = Double(days) * 86_400
         let window = Window(since: since, now: now, period: period)
 
-        var rows: [Row] = []
-        rows += try artifactRows(store, window: window, satisfiedChecks: satisfiedChecks)
-        let appData = try objectRows(store, source: .appData, window: window)
+        var baselines: [Date] = []
+        let artifacts = try artifactRows(store, window: window, satisfiedChecks: satisfiedChecks)
+        let alerts = try store.recentAlerts(since: since).filter { $0.measurement.measuredAt <= now }
+        var rows = applyAlerts(alerts, to: artifacts, satisfiedChecks: satisfiedChecks)
+        let appData = try objectRows(store, source: .appData, window: window, baselines: &baselines)
         rows += appData ?? []
-        rows += try cacheRows(store, window: window, report: cacheReport, includeAppData: appData == nil)
-        rows += try objectRows(store, source: .docker, window: window, satisfiedChecks: satisfiedChecks) ?? []
-        rows += try objectRows(store, source: .home, window: window) ?? []
+        rows += try cacheRows(store, window: window, report: cacheReport, includeAppData: appData == nil, baselines: &baselines)
+        rows += try objectRows(store, source: .docker, window: window, satisfiedChecks: satisfiedChecks, baselines: &baselines) ?? []
+        rows += try objectRows(store, source: .home, window: window, baselines: &baselines) ?? []
 
-        let spikes = try spikesByPath(store.recentAlerts(since: since).filter { $0.measurement.measuredAt <= now })
+        let spikes = spikesByPath(alerts)
         var items: [GrowthFeedItem] = []
         var categoryDeltas: [GrowthCategory: Int64] = [:]
         for row in rows {
@@ -51,12 +59,17 @@ public enum GrowthFeedBuilder {
             guard row.comparison.delta > 0 else { continue }
             items.append(row.item(spike: row.alertPath.flatMap { spikes[$0] }))
         }
-        let drop = try freeSpaceDrop(store, window: window)
-        let explained = categoryDeltas.values.reduce(0, +)
-        return GrowthFeed(
-            days: days, since: since, freeSpaceDrop: drop, items: items, categoryDeltas: categoryDeltas,
-            unexplainedBytes: drop - explained
+        // The project scans set the window; without them, the oldest baseline of the other sources.
+        let free = try freeSpace(
+            store, window: window, baseline: artifacts.baseline?.scannedAt ?? baselines.min(), baselineFree: artifacts.baseline?.freeBytes
         )
+        let explained = categoryDeltas.values.reduce(0, +)
+        var feed = GrowthFeed(
+            days: days, since: since, freeSpaceDrop: free.drop, items: items, categoryDeltas: categoryDeltas,
+            unexplainedBytes: free.drop - explained
+        )
+        feed.freeSpaceCoversBaseline = free.coversBaseline
+        return feed
     }
 
     /// The Prevention check that stops this kind of artifact from coming back, if any.
@@ -98,10 +111,14 @@ public enum GrowthFeedBuilder {
 
     /// Compares the latest measurement at or before `now` with the baseline for `since`, plus the growth
     /// of each id over the equal periods before it. Loads only the measurements it needs.
-    /// - Parameter requiresBoth: ids that are only comparable when present on both sides (remainders).
+    /// - Parameters:
+    ///   - requiresBoth: ids that are only comparable when present on both sides (remainders).
+    ///   - isMeasured: whether the measurement at an index could have seen an id (absent then means 0
+    ///     bytes); ids the baseline did not measure are left out, and so are periods that did not.
     /// - Returns: nil without a baseline older than the latest measurement.
     static func compare(
-        dates: [Date], window: Window, requiresBoth: Set<String> = [], load: (Int) throws -> [String: Int64]
+        dates: [Date], window: Window, requiresBoth: Set<String> = [],
+        isMeasured: (Int, String) -> Bool = { _, _ in true }, load: (Int) throws -> [String: Int64]
     ) throws -> (comparisons: [Comparison], baseline: Int, latest: Int)? {
         guard let latest = dates.lastIndex(where: { $0 <= window.now }) else { return nil }
         let earlier = dates.indices.filter { $0 < latest && dates[$0] < dates[latest] }
@@ -132,8 +149,9 @@ public enum GrowthFeedBuilder {
         var comparisons: [Comparison] = []
         for id in Set(then.keys).union(now.keys) {
             if requiresBoth.contains(id), then[id] == nil || now[id] == nil { continue }
+            guard isMeasured(baseline, id) else { continue }
             var growths: [Int64] = []
-            for (start, end) in periods {
+            for (start, end) in periods where isMeasured(start, id) && isMeasured(end, id) {
                 let before = try sizes(start)[id], after = try sizes(end)[id]
                 if requiresBoth.contains(id), before == nil || after == nil { continue }
                 growths.append((after ?? 0) - (before ?? 0))
@@ -155,12 +173,14 @@ public enum GrowthFeedBuilder {
     // MARK: Sources
 
     struct Row {
-        let comparison: Comparison
+        var comparison: Comparison
         let title: String
         let detail: String
         let category: GrowthCategory
         let action: GrowthFeedItem.Action
         let path: String?
+        var kind: GrowthFeedItem.Kind? = nil
+        var name: String? = nil
         /// Path the live watcher reports alerts for.
         var alertPath: String? = nil
 
@@ -174,63 +194,109 @@ public enum GrowthFeedBuilder {
             }
             return GrowthFeedItem(
                 id: comparison.id, title: title, detail: detail, category: category, bytesThen: comparison.bytesThen,
-                bytesNow: comparison.bytesNow, reason: reason, action: action, path: path
+                bytesNow: comparison.bytesNow, reason: reason, action: action, path: path, kind: kind, name: name
             )
         }
     }
 
     private static let otherProjectsID = "other:projects"
 
+    struct ArtifactRows {
+        var rows: [Row] = []
+        var baseline: ScanRecord?
+        var latest: ScanRecord?
+    }
+
     /// Artifacts under the latest scan's roots (not workspace totals: they contain the artifacts), plus
-    /// everything else in those roots when the compared scans covered the same roots.
-    static func artifactRows(_ store: HistoryStore, window: Window, satisfiedChecks: Set<String>) throws -> [Row] {
+    /// everything else in those roots when the compared scans covered the same roots. Only artifacts the
+    /// baseline scan covered are compared: a newly added root is not growth.
+    static func artifactRows(_ store: HistoryStore, window: Window, satisfiedChecks: Set<String>) throws -> ArtifactRows {
         let all = try store.scans()
-        guard let latest = all.last(where: { $0.scannedAt <= window.now }) else { return [] }
+        guard let latest = all.last(where: { $0.scannedAt <= window.now }) else { return ArtifactRows() }
         let scans = all.filter { scan in
             scan.id == latest.id || (scan.scannedAt < latest.scannedAt && latest.roots.contains { scan.covers($0) })
         }
         let roots = Set(latest.roots)
         var kinds: [String: ArtifactKind] = [:]
         guard let result = try compare(
-            dates: scans.map(\.scannedAt), window: window, requiresBoth: [otherProjectsID], load: { index in
-            let scan = scans[index]
-            var sizes: [String: Int64] = [:]
-            for (path, size) in try store.artifactSizes(scanID: scan.id) where latest.covers(path) {
-                sizes["artifact:" + path] = size.bytes
-                kinds[path] = kinds[path] ?? size.kind
+            dates: scans.map(\.scannedAt), window: window, requiresBoth: [otherProjectsID],
+            isMeasured: { index, id in id == otherProjectsID || scans[index].covers(String(id.dropFirst("artifact:".count))) },
+            load: { index in
+                let scan = scans[index]
+                var sizes: [String: Int64] = [:]
+                for (path, size) in try store.artifactSizes(scanID: scan.id) where latest.covers(path) {
+                    sizes["artifact:" + path] = size.bytes
+                    kinds[path] = kinds[path] ?? size.kind
+                }
+                if Set(scan.roots) == roots {
+                    sizes[otherProjectsID] = scan.scannedBytes - sizes.values.reduce(0, +)
+                }
+                return sizes
             }
-            if Set(scan.roots) == roots {
-                sizes[otherProjectsID] = scan.scannedBytes - sizes.values.reduce(0, +)
-            }
-            return sizes
-        }) else { return [] }
+        ) else { return ArtifactRows(latest: latest) }
 
-        return result.comparisons.map { comparison in
+        let rows = result.comparisons.map { comparison in
             guard comparison.id != otherProjectsID else {
                 return Row(
                     comparison: comparison, title: "Other files in project folders",
                     detail: latest.roots.map(\.abbreviatingHome).joined(separator: ", "), category: .projects,
-                    action: .reveal, path: latest.roots.count == 1 ? latest.roots[0] : nil
+                    action: .reveal, path: latest.roots.count == 1 ? latest.roots[0] : nil, kind: .otherProjectFiles
                 )
             }
             let path = String(comparison.id.dropFirst("artifact:".count))
-            let kind = kinds[path]
-            let action: GrowthFeedItem.Action = if let check = kind.flatMap(preventionCheckID), !satisfiedChecks.contains(check) {
-                .prevent(checkID: check)
-            } else {
-                kind?.isRegenerable == false ? .reveal : .clean
-            }
-            let url = URL(fileURLWithPath: path)
-            return Row(
-                comparison: comparison,
-                title: url.deletingLastPathComponent().lastPathComponent + "/" + url.lastPathComponent,
-                detail: path.abbreviatingHome, category: .projects, action: action, path: path, alertPath: path
-            )
+            return artifactRow(comparison, path: path, kind: kinds[path], satisfiedChecks: satisfiedChecks)
         }
+        return ArtifactRows(rows: rows, baseline: scans[result.baseline], latest: latest)
+    }
+
+    static func artifactRow(_ comparison: Comparison, path: String, kind: ArtifactKind?, satisfiedChecks: Set<String>) -> Row {
+        let action: GrowthFeedItem.Action = if let check = kind.flatMap(preventionCheckID), !satisfiedChecks.contains(check) {
+            .prevent(checkID: check)
+        } else {
+            kind?.isRegenerable == false ? .reveal : .clean
+        }
+        let url = URL(fileURLWithPath: path)
+        let name = url.deletingLastPathComponent().lastPathComponent + "/" + url.lastPathComponent
+        return Row(
+            comparison: comparison, title: name, detail: path.abbreviatingHome, category: .projects, action: action,
+            path: path, kind: .artifact, name: name, alertPath: path
+        )
+    }
+
+    /// Live alerts after the latest scan: the artifact's row takes the newest measured size, and an
+    /// artifact without a row (created or grown since the scan) gets one. Growth after the scan is not
+    /// in the scan totals, so it does not overlap `other:projects`. Alerts the latest scan already saw
+    /// only mark their row as a spike (see `spikesByPath`).
+    static func applyAlerts(_ alerts: [GrowthWatcher.Alert], to artifacts: ArtifactRows, satisfiedChecks: Set<String>) -> [Row] {
+        let scannedAt = artifacts.latest?.scannedAt ?? .distantPast
+        var newest: [String: GrowthWatcher.Measurement] = [:]
+        for alert in alerts where alert.measurement.measuredAt > scannedAt {
+            let measurement = alert.measurement
+            if measurement.measuredAt >= newest[measurement.path]?.measuredAt ?? .distantPast { newest[measurement.path] = measurement }
+        }
+        var rows = artifacts.rows.map { row -> Row in
+            guard let path = row.alertPath, let measurement = newest.removeValue(forKey: path) else { return row }
+            var updated = row
+            updated.comparison = Comparison(
+                id: row.comparison.id, bytesThen: row.comparison.bytesThen, bytesNow: measurement.bytes,
+                isNew: row.comparison.isNew, usualGrowth: row.comparison.usualGrowth
+            )
+            return updated
+        }
+        for (path, measurement) in newest.sorted(by: { $0.key < $1.key }) {
+            // Absent from both compared scans: 0 then, if the baseline looked there; otherwise growth since
+            // the last full scan.
+            let then = artifacts.baseline?.covers(path) == true ? 0 : measurement.baselineBytes
+            let comparison = Comparison(id: "artifact:" + path, bytesThen: then, bytesNow: measurement.bytes, isNew: false, usualGrowth: nil)
+            rows.append(artifactRow(comparison, path: path, kind: measurement.kind, satisfiedChecks: satisfiedChecks))
+        }
+        return rows
     }
 
     /// One row per cache entry. The app-data entry is left to its per-app rows unless those have no history yet.
-    static func cacheRows(_ store: HistoryStore, window: Window, report: CacheReport?, includeAppData: Bool) throws -> [Row] {
+    static func cacheRows(
+        _ store: HistoryStore, window: Window, report: CacheReport?, includeAppData: Bool, baselines: inout [Date]
+    ) throws -> [Row] {
         let scans = try store.cacheScans()
         guard let result = try compare(dates: scans.map(\.date), window: window, load: { index in
             var sizes: [String: Int64] = [:]
@@ -239,6 +305,7 @@ public enum GrowthFeedBuilder {
             }
             return sizes
         }) else { return [] }
+        baselines.append(scans[result.baseline].date)
         return result.comparisons.map { comparison in
             let entryID = String(comparison.id.dropFirst("cache:".count))
             let entry = report?.entry(id: entryID)
@@ -246,7 +313,7 @@ public enum GrowthFeedBuilder {
             return Row(
                 comparison: comparison, title: entry?.title ?? entryID, detail: path?.abbreviatingHome ?? "Cache",
                 category: entryID == HistoryStore.appDataEntryID ? .appData : .caches,
-                action: entry?.isCleanable == true ? .clean : .reveal, path: path
+                action: entry?.isCleanable == true ? .clean : .reveal, path: path, kind: .cache, name: entry?.title ?? entryID
             )
         }
     }
@@ -254,7 +321,8 @@ public enum GrowthFeedBuilder {
     /// Docker objects, home folders or apps, with an `other:<source>` row for the rest of the source total.
     /// - Returns: nil without two measurements to compare.
     static func objectRows(
-        _ store: HistoryStore, source: TrackedObjectSource, window: Window, satisfiedChecks: Set<String> = []
+        _ store: HistoryStore, source: TrackedObjectSource, window: Window, satisfiedChecks: Set<String> = [],
+        baselines: inout [Date]
     ) throws -> [Row]? {
         let scans = try store.objectScans(source)
         let prefix = source.rawValue + ":", otherID = "other:" + source.rawValue
@@ -268,6 +336,7 @@ public enum GrowthFeedBuilder {
             sizes[otherID] = scans[index].totalBytes - sizes.values.reduce(0, +)
             return sizes
         }) else { return nil }
+        baselines.append(scans[result.baseline].date)
         // Titles and paths as of the latest measurement.
         for object in try store.objectSizes(scanID: scans[result.latest].id) {
             objects[prefix + object.id] = object
@@ -275,51 +344,97 @@ public enum GrowthFeedBuilder {
 
         return result.comparisons.map { comparison in
             let object = objects[comparison.id]
-            let title = object?.title ?? String(comparison.id.dropFirst(prefix.count))
+            let objectID = String(comparison.id.dropFirst(prefix.count))
             switch source {
             case .docker:
-                let objectID = String(comparison.id.dropFirst(prefix.count))
                 guard comparison.id != otherID else {
                     return Row(comparison: comparison, title: "Other Docker data", detail: "Shared image layers and unsized volumes",
-                               category: .docker, action: .clean, path: nil)
+                               category: .docker, action: .clean, path: nil, kind: .otherDocker)
                 }
-                let detail = objectID.hasPrefix("image:") ? "Docker image" : objectID.hasPrefix("volume:") ? "Docker volume" : "Docker"
-                let action: GrowthFeedItem.Action = objectID == "build-cache" && !satisfiedChecks.contains(dockerBuildCacheCheckID)
+                let (kind, name, title, detail): (GrowthFeedItem.Kind, String?, String, String)
+                if objectID.hasPrefix("image:") {
+                    // Older rows stored "Image <short id>" for untagged images.
+                    let tag = object?.title ?? String(objectID.dropFirst("image:".count))
+                    let short = tag.hasPrefix("Image ") ? String(tag.dropFirst("Image ".count)) : tag
+                    (kind, name, title, detail) = (.dockerImage, short, short, "Docker image")
+                } else if objectID.hasPrefix("volume:") {
+                    let volume = String(objectID.dropFirst("volume:".count))
+                    (kind, name, title, detail) = (.dockerVolume, volume, "Volume \(volume)", "Docker volume")
+                } else if objectID == "build-cache" {
+                    (kind, name, title, detail) = (.dockerBuildCache, nil, "Docker build cache", "Docker")
+                } else if objectID == "containers" {
+                    (kind, name, title, detail) = (.dockerContainers, nil, "Docker containers", "Docker")
+                } else {
+                    (kind, name, title, detail) = (.dockerImages, nil, "Docker images", "Docker")
+                }
+                let action: GrowthFeedItem.Action = kind == .dockerBuildCache && !satisfiedChecks.contains(dockerBuildCacheCheckID)
                     ? .prevent(checkID: dockerBuildCacheCheckID) : .clean
-                return Row(comparison: comparison, title: title, detail: detail, category: .docker, action: action, path: nil)
+                return Row(comparison: comparison, title: title, detail: detail, category: .docker, action: action, path: nil,
+                           kind: kind, name: name)
             case .appData:
                 guard comparison.id != otherID else {
                     let support = NSHomeDirectory() + "/Library/Application Support"
                     return Row(comparison: comparison, title: "Other app data", detail: "Smaller apps in Application Support",
-                               category: .appData, action: .reveal, path: support)
+                               category: .appData, action: .reveal, path: support, kind: .otherAppData)
                 }
-                return Row(comparison: comparison, title: title, detail: object?.path?.abbreviatingHome ?? "Application Support",
-                           category: .appData, action: .reveal, path: object?.path)
+                return Row(comparison: comparison, title: objectID, detail: object?.path?.abbreviatingHome ?? "Application Support",
+                           category: .appData, action: .reveal, path: object?.path, kind: .app, name: objectID)
             case .home:
                 guard comparison.id != otherID else {
                     return Row(comparison: comparison, title: "Elsewhere in your home folder", detail: "Not in the largest folders",
-                               category: .otherInHome, action: .explain, path: nil)
+                               category: .otherInHome, action: .explain, path: nil, kind: .otherHome)
                 }
-                let path = object?.path ?? String(comparison.id.dropFirst(prefix.count))
-                return Row(comparison: comparison, title: title, detail: path.abbreviatingHome, category: .otherInHome,
-                           action: .reveal, path: path)
+                let path = object?.path ?? objectID
+                let name = (path as NSString).lastPathComponent
+                let isRest = object?.title.hasPrefix(HistoryStore.homeRestTitlePrefix) == true
+                return Row(comparison: comparison, title: isRest ? HistoryStore.homeRestTitlePrefix + name : name,
+                           detail: path.abbreviatingHome, category: .otherInHome, action: .reveal, path: path,
+                           kind: isRest ? .homeFolderRest : .homeFolder, name: name)
             }
         }
     }
 
     // MARK: Free space and alerts
 
-    /// Free space at the first sample at or after `since` minus the latest one (periodic samples, else
-    /// scans). Uses free space for important usage when both samples have it, like the Overview.
-    static func freeSpaceDrop(_ store: HistoryStore, window: Window) throws -> Int64 {
-        let samples = try store.freeSamples(since: window.since).filter { $0.date <= window.now }
-        if let first = samples.first, let last = samples.last, samples.count > 1 {
-            if let then = first.importantBytes, let now = last.importantBytes { return then - now }
-            return first.availableBytes - last.availableBytes
+    /// How far a free-space sample may be from the baseline to stand for it.
+    static let baselineSampleTolerance: TimeInterval = 2 * 3_600
+
+    /// Free space lost between `baseline` and the latest measurement: the sample nearest the baseline
+    /// (within `baselineSampleTolerance`), else the free space recorded with the baseline scan; now is the
+    /// latest sample, else the latest scan. Free space for important usage when both sides have it, like
+    /// the Overview. Without a measurement at the baseline, falls back to the first sample after it and
+    /// reports `coversBaseline == false`.
+    static func freeSpace(
+        _ store: HistoryStore, window: Window, baseline: Date?, baselineFree: Int64?
+    ) throws -> (drop: Int64, coversBaseline: Bool) {
+        let start = baseline ?? window.since
+        let samples = try store.freeSamples(since: start.addingTimeInterval(-baselineSampleTolerance)).filter { $0.date <= window.now }
+        let scans = try store.freeSpaceSeries(since: start).filter { $0.date <= window.now }
+        func drop(_ then: FreeSample, _ now: FreeSample) -> Int64 {
+            if let thenBytes = then.importantBytes, let nowBytes = now.importantBytes { return thenBytes - nowBytes }
+            return then.availableBytes - now.availableBytes
         }
-        let points = try store.freeSpaceSeries(since: window.since).filter { $0.date <= window.now }
-        guard let first = points.first, let last = points.last, points.count > 1 else { return 0 }
-        return first.freeBytes - last.freeBytes
+        let latestSample = samples.last
+        if let baseline {
+            let near = samples
+                .filter { abs($0.date.timeIntervalSince(baseline)) <= baselineSampleTolerance }
+                .min { abs($0.date.timeIntervalSince(baseline)) < abs($1.date.timeIntervalSince(baseline)) }
+            if let near, let latestSample, latestSample.date > near.date {
+                return (drop(near, latestSample), true)
+            }
+            if let baselineFree {
+                // Scans record free space for important usage.
+                if let latestSample, latestSample.date > baseline {
+                    return (baselineFree - (latestSample.importantBytes ?? latestSample.availableBytes), true)
+                }
+                if let last = scans.last, last.date > baseline { return (baselineFree - last.freeBytes, true) }
+            }
+        }
+        // Best effort over a shorter window.
+        let after = samples.filter { $0.date >= start }
+        if let first = after.first, let last = after.last, after.count > 1 { return (drop(first, last), false) }
+        if let first = scans.first, let last = scans.last, scans.count > 1 { return (first.freeBytes - last.freeBytes, false) }
+        return (0, false)
     }
 
     /// The largest live alert per artifact path, as a spike reason.

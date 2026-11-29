@@ -80,12 +80,43 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         case explain
     }
 
+    /// What the row is, so the app can word `title` and `detail` in the interface language.
+    public enum Kind: String, Sendable, Codable, CaseIterable {
+        /// `name`: "<project>/<folder>".
+        case artifact
+        /// Everything else in the scanned project roots.
+        case otherProjectFiles
+        /// `name`: the cache's catalog title.
+        case cache
+        /// `name`: first tag, or the short id of an untagged image.
+        case dockerImage
+        /// `name`: volume name.
+        case dockerVolume
+        case dockerBuildCache
+        case dockerContainers
+        /// All images as one row (reports without the image list).
+        case dockerImages
+        /// Shared image layers and volumes without a size.
+        case otherDocker
+        /// `name`: folder name in Application Support.
+        case app
+        /// Apps in Application Support below the per-app threshold.
+        case otherAppData
+        /// `name`: folder name.
+        case homeFolder
+        /// Files directly in a large home folder, outside its listed subfolders. `name`: folder name.
+        case homeFolderRest
+        /// Explored home bytes outside the listed folders.
+        case otherHome
+    }
+
     /// Stable across scans: "artifact:<path>", "cache:<entry id>", "docker:image:<id>", "docker:build-cache",
     /// "docker:volume:<name>", "app-data:<name>", "home:<path>", "system:<name>", and "other:<source>"
     /// ("other:projects", "other:docker", "other:app-data", "other:home") for the rest of a source's total.
     public let id: String
+    /// English title; prefer `kind` + `name` to word it in the interface language.
     public let title: String
-    /// Path or short description shown under the title.
+    /// Path when there is one, otherwise a short English description (see `kind`).
     public let detail: String
     public let category: GrowthCategory
     public let bytesThen: Int64
@@ -94,13 +125,17 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
     public let action: Action
     /// Folder to reveal, when there is one.
     public let path: String?
+    /// Nil for items built by hand.
+    public let kind: Kind?
+    /// Untranslatable part of the title (folder, image, volume or cache name), when the kind has one.
+    public let name: String?
 
     public var delta: Int64 { bytesNow - bytesThen }
     public var isNew: Bool { reason == .new }
 
     public init(
         id: String, title: String, detail: String, category: GrowthCategory, bytesThen: Int64, bytesNow: Int64,
-        reason: Reason?, action: Action, path: String?
+        reason: Reason?, action: Action, path: String?, kind: Kind? = nil, name: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -111,6 +146,8 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
         self.reason = reason
         self.action = action
         self.path = path
+        self.kind = kind
+        self.name = name
     }
 
     /// Abnormal at this sensitivity: new and large enough, faster than usual, or a live spike.

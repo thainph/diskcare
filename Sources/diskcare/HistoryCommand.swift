@@ -130,6 +130,11 @@ struct History: ParsableCommand {
         }
         if feed.shrunkBytes > 0 { print("  Shrank or cleaned: \(signed(-feed.shrunkBytes))") }
         print("  Unknown source: \(signed(feed.unexplainedBytes))")
+        if !feed.freeSpaceCoversBaseline, !feed.items.isEmpty {
+            print("  Free space was not measured at the baseline: the drop covers a shorter window than the items.")
+        } else if !feed.isReconciled {
+            print("  Does not add up: items explain \(signed(-feed.reconciliationGap)) more than the free space lost.")
+        }
     }
 
     private func describe(_ reason: GrowthFeedItem.Reason?, abnormal: Bool) -> String {
