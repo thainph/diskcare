@@ -135,6 +135,11 @@ struct History: ParsableCommand {
         } else if !feed.isReconciled {
             print("  Does not add up: items explain \(signed(-feed.reconciliationGap)) more than the free space lost.")
         }
+        if !feed.shortHistory.isEmpty {
+            let since = feed.shortHistory.sorted { $0.key.rawValue < $1.key.rawValue }
+                .map { "\($0.key.rawValue) since \($0.value.formatted(date: .abbreviated, time: .shortened))" }
+            print("  Measured for less than the period: \(since.joined(separator: ", ")). Changes there before that are not attributed.")
+        }
     }
 
     private func describe(_ reason: GrowthFeedItem.Reason?, abnormal: Bool) -> String {

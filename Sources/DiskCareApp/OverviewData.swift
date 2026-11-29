@@ -364,20 +364,9 @@ extension AppModel {
         case .low: opening = L("The disk is low on space.", "Ổ sắp đầy.")
         case .ok:
             guard filling else {
-                if growth.feed == nil {
-                    return L("The disk is fine. Changes appear after the next scans.", "Ổ đang ổn. Biến động sẽ hiện sau vài lần quét.")
-                }
-                if case .unknown = spaceTrend {
-                    return L("The disk is fine. Not enough free-space data yet to tell the trend.", "Ổ đang ổn. Chưa đủ dữ liệu dung lượng trống để biết xu hướng.")
-                }
-                if case .measured(let drop, let days) = spaceTrend, drop <= -1_000_000_000 {
-                    return L("The disk is fine; free space grew \(ByteFormat.string(-drop)) over \(days) days.",
-                             "Ổ đang ổn, dung lượng trống tăng \(ByteFormat.string(-drop)) trong \(days) ngày.")
-                }
-                if case .forecast(let perDay, _) = spaceTrend, perDay >= 200_000_000 {
-                    return L("The disk is fine and free space is growing.", "Ổ đang ổn, dung lượng trống đang tăng.")
-                }
-                return L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
+                let calm = calmVerdict
+                guard let clause = abnormalClause else { return calm }
+                return String(calm.dropLast()) + clause
             }
             opening = L("The disk is filling up.", "Ổ đang đầy dần.")
         }
@@ -386,6 +375,38 @@ extension AppModel {
         let list = growers.joined(separator: L(" and ", " và "))
         let days = growth.feed?.days ?? growth.days
         return opening + L(" Mostly \(list) over the last \(days) days.", " Phần lớn do \(list) trong \(days) ngày qua.")
+    }
+
+    /// ", but 1 item grew abnormally: src-tauri/target (+13.5 GB)." when the pill needs attention only
+    /// because of abnormal growth; nil when nothing is abnormal.
+    private var abnormalClause: String? {
+        let sensitivity = settings.growthSensitivity
+        let abnormal = (growth.visible(at: sensitivity)?.shown ?? []).filter { $0.isAbnormal(at: sensitivity) }.sorted { $0.delta > $1.delta }
+        guard !abnormal.isEmpty else { return nil }
+        let names = abnormal.prefix(2).map { "\($0.displayTitle) (\(signedBytes($0.delta)))" }.joined(separator: L(" and ", " và "))
+        if abnormal.count == 1 {
+            return L(", but 1 item grew abnormally: \(names).", ", nhưng có 1 mục tăng bất thường: \(names).")
+        }
+        return L(", but \(abnormal.count) items grew abnormally, mostly \(names).",
+                 ", nhưng có \(abnormal.count) mục tăng bất thường, lớn nhất là \(names).")
+    }
+
+    /// The disk is fine and not filling up: the trend in one sentence ending with a period.
+    private var calmVerdict: String {
+        if growth.feed == nil {
+            return L("The disk is fine. Changes appear after the next scans.", "Ổ đang ổn. Biến động sẽ hiện sau vài lần quét.")
+        }
+        if case .unknown = spaceTrend {
+            return L("The disk is fine. Not enough free-space data yet to tell the trend.", "Ổ đang ổn. Chưa đủ dữ liệu dung lượng trống để biết xu hướng.")
+        }
+        if case .measured(let drop, let days) = spaceTrend, drop <= -1_000_000_000 {
+            return L("The disk is fine; free space grew \(ByteFormat.string(-drop)) over \(days) days.",
+                     "Ổ đang ổn, dung lượng trống tăng \(ByteFormat.string(-drop)) trong \(days) ngày.")
+        }
+        if case .forecast(let perDay, _) = spaceTrend, perDay >= 200_000_000 {
+            return L("The disk is fine and free space is growing.", "Ổ đang ổn, dung lượng trống đang tăng.")
+        }
+        return L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
     }
 
     /// Every cleanable item in Details › All items (the sidebar count).

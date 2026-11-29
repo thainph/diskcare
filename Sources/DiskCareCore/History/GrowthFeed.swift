@@ -198,6 +198,11 @@ public struct GrowthFeed: Sendable, Codable, Equatable {
     /// Set by `GrowthFeedBuilder`; defaults to true for feeds built by hand.
     public var freeSpaceCoversBaseline: Bool = true
 
+    /// Categories whose history starts after the window's baseline: category → first measurement compared.
+    /// Space they gained or freed before that date shows up as a reconciliation gap (or unknown source),
+    /// e.g. caches cleaned the day before the first cache scan. Set by `GrowthFeedBuilder`.
+    public var shortHistory: [GrowthCategory: Date] = [:]
+
     /// `freeSpaceDrop − (grownBytes − shrunkBytes + unexplainedBytes)`: negative when the items explain
     /// more than the free space lost (double counting or a baseline mismatch). Zero when it adds up.
     public var reconciliationGap: Int64 { freeSpaceDrop - (grownBytes - shrunkBytes + unexplainedBytes) }

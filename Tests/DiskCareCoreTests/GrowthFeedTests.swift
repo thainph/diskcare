@@ -427,6 +427,111 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
     }
 }
 
+@Suite struct GrowthFeedShrinkTests {
+    @Test func deletedArtifactShrinksToZero() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(at: now - 8 * day, scanned: 40 * GB, [("/w/a/target", .cargoTarget, 30 * GB), ("/w/b/node_modules", .nodeModules, 2 * GB)]), freeBytes: 50 * GB)
+        try store.record(report: scan(at: now - hour, scanned: 13 * GB, [("/w/b/node_modules", .nodeModules, 5 * GB)]), freeBytes: 77 * GB)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.items.map(\.id) == ["artifact:/w/b/node_modules"])
+        #expect(feed.categoryDeltas[.projects] == -27 * GB, "target deleted (-30), node_modules +3, other files unchanged")
+        #expect(feed.shrunkBytes == 30 * GB)
+        #expect(feed.freeSpaceDrop == -27 * GB)
+        #expect(feed.isReconciled)
+    }
+
+    @Test func removedRootIsNotAShrink() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(roots: ["/w", "/x"], at: now - 8 * day, [("/w/a/target", .cargoTarget, 5 * GB), ("/x/old/target", .cargoTarget, 40 * GB)]), freeBytes: 50 * GB)
+        try store.record(report: scan(roots: ["/w"], at: now - hour, [("/w/a/target", .cargoTarget, 6 * GB)]), freeBytes: 49 * GB)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.categoryDeltas[.projects] == 1 * GB, "/x is no longer scanned: its 40 GB did not go away")
+        #expect(feed.shrunkBytes == 0)
+        #expect(feed.isReconciled)
+    }
+
+    @Test func cleanedCacheEntryShrinks() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(caches: caches(at: now - 8 * day, [("homebrew", 6 * GB), ("pnpm", 1 * GB)]))
+        try store.record(caches: caches(at: now - hour, [("pnpm", 2 * GB)]))
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.items.map(\.id) == ["cache:pnpm"])
+        #expect(feed.categoryDeltas[.caches] == -5 * GB)
+        #expect(feed.shrunkBytes == 6 * GB)
+    }
+
+    @Test func removedDockerImageShrinks() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        let image = TrackedObjectSize(id: "image:sha256:a", title: "app:1", path: nil, bytes: 8 * GB)
+        let cache = { (bytes: Int64) in TrackedObjectSize(id: "build-cache", title: "", path: nil, bytes: bytes) }
+        try store.record(objects: [image, cache(1 * GB)], source: .docker, totalBytes: 9 * GB, at: now - 8 * day)
+        try store.record(objects: [cache(2 * GB)], source: .docker, totalBytes: 2 * GB, at: now - hour)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.items.map(\.id) == ["docker:build-cache"])
+        #expect(feed.categoryDeltas[.docker] == -7 * GB)
+        #expect(feed.shrunkBytes == 8 * GB)
+    }
+
+    @Test func folderLeavingTheTopListIsBalancedByTheRemainder() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        let folder = TrackedObjectSize(id: "/u/Movies", title: "Movies", path: "/u/Movies", bytes: 2 * GB)
+        // Same explored total; Movies just fell below the list threshold.
+        try store.record(objects: [folder], source: .home, totalBytes: 30 * GB, at: now - 8 * day)
+        try store.record(objects: [], source: .home, totalBytes: 30 * GB, at: now - hour)
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.categoryDeltas[.otherInHome] == 0)
+    }
+
+    @Test func sourcesWithShorterHistoryAreReported() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        // Caches were cleaned before the first cache scan: free space rose, nothing can show the shrink.
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 5 * GB)]), freeBytes: 50 * GB)
+        try store.record(report: scan(at: now - hour, [("/w/a/target", .cargoTarget, 9 * GB)]), freeBytes: 146 * GB)
+        try store.record(caches: caches(at: now - 2 * day, [("pnpm", 1 * GB)]))
+        try store.record(caches: caches(at: now - hour, [("pnpm", 1 * GB)]))
+
+        let feed = try GrowthFeedBuilder.build(store, now: now)
+        #expect(feed.reconciliationGap == -100 * GB)
+        #expect(Set(feed.shortHistory.keys) == [.caches])
+        #expect(abs((feed.shortHistory[.caches] ?? .distantPast).timeIntervalSince(now - 2 * day)) < 0.01)
+    }
+
+    @Test func noShortHistoryWhenSourcesStartTogether() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        let store = try HistoryStore(path: path)
+        let now = Date()
+        try store.record(report: scan(at: now - 8 * day, [("/w/a/target", .cargoTarget, 5 * GB)]), freeBytes: 50 * GB)
+        try store.record(caches: caches(at: now - 8 * day + 60, [("pnpm", 1 * GB)]))
+        try store.record(report: scan(at: now - hour, [("/w/a/target", .cargoTarget, 9 * GB)]), freeBytes: 46 * GB)
+        try store.record(caches: caches(at: now - hour, [("pnpm", 1 * GB)]))
+        #expect(try GrowthFeedBuilder.build(store, now: now).shortHistory.isEmpty)
+    }
+}
+
 @Suite struct GrowthFeedVisibilityTests {
     private let feed = GrowthFeed(
         days: 7, since: Date(), freeSpaceDrop: 5 * GB,

@@ -402,6 +402,15 @@ private struct ReconciliationStrip: View {
         .accessibilityElement(children: .combine)
     }
 
+    /// Why it may not add up: " Caches measured only since 28 Nov; earlier changes there cannot be attributed."
+    private var shortHistoryNote: String {
+        guard let start = feed.shortHistory.values.max() else { return "" }
+        let names = feed.shortHistory.keys.map(\.title).sorted().joined(separator: ", ")
+        let date = start.formatted(.dateTime.day().month(.abbreviated))
+        return L(" \(names) measured only since \(date); earlier changes there cannot be attributed.",
+                 " \(names) mới được đo từ \(date); thay đổi trước đó chưa quy được nguồn.")
+    }
+
     /// `drop = grown − shrunk + unknown` when it adds up; otherwise what is missing or how far off it is.
     private var balance: String {
         let drop = feed.freeSpaceDrop, grown = feed.grownBytes, shrunk = feed.shrunkBytes, unknown = feed.unexplainedBytes
@@ -415,8 +424,9 @@ private struct ReconciliationStrip: View {
             let gap = ByteFormat.string(abs(feed.reconciliationGap))
             let change = drop >= 0 ? L("fell \(ByteFormat.string(drop))", "giảm \(ByteFormat.string(drop))")
                                    : L("grew \(ByteFormat.string(-drop))", "tăng \(ByteFormat.string(-drop))")
-            return L("Doesn't add up: free space \(change) but items changed \(signedBytes(grown))\(shrank); \(gap) apart.",
-                     "Chưa khớp: trống \(change) nhưng các mục thay đổi \(signedBytes(grown))\(shrank); lệch \(gap).")
+            let text = L("Doesn't add up: free space \(change) but items changed \(signedBytes(grown))\(shrank); \(gap) apart.",
+                         "Chưa khớp: trống \(change) nhưng các mục thay đổi \(signedBytes(grown))\(shrank); lệch \(gap).")
+            return text + shortHistoryNote
         }
         if drop <= 0 {
             return L("Reconciled: free space grew \(ByteFormat.string(-drop)); items grew \(signedBytes(grown))\(shrank).",

@@ -11,7 +11,8 @@ import Foundation
 ///
 /// The free-space drop is measured between the same two moments as the project scans (the free space
 /// nearest the baseline scan, and the latest sample), so items and drop cover one window. Other sources'
-/// baselines may sit a little apart from it. Artifacts in roots the baseline scan did not cover are left
+/// baselines may sit a little apart from it; a source whose history starts later than the window is listed
+/// in `GrowthFeed.shortHistory`, since its changes before that date cannot be attributed. Artifacts in roots the baseline scan did not cover are left
 /// out: they were not measured then, so their size is not growth. Live watcher alerts after the latest
 /// scan update (or add) their artifact's row, so a spike is listed even before the next scan.
 ///
@@ -41,7 +42,7 @@ public enum GrowthFeedBuilder {
         let period = Double(days) * 86_400
         let window = Window(since: since, now: now, period: period)
 
-        var baselines: [Date] = []
+        var baselines: [GrowthCategory: Date] = [:]
         let artifacts = try artifactRows(store, window: window, satisfiedChecks: satisfiedChecks)
         let alerts = try store.recentAlerts(since: since).filter { $0.measurement.measuredAt <= now }
         var rows = applyAlerts(alerts, to: artifacts, satisfiedChecks: satisfiedChecks)
@@ -61,7 +62,7 @@ public enum GrowthFeedBuilder {
         }
         // The project scans set the window; without them, the oldest baseline of the other sources.
         let free = try freeSpace(
-            store, window: window, baseline: artifacts.baseline?.scannedAt ?? baselines.min(), baselineFree: artifacts.baseline?.freeBytes
+            store, window: window, baseline: artifacts.baseline?.scannedAt ?? baselines.values.min(), baselineFree: artifacts.baseline?.freeBytes
         )
         let explained = categoryDeltas.values.reduce(0, +)
         var feed = GrowthFeed(
@@ -69,6 +70,9 @@ public enum GrowthFeedBuilder {
             unexplainedBytes: free.drop - explained
         )
         feed.freeSpaceCoversBaseline = free.coversBaseline
+        if let start = artifacts.baseline?.scannedAt ?? baselines.values.min() {
+            feed.shortHistory = baselines.filter { $0.value > start.addingTimeInterval(baselineSampleTolerance) }
+        }
         return feed
     }
 
@@ -295,9 +299,10 @@ public enum GrowthFeedBuilder {
 
     /// One row per cache entry. The app-data entry is left to its per-app rows unless those have no history yet.
     static func cacheRows(
-        _ store: HistoryStore, window: Window, report: CacheReport?, includeAppData: Bool, baselines: inout [Date]
+        _ store: HistoryStore, window: Window, report: CacheReport?, includeAppData: Bool, baselines: inout [GrowthCategory: Date]
     ) throws -> [Row] {
         let scans = try store.cacheScans()
+        if let first = scans.first { baselines[.caches] = first.date }
         guard let result = try compare(dates: scans.map(\.date), window: window, load: { index in
             var sizes: [String: Int64] = [:]
             for (id, bytes) in try store.cacheSizes(scanID: scans[index].id) where includeAppData || id != HistoryStore.appDataEntryID {
@@ -305,7 +310,7 @@ public enum GrowthFeedBuilder {
             }
             return sizes
         }) else { return [] }
-        baselines.append(scans[result.baseline].date)
+        baselines[.caches] = scans[result.baseline].date
         return result.comparisons.map { comparison in
             let entryID = String(comparison.id.dropFirst("cache:".count))
             let entry = report?.entry(id: entryID)
@@ -322,9 +327,15 @@ public enum GrowthFeedBuilder {
     /// - Returns: nil without two measurements to compare.
     static func objectRows(
         _ store: HistoryStore, source: TrackedObjectSource, window: Window, satisfiedChecks: Set<String> = [],
-        baselines: inout [Date]
+        baselines: inout [GrowthCategory: Date]
     ) throws -> [Row]? {
         let scans = try store.objectScans(source)
+        let category: GrowthCategory = switch source {
+        case .docker: .docker
+        case .home: .otherInHome
+        case .appData: .appData
+        }
+        if let first = scans.first { baselines[category] = first.date }
         let prefix = source.rawValue + ":", otherID = "other:" + source.rawValue
         var objects: [String: TrackedObjectSize] = [:]
         guard let result = try compare(dates: scans.map(\.date), window: window, requiresBoth: [otherID], load: { index in
@@ -336,7 +347,7 @@ public enum GrowthFeedBuilder {
             sizes[otherID] = scans[index].totalBytes - sizes.values.reduce(0, +)
             return sizes
         }) else { return nil }
-        baselines.append(scans[result.baseline].date)
+        baselines[category] = scans[result.baseline].date
         // Titles and paths as of the latest measurement.
         for object in try store.objectSizes(scanID: scans[result.latest].id) {
             objects[prefix + object.id] = object
