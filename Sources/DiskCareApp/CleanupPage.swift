@@ -135,7 +135,7 @@ struct CleanupFilterBar: View {
             }
             TextField(L("Search", "Tìm kiếm"), text: $model.cleanupSearch)
                 .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
+                .frame(minWidth: 120, maxWidth: 200)
         }
     }
 }
@@ -146,7 +146,7 @@ private struct IdleDaysStepper: View {
 
     var body: some View {
         Stepper(value: $settings.idleDays, in: 1...365) {
-            Text(L("Projects idle ≥ \(settings.idleDays) days", "Dự án bỏ ≥ \(settings.idleDays) ngày")).font(.callout)
+            Text(L("Projects idle ≥ \(settings.idleDays) days", "Dự án bỏ ≥ \(settings.idleDays) ngày")).font(.callout).fixedSize()
         }
         .help(L("Only suggest projects without commits, checkouts or edits for this long",
                 "Chỉ gợi ý dự án không có commit, checkout hay chỉnh sửa trong khoảng này"))

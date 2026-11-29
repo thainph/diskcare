@@ -479,7 +479,7 @@ private struct UnexplainedRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Text(bytes > 0 ? signedBytes(bytes) : "0")
+            Text(bytes > 0 ? signedBytes(bytes) : ByteFormat.string(0))
                 .font(.body.weight(.bold)).monospacedDigit()
                 .frame(minWidth: 76, alignment: .trailing)
             Button(L("Find the source", "Tìm nguồn"), action: explain)
