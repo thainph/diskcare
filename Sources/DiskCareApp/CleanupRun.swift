@@ -138,6 +138,7 @@ extension AppModel {
         // Show the cleaned state right away: drop what is gone from the reports, measure free space.
         if !projects.isEmpty, let current = report {
             report = current.applyingCleanup(projects)
+            growth.didClean(paths: Set(projects.filter { $0.succeeded && $0.candidate.action != .pruneWorktrees }.map(\.candidate.path)))
             if let report { growth.startWatching(report, excludedPaths: scanScope?.excludedPaths ?? settings.scanScope().excludedPaths) }
         }
         refreshFreeSpace()

@@ -628,3 +628,31 @@ private func item(_ id: String, delta: Int64, now: Int64? = nil, reason: GrowthF
         #expect(GrowthWatcher.Configuration(sensitivity: .largeOnly).windowGrowthBytes == 20 * GB)
     }
 }
+
+@Suite struct GrowthFeedCleanupTests {
+    private func artifact(_ path: String, delta: Int64) -> GrowthFeedItem {
+        GrowthFeedItem(id: "artifact:" + path, title: path, detail: path, category: .projects, bytesThen: 0, bytesNow: delta,
+                       reason: .new, action: .clean, path: path, kind: .artifact, name: path)
+    }
+
+    @Test func cleanedRowsLeaveAndRepositoryRowsShrink() {
+        let children = [artifact("/w/app/.wt/a/node_modules", delta: 1_500_000_000), artifact("/w/app/.wt/b/node_modules", delta: 900_000_000)]
+        var repository = GrowthFeedItem(id: "repo:/w/app", title: "app", detail: "", category: .projects, bytesThen: 0, bytesNow: 2_400_000_000,
+                                         reason: .worktreesAdded(count: 2), action: .worktrees, path: "/w/app", kind: .repository, name: "app")
+        repository.repository = RepositoryGrowth(mainPath: "/w/app", worktreesThen: 0, worktreesNow: 2, children: children)
+        let other = artifact("/w/other/target", delta: 3_000_000_000)
+        let feed = GrowthFeed(days: 7, since: Date(), freeSpaceDrop: 5_400_000_000, items: [repository, other],
+                              categoryDeltas: [.projects: 5_400_000_000], unexplainedBytes: 0)
+        #expect(repository.isAbnormal(at: .balanced))
+
+        let afterOne = feed.removing(paths: ["/w/app/.wt/a"])
+        let shrunk = afterOne.items.first { $0.id == "repo:/w/app" }
+        #expect(shrunk?.delta == 900_000_000 && shrunk?.repository?.children.count == 1)
+        #expect(shrunk?.isAbnormal(at: .balanced) == false, "below the new-item size once the big worktree is gone")
+        #expect(afterOne.categoryDeltas == feed.categoryDeltas, "display only")
+
+        let afterAll = feed.removing(paths: ["/w/app/.wt/a/node_modules", "/w/app/.wt/b", "/w/other/target"])
+        #expect(afterAll.items.isEmpty)
+        #expect(feed.removing(paths: []).items.count == 2)
+    }
+}
