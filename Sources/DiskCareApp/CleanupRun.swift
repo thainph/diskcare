@@ -86,7 +86,8 @@ extension AppModel {
         let socketPath = dockerReport?.socketPath
         let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
         // Never while a scan runs: it would replace the report with what it measured before the deletions.
-        guard !isCleaning, !isScanning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
+        guard !isCleaning, !isScanning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty),
+              SupportDirectory.destructiveActionsRefusal() == nil else { return }
         cleanupResult = nil
 
         var items: [String: (title: String, bytes: Int64)] = [:]

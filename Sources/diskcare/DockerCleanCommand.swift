@@ -67,6 +67,7 @@ struct DockerCleanCommand: ParsableCommand {
         if selection.isEmpty {
             throw ValidationError("Choose what to clean: --images, --build-cache, --containers, --volume, --project or --anonymous-volumes.")
         }
+        if apply { try refuseInMeasurementRun() }
     }
 
     func run() throws {
@@ -179,6 +180,10 @@ struct DockerRestoreCommand: ParsableCommand {
 
     @Flag(name: .long, help: "Extract into an existing volume even if it already contains files.")
     var allowNonEmpty = false
+
+    func validate() throws {
+        try refuseInMeasurementRun()
+    }
 
     func run() throws {
         let url = URL(fileURLWithPath: (archive as NSString).expandingTildeInPath)
