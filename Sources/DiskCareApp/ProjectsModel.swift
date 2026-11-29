@@ -53,6 +53,15 @@ extension AppModel {
     /// ⌘A on the Projects page: every worktree that may be picked.
     func selectAllWorktreesOnPage() {
         setWorktrees(projects.allSelectable, selected: true)
+        let builds = Set(visibleBuilds.map(\.path))
+        if !builds.isSubset(of: selectedPlanPaths) { selectedPlanPaths.formUnion(builds) }
+    }
+
+    /// Everything the Projects page offers is ticked (worktrees and build folders).
+    var allProjectsSelected: Bool {
+        !projects.allSelectable.isEmpty || !projects.visibleBuilds.isEmpty
+            ? projects.allSelectable.allSatisfy(worktreeSelection.contains) && projects.visibleBuilds.allSatisfy { selectedPlanPaths.contains($0.path) }
+            : false
     }
 
     /// "Select quickly" menu: exactly these worktrees across the page.

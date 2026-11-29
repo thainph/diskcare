@@ -91,6 +91,9 @@ private struct QuickSelectBar: View {
     var body: some View {
         let idleBuilds = projects.idleBuildPaths
         HStack(spacing: 10) {
+            if !projects.allSelectable.isEmpty || !projects.visibleBuilds.isEmpty {
+                ProjectsSelectAll(model: model)
+            }
             if !projects.allSelectable.isEmpty {
                 Menu {
                     Button(L("All merged worktrees (\(projects.mergedSelectable.count))", "Tất cả worktree đã merge (\(projects.mergedSelectable.count))")) {
@@ -136,6 +139,16 @@ private struct QuickSelectBar: View {
                 .accessibilityHidden(true)
             }
         }
+    }
+}
+
+/// "Select all" (every worktree that may be picked and every build folder) / "Deselect all". Its own view so
+/// only it follows the selection.
+private struct ProjectsSelectAll: View {
+    let model: AppModel
+
+    var body: some View {
+        SelectAllButton(isAll: model.allProjectsSelected, select: { model.selectAllWorktreesOnPage() }, deselect: { model.clearSelection(.projects) })
     }
 }
 
