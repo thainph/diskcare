@@ -317,9 +317,11 @@ public enum WorktreeGit {
     }
 
     /// Runs a git command that changes the repository; returns git's error text on failure, nil on success.
-    /// `timeout` is generous (removing a worktree deletes all its files) but bounded: a git stuck on a hung
-    /// volume or waiting for a lock must not freeze the cleanup.
-    static func runReportingError(_ directory: String, _ arguments: [String], timeout: TimeInterval = 600) -> String? {
+    /// Never stopped on a timeout (an interrupted `git worktree remove` leaves a half-deleted checkout): it runs
+    /// to completion, and only a run longer than `slowAfter` is logged. If DiskCare itself dies meanwhile, the
+    /// next scan re-lists the worktrees: a fully removed one shows as a prunable entry (`prunableEntries`), a
+    /// partly removed one without its `.git` file is refused by `removalProblem` and nothing more is deleted.
+    static func runReportingError(_ directory: String, _ arguments: [String], slowAfter: TimeInterval = 300) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", directory] + arguments
@@ -333,10 +335,9 @@ public enum WorktreeGit {
         } catch {
             return "\(error)"
         }
-        let result = Subprocess.collect(process, pipe: errors, timeout: timeout, maxBytes: 1 << 20)
-        if result.timedOut { return "git did not finish within \(Int(timeout)) s and was stopped" }
-        guard process.terminationStatus != 0 else { return nil }
-        let text = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = Subprocess.waitToCompletion(process, pipe: errors, slowAfter: slowAfter)
+        guard process.terminationReason != .exit || process.terminationStatus != 0 else { return nil }
+        let text = String(decoding: message, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "git exited with status \(process.terminationStatus)" : text
     }
 }
