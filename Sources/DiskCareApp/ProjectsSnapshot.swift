@@ -48,6 +48,8 @@ struct ProjectsSnapshot: Sendable {
     /// Repositories with worktrees, then plain repositories and loose build folders.
     var repositoryCards: [RepositoryCardData] = []
     var buildCards: [BuildCardData] = []
+    /// Visible build folders by kind ("All node_modules (412)"), largest total first: the "Select by kind" menu.
+    var buildKinds: [BuildKindGroup] = []
 
     var linkedByPath: [String: WorktreeInfo] {
         Dictionary(linkedWorktrees.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
@@ -117,7 +119,25 @@ struct ProjectsSnapshot: Sendable {
                 total: bytes
             ))
         }
+        var byKind: [String: BuildKindGroup] = [:]
+        for build in snapshot.visibleBuilds {
+            let name = build.kind?.displayName ?? (build.path as NSString).lastPathComponent
+            byKind[name, default: BuildKindGroup(name: name)].add(build)
+        }
+        snapshot.buildKinds = byKind.values.sorted { $0.bytes != $1.bytes ? $0.bytes > $1.bytes : $0.name < $1.name }
         return snapshot
+    }
+}
+
+struct BuildKindGroup: Identifiable, Sendable {
+    var id: String { name }
+    let name: String
+    var paths: [String] = []
+    var bytes: Int64 = 0
+
+    mutating func add(_ build: CleanupCandidate) {
+        paths.append(build.path)
+        bytes += build.bytes
     }
 }
 

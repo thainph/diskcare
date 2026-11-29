@@ -136,14 +136,12 @@ private struct Sidebar: View {
             // Room for the traffic lights.
             Color.clear.frame(height: 38)
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(LinearGradient(colors: [Color(nsColor: NSColor(hex: 0x6D5DFC)), Color(nsColor: NSColor(hex: 0x22D3EE))],
-                                             startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .shadow(color: Color(nsColor: NSColor(hex: 0x6D5DFC, alpha: 0.55)), radius: 9)
-                    Image(systemName: "cylinder.split.1x2").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                }
-                .frame(width: 32, height: 32)
+                // The app icon (AppIcon.icns in the bundle).
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 36, height: 36)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("DiskCare").font(Theme.font(14, .bold))
                     Text(L("Disk care for developers", "Chăm sóc ổ đĩa cho lập trình viên")).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)

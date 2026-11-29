@@ -118,6 +118,21 @@ private struct QuickSelectBar: View {
                 .buttonStyle(ThemeButtonStyle(kind: .secondary))
                 .fixedSize()
             }
+            if !projects.buildKinds.isEmpty {
+                Menu {
+                    ForEach(projects.buildKinds) { group in
+                        Button(L("All \(group.name) (\(group.paths.count) · \(ByteFormat.string(group.bytes)))",
+                                 "Tất cả \(group.name) (\(group.paths.count) · \(ByteFormat.string(group.bytes)))")) {
+                            model.selectedPlanPaths.formUnion(group.paths)
+                        }
+                    }
+                } label: {
+                    Label(L("Select by kind", "Chọn theo loại"), systemImage: "square.stack.3d.up")
+                }
+                .menuStyle(.button)
+                .buttonStyle(ThemeButtonStyle(kind: .secondary))
+                .fixedSize()
+            }
             if !idleBuilds.isEmpty {
                 Button(L("Select stale build folders (\(idleBuilds.count))", "Chọn thư mục build cũ (\(idleBuilds.count))")) {
                     model.selectedPlanPaths.formUnion(idleBuilds)
@@ -206,7 +221,8 @@ private struct BuildCardHeader: View {
         CardHeaderRow(
             model: model, key: card.id, isExpanded: isExpanded, name: card.name, chips: card.chips, detail: card.detail, total: card.total,
             growth: card.base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
-            selectTitle: card.idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ"), leading: { EmptyView() }
+            selectTitle: card.idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ"),
+            leading: { BuildCardCheckbox(model: model, card: card) }
         ) {
             model.selectedPlanPaths.formUnion(card.idle)
             model.expandedRepositories.insert(card.id)
@@ -349,6 +365,21 @@ private struct RepositoryCheckbox: View {
         } else {
             Color.clear.frame(width: 15, height: 15)
         }
+    }
+}
+
+/// The build card's checkbox: every build folder of the card (the "Outside repositories" one too).
+private struct BuildCardCheckbox: View {
+    let model: AppModel
+    let card: BuildCardData
+
+    var body: some View {
+        let paths = card.rows.map(\.id)
+        let selected = paths.count(where: model.selectedPlanPaths.contains)
+        TriStateCheckbox(selected: selected, of: paths.count, label: L("Select every build folder of \(card.name)", "Chọn mọi thư mục build của \(card.name)")) {
+            if selected == paths.count { model.selectedPlanPaths.subtract(paths) } else { model.selectedPlanPaths.formUnion(paths) }
+        }
+        .disabled(model.isCleaning || paths.isEmpty)
     }
 }
 
