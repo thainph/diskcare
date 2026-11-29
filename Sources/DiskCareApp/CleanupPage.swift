@@ -2,55 +2,36 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
-/// Everything DiskCare can clean in one list, grouped by how safe it is: safe caches (preselected
-/// by "Clean safely"), things that need a re-download or rebuild (picked by hand), and data that
-/// is only reported. One floating bar and one review sheet clean projects and caches together.
+/// Details › All items: everything DiskCare can clean in one list, grouped by how safe it is: safe
+/// caches (preselected by "Clean safely"), things that need a re-download or rebuild (picked by hand),
+/// and data that is only reported. One floating bar and one review sheet clean everything together.
+/// The filter bar lives in the Details header (`CleanupFilterBar`).
 struct CleanupPage: View {
     @Bindable var model: AppModel
-    @State private var search = ""
+
+    private var search: String { model.cleanupSearch }
 
     var body: some View {
-        VStack(spacing: 0) {
-            PinnedHeader { header }
-            ZStack(alignment: .bottom) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if let message = model.lastCleanupMessage {
-                            StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
-                        }
-                        if let status = model.scanStatus {
-                            Card { ScanStatusView(status: status) }
-                        }
-                        content
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let message = model.lastCleanupMessage {
+                        StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
                     }
-                    .padding(Metrics.pagePadding)
-                    .padding(.bottom, 96)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let status = model.scanStatus {
+                        Card { ScanStatusView(status: status) }
+                    }
+                    content
                 }
-                if model.cleanupFilter != .docker {
-                    SelectionBar(model: model)
-                        .padding(.horizontal, Metrics.pagePadding)
-                        .padding(.bottom, 18)
-                }
+                .padding(Metrics.pagePadding)
+                .padding(.bottom, 96)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Picker(L("Show", "Hiển thị"), selection: $model.cleanupFilter) {
-                ForEach(CleanupFilter.allCases) { Text($0.title).tag($0) }
+            if model.cleanupFilter != .docker {
+                SelectionBar(model: model)
+                    .padding(.horizontal, Metrics.pagePadding)
+                    .padding(.bottom, 18)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            Spacer()
-            if model.cleanupFilter == .all || model.cleanupFilter == .projects {
-                IdleDaysStepper(settings: model.settings)
-            }
-            TextField(L("Search", "Tìm kiếm"), text: $search)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 200)
         }
     }
 
@@ -95,18 +76,24 @@ struct CleanupPage: View {
     private func entries(in tier: SafetyTier) -> [CacheEntry] {
         (model.caches.report?.entries ?? [])
             .filter { $0.bytes > 0 && $0.tier == tier }
+            .filter { !model.growingOnly || growingIDs.contains("cache:\($0.id)") }
             .filter { search.isEmpty || matches($0.title) || $0.paths.contains(where: matches) || $0.items.contains { matches($0.name) } }
     }
 
+    /// Feed ids of everything that grew over the growth period.
+    private var growingIDs: Set<String> { Set(model.growth.feed?.items.map(\.id) ?? []) }
+
     private var projectGroups: [PlanGroup] {
         let workspaces = Dictionary((model.report?.workspaces ?? []).map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        let grouped = Dictionary(grouping: model.plan) { candidate in
+        let growing = growingIDs
+        let plan = model.growingOnly ? model.plan.filter { growing.contains("artifact:\($0.path)") } : model.plan
+        let grouped = Dictionary(grouping: plan) { candidate in
             candidate.workspacePath ?? (candidate.path as NSString).deletingLastPathComponent
         }
         return grouped.map { key, items in
             PlanGroup(key: key, workspace: workspaces[key], items: items.sorted { $0.bytes > $1.bytes })
         }
-        .filter { search.isEmpty || matches($0.key) }
+        .filter { search.isEmpty || matches($0.key) || $0.items.contains { matches($0.path) } }
         .sorted { $0.bytes > $1.bytes }
     }
 
@@ -123,6 +110,33 @@ extension CacheEntry {
         if safety == .safe && isCleanable { return .safe }
         if items.contains(where: \.isCleanable) || isCleanable { return safety == .safe ? .safe : .rebuild }
         return .reportOnly
+    }
+}
+
+/// Details header for All items: part shown, growing-only filter, idle days and search.
+struct CleanupFilterBar: View {
+    @Bindable var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Picker(L("Show", "Hiển thị"), selection: $model.cleanupFilter) {
+                ForEach(CleanupFilter.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            Toggle(L("Growing only", "Chỉ mục đang tăng"), isOn: $model.growingOnly)
+                .toggleStyle(.checkbox)
+                .disabled(model.growth.feed == nil || model.cleanupFilter == .docker)
+                .help(L("Only items that grew over the last \(model.growth.days) days", "Chỉ các mục tăng trong \(model.growth.days) ngày qua"))
+            Spacer()
+            if model.cleanupFilter == .all || model.cleanupFilter == .projects {
+                IdleDaysStepper(settings: model.settings)
+            }
+            TextField(L("Search", "Tìm kiếm"), text: $model.cleanupSearch)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 200)
+        }
     }
 }
 
@@ -467,7 +481,7 @@ private struct SelectionBar: View {
 extension AppModel {
     /// Anything selected that "Clean safely" would not pick: a project, or a cache that is not safe.
     var selectionNeedsRebuild: Bool {
-        if !selectedPlan.isEmpty { return true }
+        if !selectedPlan.isEmpty || selectedDockerImages { return true }
         let safe = Set(caches.report?.allSafeIDs ?? [])
         return caches.selectedTargets.contains { !safe.contains($0.id) }
     }
@@ -482,6 +496,8 @@ struct ReviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var projects: [CleanupCandidate] = []
     @State private var targets: [CacheCleanTarget] = []
+    @State private var docker = DockerCleanupSelection()
+    @State private var dockerLines: [(title: String, detail: String, bytes: Int64, safe: Bool)] = []
     @State private var acknowledged = false
     @State private var loaded = false
 
@@ -493,8 +509,8 @@ struct ReviewSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(L("Clean \(ByteFormat.string(totalBytes))?", "Dọn \(ByteFormat.string(totalBytes))?"))
                     .font(.title2.weight(.bold))
-                Text(L("\(projects.count + targets.count) items. Every deletion is written to the audit log.",
-                       "\(projects.count + targets.count) mục. Mọi lần xoá đều được ghi vào nhật ký."))
+                Text(L("\(itemCount) items. Every deletion is written to the audit log.",
+                       "\(itemCount) mục. Mọi lần xoá đều được ghi vào nhật ký."))
                     .font(.callout).foregroundStyle(.secondary)
             }
 
@@ -502,6 +518,10 @@ struct ReviewSheet: View {
                 if !safeTargets.isEmpty {
                     line(.safe, title: L("\(safeTargets.count) caches", "\(safeTargets.count) cache"),
                          detail: names(safeTargets.map(\.title)), bytes: safeTargets.reduce(0) { $0 + $1.bytes })
+                }
+                ForEach(dockerLines.filter(\.safe), id: \.title) { item in
+                    if !safeTargets.isEmpty { Divider() }
+                    line(.safe, title: item.title, detail: item.detail, bytes: item.bytes)
                 }
                 ForEach(rebuildLines, id: \.title) { item in
                     Divider()
@@ -543,12 +563,12 @@ struct ReviewSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .secondaryActionStyle()
                 Button(L("Clean \(ByteFormat.string(totalBytes))", "Dọn \(ByteFormat.string(totalBytes))"), role: .destructive) {
-                    model.cleanReviewed(projects: projects, caches: targets)
+                    model.cleanReviewed(projects: projects, caches: targets, docker: docker)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
                 .primaryActionStyle()
-                .disabled(projects.isEmpty && targets.isEmpty || (needsAcknowledgement && !acknowledged))
+                .disabled(itemCount == 0 || (needsAcknowledgement && !acknowledged))
             }
             .controlSize(.large)
         }
@@ -559,6 +579,18 @@ struct ReviewSheet: View {
             loaded = true
             projects = model.selectedPlan
             targets = model.caches.selectedTargets
+            docker = DockerCleanupSelection(
+                images: model.selectedDockerImages, buildCache: model.selectedDockerBuildCache,
+                containers: model.selectedDockerImages, anonymousVolumes: model.selectedDockerImages
+            )
+            if model.selectedDockerBuildCache {
+                dockerLines.append((L("Docker build cache", "Docker build cache"), L("re-created on the next build", "tạo lại ở lần build sau"),
+                                    model.dockerBuildCacheBytes, true))
+            }
+            if model.selectedDockerImages {
+                dockerLines.append((L("Unused Docker images & stopped containers", "Image Docker không dùng & container đã dừng"),
+                                    L("pulled or recreated when needed", "tải hoặc tạo lại khi cần"), model.dockerImagesBytes, false))
+            }
         }
     }
 
@@ -578,8 +610,11 @@ struct ReviewSheet: View {
 
     private var safeTargets: [CacheCleanTarget] { targets.filter { safeIDs.contains($0.id) } }
 
+    private var itemCount: Int { projects.count + targets.count + dockerLines.count }
+
     private var rebuildLines: [(title: String, detail: String, bytes: Int64)] {
-        targets.filter { !safeIDs.contains($0.id) }.map { ($0.title, $0.kind == .entry ? L("whole cache", "toàn bộ cache") : "", $0.bytes) }
+        dockerLines.filter { !$0.safe }.map { ($0.title, $0.detail, $0.bytes) }
+            + targets.filter { !safeIDs.contains($0.id) }.map { ($0.title, $0.kind == .entry ? L("whole cache", "toàn bộ cache") : "", $0.bytes) }
             + projects.map { candidate in
                 let name = URL(fileURLWithPath: candidate.workspacePath ?? candidate.path).lastPathComponent
                 return ("\(name): \(candidate.kind?.displayName ?? URL(fileURLWithPath: candidate.path).lastPathComponent)",
@@ -588,7 +623,7 @@ struct ReviewSheet: View {
     }
 
     private var totalBytes: Int64 {
-        projects.reduce(0) { $0 + $1.bytes } + targets.reduce(0) { $0 + $1.bytes }
+        projects.reduce(0) { $0 + $1.bytes } + targets.reduce(0) { $0 + $1.bytes } + dockerLines.reduce(0) { $0 + $1.bytes }
     }
 
     private var needsAcknowledgement: Bool {

@@ -46,9 +46,12 @@ private struct MenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Label(model.menuTitle, systemImage: model.isLowOnSpace ? "externaldrive.badge.exclamationmark" : "internaldrive")
+        // Warning variant when space is low or abnormal growth is waiting to be looked at.
+        let abnormal = model.growth.abnormalCount(at: model.settings.growthSensitivity)
+        Label(model.menuTitle, systemImage: model.isLowOnSpace || abnormal > 0 ? "externaldrive.badge.exclamationmark" : "internaldrive")
             .labelStyle(.titleAndIcon)
             .accessibilityLabel(model.freeBytes.map { L("DiskCare, \(ByteFormat.string($0)) free", "DiskCare, còn trống \(ByteFormat.string($0))") } ?? "DiskCare")
+            .accessibilityValue(abnormal > 0 ? L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường") : "")
             .task {
                 model.startOnce()
                 if !model.settings.hasCompletedWelcome {

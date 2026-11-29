@@ -27,17 +27,37 @@ enum SnapshotDebug {
         }
         openMain()
         try? await Task.sleep(for: .seconds(1))
-        for section in MainSection.allCases {
-            model.selectedSection = section
-            try? await Task.sleep(for: .seconds(3))
-            save(window: NSApp.windows.first { $0.identifier?.rawValue.contains(MainWindow.windowID) == true },
-                 to: "\(directory)/\(section.rawValue).png")
+        let window = { NSApp.windows.first { $0.identifier?.rawValue.contains(MainWindow.windowID) == true } }
+        model.selectedSection = .overview
+        try? await Task.sleep(for: .seconds(3))
+        save(window: window(), to: "\(directory)/overview.png")
+        // Overview scrolled to the bottom: the "Clean up" card.
+        if let scroll = window()?.contentView.flatMap(largestScrollView) {
+            scroll.documentView?.scroll(NSPoint(x: 0, y: scroll.documentView?.isFlipped == true ? (scroll.documentView?.bounds.height ?? 0) : 0))
+            try? await Task.sleep(for: .seconds(1))
+            save(window: window(), to: "\(directory)/overview-bottom.png")
         }
+        model.selectedSection = .details
+        for tab in DetailsTab.allCases {
+            model.detailsTab = tab
+            try? await Task.sleep(for: .seconds(3))
+            save(window: window(), to: "\(directory)/details-\(tab.rawValue).png")
+        }
+        let settings = NSHostingView(rootView: SettingsView(settings: model.settings, onChange: {}))
+        settings.frame = NSRect(origin: .zero, size: settings.fittingSize)
+        settings.layoutSubtreeIfNeeded()
+        save(view: settings, to: "\(directory)/settings.png")
         // The popover, hosted offscreen at its real width.
         let host = NSHostingView(rootView: MenuContent(model: model))
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
         host.layoutSubtreeIfNeeded()
         save(view: host, to: "\(directory)/popover.png")
+    }
+
+    @MainActor
+    private static func largestScrollView(in view: NSView) -> NSScrollView? {
+        let all = ([view as? NSScrollView].compactMap { $0 } + view.subviews.compactMap(largestScrollView))
+        return all.max { $0.frame.height < $1.frame.height }
     }
 
     @MainActor

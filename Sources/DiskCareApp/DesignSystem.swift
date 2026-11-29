@@ -44,8 +44,6 @@ enum SpaceSource: String, CaseIterable, Identifiable {
         }
     }
 
-    var section: MainSection { .cleanup }
-
     var filter: CleanupFilter {
         switch self {
         case .projects: .projects
@@ -206,10 +204,18 @@ enum SafetyTier: Int, CaseIterable, Identifiable {
 
 /// Disk state in words and color (color never alone).
 struct StatusPill: View {
-    let level: SpaceLevel
+    let status: DiskStatus
+
+    init(status: DiskStatus) {
+        self.status = status
+    }
+
+    init(level: SpaceLevel) {
+        status = DiskStatus(level: level)
+    }
 
     var body: some View {
-        Text(title)
+        Text(status.title)
             .font(.callout.weight(.semibold))
             .padding(.horizontal, 10)
             .padding(.vertical, 3)
@@ -217,21 +223,7 @@ struct StatusPill: View {
             .background(color.opacity(0.15), in: Capsule())
     }
 
-    private var title: String {
-        switch level {
-        case .ok: L("Healthy", "Ổn định")
-        case .low: L("Low on space", "Sắp đầy")
-        case .critical: L("Critically low", "Gần hết chỗ")
-        }
-    }
-
-    var color: Color {
-        switch level {
-        case .ok: .green
-        case .low: .orange
-        case .critical: .red
-        }
-    }
+    var color: Color { status.color }
 }
 
 /// Ring showing the free share of the disk.
