@@ -81,7 +81,8 @@ public struct GrowthFeedItem: Identifiable, Sendable, Codable, Equatable {
     }
 
     /// Stable across scans: "artifact:<path>", "cache:<entry id>", "docker:image:<id>", "docker:build-cache",
-    /// "docker:volume:<name>", "app-data:<name>", "home:<path>", "system:<name>".
+    /// "docker:volume:<name>", "app-data:<name>", "home:<path>", "system:<name>", and "other:<source>"
+    /// ("other:projects", "other:docker", "other:app-data", "other:home") for the rest of a source's total.
     public let id: String
     public let title: String
     /// Path or short description shown under the title.
@@ -148,6 +149,12 @@ public struct GrowthFeed: Sendable, Codable, Equatable {
         self.categoryDeltas = categoryDeltas
         self.unexplainedBytes = max(0, unexplainedBytes)
     }
+
+    /// Growth of every listed item.
+    public var grownBytes: Int64 { items.reduce(0) { $0 + $1.delta } }
+    /// Space given back by items that shrank (not listed): `grownBytes − shrunkBytes + unexplainedBytes`
+    /// equals `freeSpaceDrop` unless the items explain more than the drop.
+    public var shrunkBytes: Int64 { grownBytes - categoryDeltas.values.reduce(0, +) }
 
     public static func empty(days: Int, since: Date) -> GrowthFeed {
         GrowthFeed(days: days, since: since, freeSpaceDrop: 0, items: [], categoryDeltas: [:], unexplainedBytes: 0)

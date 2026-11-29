@@ -66,7 +66,7 @@ public final class HistoryStore: @unchecked Sendable {
     public let minimumStoredBytes: Int64
     public let path: String
 
-    private let database: SQLiteDatabase
+    let database: SQLiteDatabase
     private let lock = NSLock()
 
     public init(path: String = HistoryStore.defaultPath, minimumStoredBytes: Int64 = 1_000_000) throws {
@@ -153,9 +153,45 @@ public final class HistoryStore: @unchecked Sendable {
             PRIMARY KEY (scan_id, entry_id)
         ) WITHOUT ROWID;
         """,
+        // v3: per-object sizes for the growth feed (Docker objects, home folders, apps in Application Support),
+        // live watcher alerts (survive restarts) and "Ignore" acknowledgements.
+        """
+        CREATE TABLE object_scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT NOT NULL,
+            time REAL NOT NULL,
+            total_bytes INTEGER NOT NULL
+        );
+        CREATE INDEX object_scans_source_time ON object_scans(source, time);
+        CREATE TABLE object_sizes (
+            scan_id INTEGER NOT NULL REFERENCES object_scans(id) ON DELETE CASCADE,
+            object_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            path TEXT,
+            bytes INTEGER NOT NULL,
+            PRIMARY KEY (scan_id, object_id)
+        ) WITHOUT ROWID;
+        CREATE TABLE growth_alerts (
+            time REAL NOT NULL,
+            path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            bytes INTEGER NOT NULL,
+            previous_bytes INTEGER NOT NULL,
+            baseline_bytes INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            reason_bytes INTEGER NOT NULL,
+            window_seconds REAL
+        );
+        CREATE INDEX growth_alerts_time ON growth_alerts(time);
+        CREATE TABLE growth_ack (
+            id TEXT PRIMARY KEY,
+            bytes INTEGER NOT NULL,
+            at REAL NOT NULL
+        );
+        """,
     ]
 
-    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
         return try body()
@@ -226,6 +262,12 @@ public final class HistoryStore: @unchecked Sendable {
                     "INSERT OR REPLACE INTO cache_sizes (scan_id, entry_id, bytes) VALUES (?, ?, ?)",
                     report.entries.map { [.int(id), .text($0.id), .int($0.bytes)] }
                 )
+                if let appData = report.entry(id: Self.appDataEntryID) {
+                    try insertObjects(
+                        source: .appData, at: report.scannedAt, totalBytes: appData.bytes,
+                        appData.items.map { TrackedObjectSize(id: $0.name, title: $0.name, path: $0.path, bytes: $0.bytes) }
+                    )
+                }
                 return id
             }
         }
@@ -392,6 +434,17 @@ public final class HistoryStore: @unchecked Sendable {
         let downsample = now.addingTimeInterval(-Double(fullResolutionDays) * 86_400).timeIntervalSince1970
         try locked {
             try database.transaction {
+                try database.run("DELETE FROM object_scans WHERE time < ?", [.double(expiry)])
+                try database.run("""
+                DELETE FROM object_scans WHERE time < ?1 AND id NOT IN (
+                    SELECT id FROM (
+                        SELECT id, ROW_NUMBER() OVER (
+                            PARTITION BY source, date(time, 'unixepoch', 'localtime') ORDER BY time DESC, id DESC
+                        ) AS rank FROM object_scans WHERE time < ?1
+                    ) WHERE rank = 1
+                )
+                """, [.double(downsample)])
+                try database.run("DELETE FROM growth_alerts WHERE time < ?", [.double(expiry)])
                 for table in ["scans", "cache_scans"] {
                     try database.run("DELETE FROM \(table) WHERE time < ?", [.double(expiry)])
                     try database.run("""

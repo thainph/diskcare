@@ -68,7 +68,7 @@ private func userVersion(_ path: String) throws -> Int64 {
 
         let store = try HistoryStore(path: path)
         #expect(try userVersion(path) == HistoryStore.schemaVersion)
-        #expect(HistoryStore.schemaVersion == 2)
+        #expect(HistoryStore.schemaVersion == 3)
 
         let scans = try store.scans()
         #expect(scans.count == 1)
@@ -86,7 +86,51 @@ private func userVersion(_ path: String) throws -> Int64 {
         // Reopening a current database is a no-op.
         _ = try HistoryStore(path: path)
         #expect(try store.scans().count == 1)
+        #expect(try userVersion(path) == HistoryStore.schemaVersion)
+    }
+
+    /// Schema version 2 additions (free samples, cache sizes), frozen here on purpose.
+    private static let version2Additions = """
+    CREATE TABLE free_samples (time REAL NOT NULL, available_bytes INTEGER NOT NULL, important_bytes INTEGER, volume_used_bytes INTEGER);
+    CREATE INDEX free_samples_time ON free_samples(time);
+    CREATE TABLE cache_scans (id INTEGER PRIMARY KEY AUTOINCREMENT, time REAL NOT NULL);
+    CREATE INDEX cache_scans_time ON cache_scans(time);
+    CREATE TABLE cache_sizes (
+        scan_id INTEGER NOT NULL REFERENCES cache_scans(id) ON DELETE CASCADE,
+        entry_id TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (scan_id, entry_id)
+    ) WITHOUT ROWID;
+    PRAGMA user_version = 2;
+    """
+
+    @Test func migratesVersion2DatabaseAddingGrowthTables() throws {
+        let path = temporaryDatabase()
+        defer { removeDatabase(path) }
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let now = Date()
+        do {
+            let old = try SQLiteDatabase(path: path)
+            try old.execute(Self.version1Schema)
+            try old.execute(Self.version2Additions)
+            try old.run("INSERT INTO cache_scans (time) VALUES (?)", [.double((now - hour).timeIntervalSince1970)])
+            try old.run("INSERT INTO cache_sizes (scan_id, entry_id, bytes) VALUES (1, 'homebrew', ?)", [.int(2 * GB)])
+            try old.run("INSERT INTO free_samples (time, available_bytes) VALUES (?, ?)", [.double((now - hour).timeIntervalSince1970), .int(50 * GB)])
+        }
         #expect(try userVersion(path) == 2)
+
+        let store = try HistoryStore(path: path)
+        #expect(try userVersion(path) == 3)
+        #expect(try store.cacheSizes(scanID: 1) == ["homebrew": 2 * GB])
+        #expect(try store.freeSamples().count == 1)
+
+        // New v3 tables work.
+        try store.acknowledge(id: "cache:homebrew", bytes: 2 * GB, at: now)
+        #expect(try store.acknowledgements() == ["cache:homebrew": 2 * GB])
+        try store.record(objects: [TrackedObjectSize(id: "build-cache", title: "Docker build cache", path: nil, bytes: GB)],
+                         source: .docker, totalBytes: 3 * GB, at: now)
+        let scan = try #require(try store.objectScans(.docker).first)
+        #expect(scan.totalBytes == 3 * GB)
+        #expect(try store.objectSizes(scanID: scan.id).map(\.id) == ["build-cache"])
+        #expect(try store.recentAlerts(since: now - hour).isEmpty)
     }
 
     @Test func newerSchemaIsLeftAlone() throws {
