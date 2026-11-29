@@ -24,13 +24,14 @@ enum MainSection: String, CaseIterable, Identifiable {
 
 /// Tabs of the Details section.
 enum DetailsTab: String, CaseIterable, Identifiable {
-    case all, history, rest, prevention
+    case all, worktrees, history, rest, prevention
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .all: L("All items", "Tất cả mục")
+        case .worktrees: L("Worktrees", "Worktree")
         case .history: L("History", "Lịch sử")
         case .rest: L("The rest", "Phần còn lại")
         case .prevention: L("Prevention", "Phòng ngừa")

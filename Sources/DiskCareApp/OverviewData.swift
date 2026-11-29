@@ -29,12 +29,14 @@ struct SpaceSegment: Identifiable {
     var help: String {
         switch kind {
         case .applications: L("/Applications and Homebrew", "/Applications và Homebrew")
-        case .projects: L("Everything inside your scan folders", "Toàn bộ thư mục dự án được quét")
+        case .projects: L("Git repositories, worktrees and build folders anywhere in your home folder",
+                          "Kho git, worktree và thư mục build ở bất kỳ đâu trong thư mục nhà")
         case .appData: L("~/Library/Application Support: chats, models, app projects. Report only.",
                          "~/Library/Application Support: tin nhắn, mô hình, dự án của ứng dụng. Chỉ xem.")
         case .caches: L("Package manager, browser and Xcode caches", "Cache của trình quản lý gói, trình duyệt và Xcode")
         case .docker: L("Images, containers, volumes and build cache", "Image, container, volume và build cache")
-        case .otherInHome: L("Home folder outside projects and caches", "Thư mục nhà ngoài dự án và cache")
+        case .otherInHome: L("Everything else in your home folder: downloads, documents, tools, ~/Library outside caches",
+                             "Phần còn lại của thư mục nhà: tải về, tài liệu, công cụ, ~/Library ngoài cache")
         case .system: L("macOS, other volumes, snapshots and anything not measured yet",
                         "macOS, các volume khác, snapshot và phần chưa đo")
         case .free: L("Free space right now", "Dung lượng đang trống")
@@ -136,7 +138,8 @@ extension GrowthFeedItem {
         let name = name ?? title
         switch kind {
         case .artifact, .cache, .dockerImage, .app, .homeFolder: return name
-        case .otherProjectFiles: return L("Other files in project folders", "File khác trong thư mục dự án")
+        case .otherProjectFiles: return L("Other files in projects (not build folders)", "File khác trong dự án (không phải thư mục build)")
+        case .otherScannedFiles: return L("Other files in your home folder", "File khác trong thư mục nhà")
         case .dockerVolume: return L("Volume \(name)", "Volume \(name)")
         case .dockerBuildCache: return L("Docker build cache", "Docker build cache")
         case .dockerContainers: return L("Docker containers", "Container Docker")
@@ -145,6 +148,12 @@ extension GrowthFeedItem {
         case .otherAppData: return L("Other app data", "Dữ liệu ứng dụng khác")
         case .homeFolderRest: return L("Other files in \(name)", "File khác trong \(name)")
         case .otherHome: return L("Elsewhere in your home folder", "Nơi khác trong thư mục nhà")
+        case .repository:
+            guard let growth = repository else { return name }
+            return growth.worktreesAdded > 0
+                ? L("\(name) · +\(growth.worktreesAdded) worktrees", "\(name) · +\(growth.worktreesAdded) worktree")
+                : L("\(name) · \(growth.worktreesNow) worktrees", "\(name) · \(growth.worktreesNow) worktree")
+        case .worktree: return L("New worktree \(name)", "Worktree mới \(name)")
         case nil:
             return isRemainder ? L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác") : title
         }
@@ -157,9 +166,13 @@ extension GrowthFeedItem {
         case .dockerVolume: return L("Docker volume", "Volume Docker")
         case .dockerBuildCache, .dockerContainers, .dockerImages: return "Docker"
         case .otherDocker: return L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
+        case .otherProjectFiles: return L("Source and data in repositories", "Mã nguồn và dữ liệu trong repository")
         case .otherAppData: return L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
         case .otherHome: return L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
         case .cache where path == nil: return L("Cache", "Cache")
+        case .repository:
+            let count = repository?.children.count ?? 0
+            return L("\(path?.abbreviatingHome ?? name ?? "") · \(count) growing items", "\(path?.abbreviatingHome ?? name ?? "") · \(count) mục tăng")
         default: return detail
         }
     }
@@ -175,6 +188,8 @@ extension GrowthFeedItem {
             let minutes = max(1, Int((seconds / 60).rounded()))
             let period = minutes >= 60 ? L("\(minutes / 60)h", "\(minutes / 60) giờ") : L("\(minutes) min", "\(minutes) phút")
             return L("Grew \(ByteFormat.string(bytes)) in \(period)", "Tăng \(ByteFormat.string(bytes)) trong \(period)")
+        case .worktreesAdded(let count):
+            return L("\(count) new worktrees duplicate build folders", "\(count) worktree mới nhân bản thư mục build")
         case nil: return nil
         }
     }
@@ -191,6 +206,7 @@ extension GrowthFeedItem {
         case .reveal: L("Show in Finder", "Mở Finder")
         case .prevent: L("Prevent", "Phòng ngừa")
         case .explain: L("Explain", "Giải thích")
+        case .worktrees: L("Worktrees", "Worktree")
         }
     }
 }
@@ -251,11 +267,13 @@ extension AppModel {
         let explanation = explain.explanation
         var measured: [SpaceSegment] = [
             SpaceSegment(kind: .applications, bytes: explanation?.outsideHome.reduce(0) { $0 + $1.bytes } ?? 0),
-            SpaceSegment(kind: .projects, bytes: report?.stats.bytes ?? 0),
+            SpaceSegment(kind: .projects, bytes: report?.projectBytes ?? 0),
             SpaceSegment(kind: .appData, bytes: appData),
             SpaceSegment(kind: .caches, bytes: max(0, (cacheReport?.totalBytes ?? 0) - appData)),
             SpaceSegment(kind: .docker, bytes: dockerReport.map { $0.available ? $0.totalBytes : 0 } ?? 0),
-            SpaceSegment(kind: .otherInHome, bytes: explanation?.exploredBytes ?? 0),
+            // The project scan reads all of home; what is not in a project is ordinary home content,
+            // as is what the explorer reads outside the scan (~/Library, media folders).
+            SpaceSegment(kind: .otherInHome, bytes: (report.map { $0.stats.bytes - $0.projectBytes } ?? 0) + (explanation?.exploredBytes ?? 0)),
         ].filter { $0.bytes > 0 }
         // Never let measurements overlapping each other overflow the used space.
         var remaining = used
@@ -437,6 +455,7 @@ extension AppModel {
             ))
         }
         rows += projectSuggestions + regenerableCacheSuggestions
+        if let worktrees = staleWorktreeSuggestion { rows.append(worktrees) }
         let ordered = rows.filter { $0.bytes > 0 }.sorted { $0.tier == .safe && $1.tier != .safe || ($0.tier == .safe) == ($1.tier == .safe) && $0.bytes > $1.bytes }
         return Array(ordered.prefix(limit))
     }
@@ -562,6 +581,7 @@ extension AppModel {
         case .reveal: reveal(item)
         case .prevent(let checkID): showPrevention(checkID)
         case .explain: explainTheRest()
+        case .worktrees: showDetails(.worktrees)
         }
     }
 

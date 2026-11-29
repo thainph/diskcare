@@ -6,7 +6,7 @@ struct Explain: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Find what fills the disk outside your projects and known caches (report only).",
         discussion: """
-        Reads the home folder except scan roots, catalogued caches, other apps' sandboxes, iCloud and
+        Reads the home folder except what `diskcare scan` measured, catalogued caches, other apps' sandboxes, iCloud and
         mail. Desktop/Documents/Downloads/Pictures/Movies/Music are only read with Full Disk Access.
         Nothing is ever deleted.
         """
@@ -20,6 +20,9 @@ struct Explain: ParsableCommand {
 
     @Option(name: .long, help: "Rows to show.")
     var top: Int = 15
+
+    @Option(name: .long, help: "Path the project scan excluded (as given to `diskcare scan --exclude`). Repeatable.")
+    var exclude: [String] = []
 
     @Option(name: .long, help: "History database path (for the last scan's roots and size).")
     var database: String = HistoryStore.defaultPath
@@ -41,7 +44,7 @@ struct Explain: ParsableCommand {
         let progress = ScanProgress()
         if !json { FileHandle.standardError.write(Data("Reading the home folder (this can take a minute)…\n".utf8)) }
         let explanation = DiskExplorer.explore(DiskExplorer.Options(
-            scanRoots: roots, cachePaths: caches.entries.flatMap(\.paths), known: known,
+            scanRoots: roots, scanExcluded: HomeScanScope(userExcluded: exclude).excludedPaths, cachePaths: caches.entries.flatMap(\.paths), known: known,
             minimumBytes: try parseSize(minSize), limit: top, priority: .userInitiated, progress: progress
         ))
         if json {
@@ -72,7 +75,7 @@ struct Explain: ParsableCommand {
         if explanation.unexplained.isEmpty { lines.append("  (none above the size limit)") }
         for row in explanation.unexplained {
             var note = row.isRemainder ? "  (other files)" : ""
-            if row.containsProjects { note += "  ← has projects: add it as a scan root" }
+            if row.containsProjects { note += "  ← has projects: stop excluding it from the scan" }
             lines.append("  \(ByteFormat.string(row.bytes).padding(toLength: 10, withPad: " ", startingAt: 0)) \(row.path.abbreviatingHome)\(note)")
         }
         if let snapshots = explanation.localSnapshots, snapshots > 0 {

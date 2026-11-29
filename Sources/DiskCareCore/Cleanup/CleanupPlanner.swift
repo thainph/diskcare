@@ -34,6 +34,8 @@ public enum CleanupAction: String, Sendable, Codable {
     case deleteArtifact
     /// `git worktree remove` a clean, merged linked worktree (its branch is kept).
     case removeWorktree
+    /// `git worktree prune` in `mainRepositoryPath`: drops entries whose worktree directory is gone.
+    case pruneWorktrees
 }
 
 public struct CleanupCandidate: Sendable, Codable, Identifiable {
@@ -57,7 +59,8 @@ public enum CleanupPlanner {
         var removedWorktrees: [String] = []
 
         if criteria.removeMergedWorktrees {
-            for workspace in report.workspaces where workspace.kind == .worktree && !criteria.excludedWorkspaces.contains(workspace.path) {
+            for workspace in report.workspaces where workspace.kind == .worktree && !criteria.excludedWorkspaces.contains(workspace.path)
+                && report.mayOfferRemoval(of: workspace.path) {
                 guard let git = workspace.git, git.uncommittedChanges == 0, let merged = git.mergedInto,
                       workspace.mainRepositoryPath != nil,
                       let idle = workspace.idleDays(now: now), idle >= criteria.minimumIdleDays,
@@ -105,7 +108,9 @@ public enum CleanupPlanner {
                 } else if criteria.mergedOnly {
                     continue
                 }
-            } else if criteria.mergedOnly {
+            } else if criteria.mergedOnly || (workspace != nil && !criteria.includeDirty) {
+                // A repository whose git state could not be read (git status timed out) may hold uncommitted
+                // work next to its build folders: not suggested, like a dirty one.
                 continue
             }
 
@@ -134,7 +139,7 @@ public enum CleanupPlanner {
                 mainRepositoryPath: workspace.mainRepositoryPath, reason: "picked by hand"
             ))
         }
-        for workspace in report.workspaces where workspace.kind == .worktree {
+        for workspace in report.workspaces where workspace.kind == .worktree && report.mayOfferRemoval(of: workspace.path) {
             guard let git = workspace.git, git.uncommittedChanges == 0, let merged = git.mergedInto,
                   workspace.mainRepositoryPath != nil else { continue }
             result[workspace.path, default: []].append(CleanupCandidate(
@@ -145,5 +150,15 @@ public enum CleanupPlanner {
             ))
         }
         return result.mapValues { $0.sorted { $0.bytes > $1.bytes } }
+    }
+}
+
+extension ScanReport {
+    /// Whole-worktree removal is offered only when worktree discovery found nothing against it (ignored files
+    /// git would delete, a locked or excluded worktree). Reports without discovery keep the old rule.
+    func mayOfferRemoval(of path: String) -> Bool {
+        guard let repositories else { return true }
+        guard let info = repositories.lazy.flatMap(\.worktrees).first(where: { $0.path == path }) else { return true }
+        return info.isRemovable
     }
 }

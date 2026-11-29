@@ -54,6 +54,12 @@ extension HistoryStore {
         try record(objects: objects, source: .home, totalBytes: explanation.exploredBytes, at: date ?? explanation.exploredAt)
     }
 
+    /// Forgets every measurement of `source`. For when what it covers changed (the explorer reads other
+    /// folders once the project scan covers all of home): comparing across would report moved folders as shrinking.
+    public func forgetObjectScans(_ source: TrackedObjectSource) throws {
+        try locked { try database.run("DELETE FROM object_scans WHERE source = ?", [.text(source.rawValue)]) }
+    }
+
     /// Stores one measurement of `source`: its objects plus the source total (objects may not cover all of it).
     public func record(objects: [TrackedObjectSize], source: TrackedObjectSource, totalBytes: Int64, at date: Date) throws {
         try locked {
@@ -123,6 +129,7 @@ extension HistoryStore {
         let (reason, bytes, window): (String, Int64, Double?) = switch alert.reason {
         case .crossedSize(let threshold): ("size", threshold, nil)
         case .fastGrowth(let bytes, let window): ("rate", bytes, window)
+        case .worktreeAdded(let count): ("worktree", Int64(count), nil)
         }
         try locked {
             try database.run(
@@ -154,9 +161,11 @@ extension HistoryStore {
                     path: row.text(1), kind: kind, bytes: row.int(3), previousBytes: row.int(4), baselineBytes: row.int(5),
                     measuredAt: Date(timeIntervalSince1970: row.double(0))
                 )
-                let reason: GrowthWatcher.AlertReason = row.text(6) == "rate"
-                    ? .fastGrowth(bytes: row.int(7), window: row.optionalDouble(8) ?? 3_600)
-                    : .crossedSize(threshold: row.int(7))
+                let reason: GrowthWatcher.AlertReason = switch row.text(6) {
+                case "rate": .fastGrowth(bytes: row.int(7), window: row.optionalDouble(8) ?? 3_600)
+                case "worktree": .worktreeAdded(count: Int(row.int(7)))
+                default: .crossedSize(threshold: row.int(7))
+                }
                 return GrowthWatcher.Alert(measurement: measurement, reason: reason)
             }
         }.compactMap { $0 }

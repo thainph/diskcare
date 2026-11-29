@@ -1,4 +1,5 @@
 import AppKit
+import DiskCareCore
 import SwiftUI
 
 /// First-run screen (shown once): launch at login, ticked by default, and notification permission.
@@ -26,8 +27,8 @@ struct WelcomeView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Label(L("Checks free space every 15 minutes and warns before the disk is full.",
                         "Kiểm tra dung lượng trống mỗi 15 phút và cảnh báo trước khi ổ đầy."), systemImage: "gauge.with.dots.needle.33percent")
-                Label(L("Rescans your projects and caches in the background to show what grows.",
-                        "Quét lại dự án và cache trong nền để cho thấy cái gì đang tăng."), systemImage: "chart.line.uptrend.xyaxis")
+                Label(L("Scans your whole home folder in the background, so projects and worktrees are found wherever they are, and shows what grows.",
+                        "Quét toàn bộ thư mục nhà trong nền, nên dự án và worktree ở đâu cũng được tìm thấy, và cho thấy cái gì đang tăng."), systemImage: "chart.line.uptrend.xyaxis")
                 Label(L("Never deletes anything without you reviewing it first.",
                         "Không bao giờ xoá gì khi bạn chưa xem lại."), systemImage: "checkmark.shield")
             }
@@ -42,6 +43,11 @@ struct WelcomeView: View {
                            "Nên bật: cảnh báo chỉ hoạt động khi DiskCare đang chạy."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            if !DiskExplorer.hasFullDiskAccess() {
+                Text(L("To include Desktop, Documents and Downloads, turn on DiskCare in System Settings › Privacy & Security › Full Disk Access. Folders can be excluded in Settings.",
+                       "Để quét cả Desktop, Documents và Downloads, bật DiskCare trong Cài đặt hệ thống › Quyền riêng tư & Bảo mật › Truy cập toàn bộ ổ đĩa. Có thể loại trừ thư mục trong Cài đặt."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Text(L("Next, macOS asks whether DiskCare may send notifications (low disk space, fast-growing folders).",
                    "Tiếp theo, macOS sẽ hỏi DiskCare có được gửi thông báo không (sắp hết dung lượng, thư mục tăng nhanh)."))

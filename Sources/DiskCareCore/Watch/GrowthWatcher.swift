@@ -49,6 +49,9 @@ public final class GrowthWatcher: @unchecked Sendable {
         case crossedSize(threshold: Int64)
         /// Grew by `bytes` within `window` seconds (rate-extrapolated when samples are sparse).
         case fastGrowth(bytes: Int64, window: TimeInterval)
+        /// A linked worktree appeared (`WorktreeWatcher`); the repository now has `count` of them. The
+        /// measurement is the whole worktree, with kind `.gitMetadata` standing for "a checkout, not an artifact".
+        case worktreeAdded(count: Int)
     }
 
     public struct Alert: Sendable, Equatable {
@@ -68,6 +71,8 @@ public final class GrowthWatcher: @unchecked Sendable {
                 let minutes = Int((window / 60).rounded())
                 let period = minutes >= 60 && minutes % 60 == 0 ? "\(minutes / 60)h" : "\(minutes) min"
                 return "\(name) grew \(ByteFormat.string(bytes)) in the last \(period), now \(ByteFormat.string(measurement.bytes))."
+            case .worktreeAdded(let count):
+                return "New worktree \(name) (\(ByteFormat.string(measurement.bytes))), \(count) worktrees now."
             }
         }
     }
@@ -138,7 +143,9 @@ public final class GrowthWatcher: @unchecked Sendable {
         queue.sync {
             guard watcher == nil else { return true }
             let since = configuration.replayFromLastRun ? storedEventID() : nil
-            let watcher = FSEventsWatcher(paths: roots, sinceWhen: since, latency: configuration.latency) { [weak self] batch in
+            let watcher = FSEventsWatcher(
+                paths: roots, sinceWhen: since, latency: configuration.latency, exclusionPaths: Self.exclusionOrder(excludedPaths)
+            ) { [weak self] batch in
                 guard let self else { return }
                 queue.async { self.handle(batch) }
             }
@@ -173,6 +180,17 @@ public final class GrowthWatcher: @unchecked Sendable {
                 merged[path] = entry
             }
             self.tracked = merged
+        }
+    }
+
+    /// Exclusions for FSEvents, busiest first: only 8 fit, and ~/Library alone is most of a home's churn.
+    static func exclusionOrder(_ paths: Set<String>) -> [String] {
+        let busiest = ["Library", ".Trash", "OrbStack", "Pictures", "Movies", "Music"]
+        func rank(_ path: String) -> Int { busiest.firstIndex(of: (path as NSString).lastPathComponent) ?? busiest.count }
+        func depth(_ path: String) -> Int { path.split(separator: "/").count }
+        return paths.sorted { lhs, rhs in
+            if rank(lhs) != rank(rhs) { return rank(lhs) < rank(rhs) }
+            return depth(lhs) != depth(rhs) ? depth(lhs) < depth(rhs) : lhs < rhs
         }
     }
 
@@ -300,9 +318,7 @@ public final class GrowthWatcher: @unchecked Sendable {
 
     /// The tracked artifact containing `directory`, discovering a new one if allowed.
     private func locate(_ directory: String) -> String? {
-        guard let root = roots.first(where: { directory == $0 || directory.hasPrefix($0 == "/" ? "/" : $0 + "/") }) else {
-            return nil
-        }
+        guard let root = Self.deepestRoot(containing: directory, in: roots) else { return nil }
         var path = directory
         while path.count > root.count {
             if tracked[path] != nil { return path }
@@ -311,6 +327,12 @@ public final class GrowthWatcher: @unchecked Sendable {
         }
         guard configuration.discoverNewArtifacts else { return nil }
         return discover(in: directory, below: root)
+    }
+
+    /// The innermost watched root containing `path`: with roots `[~, ~/Documents/Code]`, a change in
+    /// `~/Documents/Code` must not walk up into the excluded `~/Documents`.
+    static func deepestRoot(containing path: String, in roots: [String]) -> String? {
+        roots.filter { path == $0 || path.hasPrefix($0 == "/" ? "/" : $0 + "/") }.max { $0.count < $1.count }
     }
 
     /// Classifies ancestors of `directory` top-down (like the scanner) to find an artifact
@@ -379,6 +401,7 @@ private extension GrowthWatcher.AlertReason {
         switch self {
         case .crossedSize: "size"
         case .fastGrowth: "rate"
+        case .worktreeAdded: "worktree"
         }
     }
 }

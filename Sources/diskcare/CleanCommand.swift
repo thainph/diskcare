@@ -10,6 +10,7 @@ struct Clean: ParsableCommand {
           diskcare clean ~/Workspace                         # preview what would be cleaned
           diskcare clean ~/Workspace --kind .terraform --idle-days 7 --apply
           diskcare clean ~/Workspace --remove-merged-worktrees --apply
+          diskcare clean ~/Workspace --stale-worktree-artifacts --apply   # build folders of stale worktrees only
         """
     )
 
@@ -32,6 +33,12 @@ struct Clean: ParsableCommand {
 
     @Flag(name: .long, help: "Remove whole linked worktrees that are clean, merged and idle (branch is kept).")
     var removeMergedWorktrees = false
+
+    @Flag(name: .long, help: ArgumentHelp(
+        "Only build folders inside stale linked worktrees (anywhere, also outside the scanned folders): code, branch and uncommitted changes stay.",
+        discussion: "Stale: directory missing, idle for --idle-days, or merged / squash-merged / upstream gone. See `diskcare worktrees`."
+    ))
+    var staleWorktreeArtifacts = false
 
     @Flag(name: .long, help: "Move to Trash instead of deleting (space is freed only when Trash is emptied).")
     var trash = false
@@ -58,8 +65,15 @@ struct Clean: ParsableCommand {
         )
 
         let options = scan.options
-        let report = DiskAnalyzer.analyze(options)
-        let plan = CleanupPlanner.plan(report, criteria: criteria)
+        var report = DiskAnalyzer.analyze(options)
+        let plan: [CleanupCandidate]
+        if staleWorktreeArtifacts {
+            report = scan.discoverWorktrees(report)
+            plan = WorktreeCleanup.staleArtifactCandidates(report, idleDays: idleDays)
+                .filter { kinds?.contains($0.kind ?? .gitMetadata) ?? true }
+        } else {
+            plan = CleanupPlanner.plan(report, criteria: criteria)
+        }
 
         if json && !apply {
             try printJSON(plan)
@@ -77,7 +91,7 @@ struct Clean: ParsableCommand {
 
         let volume = options.roots.first ?? NSHomeDirectory()
         let freeBefore = Cleaner.availableCapacity(at: volume)
-        let outcomes = Cleaner.execute(plan, roots: options.roots, mode: trash ? .trash : .delete)
+        let outcomes = Cleaner.execute(plan, roots: report.cleanupRoots, mode: trash ? .trash : .delete)
         let freeAfter = Cleaner.availableCapacity(at: volume)
 
         if json {
@@ -110,7 +124,7 @@ struct Clean: ParsableCommand {
             rows: plan.map {
                 [
                     ByteFormat.string($0.bytes),
-                    $0.action == .removeWorktree ? "rm worktree" : (trash ? "trash" : "delete"),
+                    actionLabel($0.action),
                     $0.kind?.rawValue ?? "-",
                     $0.reason,
                     $0.path.abbreviatingHome,
@@ -118,6 +132,14 @@ struct Clean: ParsableCommand {
             },
             rightAligned: [0]
         )
+    }
+
+    private func actionLabel(_ action: CleanupAction) -> String {
+        switch action {
+        case .removeWorktree: "rm worktree"
+        case .pruneWorktrees: "prune"
+        case .deleteArtifact: trash ? "trash" : "delete"
+        }
     }
 
     private func confirm(_ plan: [CleanupCandidate]) -> Bool {

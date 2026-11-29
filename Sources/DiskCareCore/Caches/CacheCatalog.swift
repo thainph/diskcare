@@ -51,8 +51,12 @@ public enum CacheCatalog {
         return layout.matches(path) ? nil : "does not look like its cache (unexpected contents)"
     }
 
+    /// Set while only listing locations (`locationPaths`): nothing is cleaned, so no gate is needed.
+    @TaskLocal static var ungated = false
+
     static func trusted(_ paths: [String], home: String, environment: [String: String], layout: CacheLayout) -> [String] {
-        paths.filter { configuredProblem($0, home: home, environment: environment, layout: layout) == nil }
+        if ungated { return paths }
+        return paths.filter { configuredProblem($0, home: home, environment: environment, layout: layout) == nil }
     }
 
     /// Configured cache directories that failed the checks: still measured, never cleaned.
@@ -418,4 +422,18 @@ public enum CacheCatalog {
             paths: ["~/.cache/whisper"]
         ),
     ]
+}
+
+extension CacheCatalog {
+    /// Existing catalogued directories, without the safety gates of `definitions` (which open protected
+    /// folders and may stall on a permission prompt): enough to keep the project scan out of them.
+    public static func locationPaths(
+        environment: [String: String] = ProcessInfo.processInfo.environment, home: String = NSHomeDirectory()
+    ) -> [String] {
+        let definitions = $ungated.withValue(true) {
+            packageManagers(environment, home: home) + browserAutomation + build(home: home, environment: environment) + ide + system + aiModels
+        }
+        let cargo = CargoBuildLocator.locate(home: home, environment: environment, scanRoots: [home]).map(\.path)
+        return definitions.flatMap { $0.resolvedPaths(home: home) } + cargo.filter(CachePaths.isRealDirectory)
+    }
 }

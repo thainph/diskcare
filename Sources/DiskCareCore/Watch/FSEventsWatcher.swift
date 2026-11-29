@@ -23,6 +23,10 @@ public final class FSEventsWatcher: @unchecked Sendable {
     public let latency: TimeInterval
 
     private let sinceWhen: FSEventStreamEventId
+    /// Subtrees FSEvents itself drops (`FSEventStreamSetExclusionPaths`), at most `maxExclusionPaths`.
+    public let exclusionPaths: [String]
+    /// FSEvents accepts at most this many exclusion paths per stream.
+    public static let maxExclusionPaths = 8
     private let handler: @Sendable (FSEventBatch) -> Void
     private let queue = DispatchQueue(label: "dev.diskcare.fsevents", qos: .utility)
     private static let queueKey = DispatchSpecificKey<Bool>()
@@ -37,9 +41,11 @@ public final class FSEventsWatcher: @unchecked Sendable {
         paths: [String],
         sinceWhen: FSEventStreamEventId? = nil,
         latency: TimeInterval = 15,
+        exclusionPaths: [String] = [],
         handler: @escaping @Sendable (FSEventBatch) -> Void
     ) {
         self.paths = paths.map(ScanOptions.normalize)
+        self.exclusionPaths = Self.exclusions(from: exclusionPaths, under: self.paths)
         self.latency = latency
         self.sinceWhen = sinceWhen ?? FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
         self.handler = handler
@@ -66,6 +72,21 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
     public static var currentEventID: FSEventStreamEventId { FSEventsGetCurrentEventId() }
 
+    /// The paths worth handing to FSEvents, in the caller's order of preference: inside a watched root and
+    /// not nested in another candidate (it would add nothing); the first `maxExclusionPaths` of them.
+    static func exclusions(from candidates: [String], under roots: [String]) -> [String] {
+        let normalized = candidates.map(ScanOptions.normalize)
+        var seen = Set<String>()
+        return normalized.filter { path in
+            roots.contains { root in path != root && path.hasPrefix(root == "/" ? "/" : root + "/") }
+                // Excluding ~/Documents would silence a watched root inside it (~/Documents/Code).
+                && !roots.contains { $0.hasPrefix(path + "/") }
+                && !normalized.contains { $0 != path && path.hasPrefix($0 + "/") }
+                && seen.insert(path).inserted
+        }
+        .prefix(maxExclusionPaths).map { $0 }
+    }
+
     /// Identifies the FSEvents database of the volume holding `path`; event ids from a
     /// previous run are only valid while it is unchanged.
     public static func eventDatabaseUUID(for path: String) -> String? {
@@ -86,6 +107,10 @@ public final class FSEventsWatcher: @unchecked Sendable {
         guard let created = FSEventStreamCreate(
             nil, Self.callback, &context, paths as CFArray, sinceWhen, latency, flags
         ) else { return false }
+        if !exclusionPaths.isEmpty {
+            // Busy subtrees (~/Library) then never wake the handler at all.
+            _ = FSEventStreamSetExclusionPaths(created, exclusionPaths as CFArray)
+        }
         FSEventStreamSetDispatchQueue(created, queue)
         guard FSEventStreamStart(created) else {
             FSEventStreamInvalidate(created)

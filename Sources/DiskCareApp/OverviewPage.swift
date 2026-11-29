@@ -298,7 +298,8 @@ private struct ChangesCard: View {
                                       ignore: { model.growth.acknowledge(item) })
                         Divider()
                     }
-                    UnexplainedRow(bytes: feed.freeSpaceCoversBaseline ? feed.unexplainedBytes : nil) { model.explainTheRest() }
+                    UnexplainedRow(bytes: feed.freeSpaceCoversBaseline ? feed.unexplainedBytes : nil,
+                                   excludedFolders: settings.excludedFolders.count) { model.explainTheRest() }
                 }
                 footer(visible)
             } else {
@@ -445,9 +446,36 @@ struct GrowthFeedRow: View {
     var actionTitle: String?
     let perform: () -> Void
     var ignore: (() -> Void)?
+    /// A repository row shows the rows it groups.
+    @State private var showsChildren = false
 
     var body: some View {
         let abnormal = item.isAbnormal(at: sensitivity)
+        VStack(alignment: .leading, spacing: 0) {
+            row(abnormal: abnormal)
+            if showsChildren, let children = item.repository?.children {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(children) { child in
+                        HStack(spacing: 8) {
+                            Text(child.displayTitle).lineLimit(1).truncationMode(.middle)
+                            Text(child.path.map { shortPath($0) } ?? child.displayDetail)
+                                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                .help(child.path ?? child.displayDetail)
+                            Spacer(minLength: 8)
+                            Text(signedBytes(child.delta)).monospacedDigit()
+                        }
+                        .font(.caption)
+                    }
+                }
+                .padding(.leading, 26)
+                .padding(.trailing, 10)
+                .padding(.bottom, 8)
+            }
+        }
+        .background(abnormal ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func row(abnormal: Bool) -> some View {
         HStack(alignment: .center, spacing: 12) {
             RoundedRectangle(cornerRadius: 2).fill(item.category.color).frame(width: 4).padding(.vertical, 2)
                 .accessibilityHidden(true)
@@ -464,6 +492,17 @@ struct GrowthFeedRow: View {
                 if let reason = item.reasonText {
                     Text(reason).font(.caption.weight(abnormal ? .semibold : .regular))
                         .foregroundStyle(abnormal ? Color.orange : .secondary)
+                }
+                if let children = item.repository?.children {
+                    Button {
+                        showsChildren.toggle()
+                    } label: {
+                        Label(showsChildren ? L("Hide \(children.count) items", "Ẩn \(children.count) mục")
+                                            : L("Show \(children.count) items", "Xem \(children.count) mục"),
+                              systemImage: showsChildren ? "chevron.down" : "chevron.right")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
             Spacer(minLength: 8)
@@ -490,7 +529,6 @@ struct GrowthFeedRow: View {
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 10)
-        .background(abnormal ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -498,6 +536,8 @@ struct GrowthFeedRow: View {
 private struct UnexplainedRow: View {
     /// nil when free space is not known over the whole window: the remainder cannot be computed.
     let bytes: Int64?
+    /// Folders the user excluded from scanning: what changes there lands here.
+    var excludedFolders = 0
     let explain: () -> Void
 
     var body: some View {
@@ -507,7 +547,10 @@ private struct UnexplainedRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L("Unknown source", "Không rõ nguồn")).font(.body.weight(.semibold))
                 Text(L("Free space lost that no scanned item accounts for: files outside projects and caches, system data, snapshots.",
-                       "Dung lượng trống bị mất mà không mục đã quét nào giải thích: file ngoài dự án và cache, dữ liệu hệ thống, snapshot."))
+                       "Dung lượng trống bị mất mà không mục đã quét nào giải thích: file ngoài dự án và cache, dữ liệu hệ thống, snapshot.")
+                     + (excludedFolders > 0
+                        ? L(" Includes the \(excludedFolders) folders you excluded from scanning.", " Gồm cả \(excludedFolders) thư mục bạn đã loại trừ khỏi việc quét.")
+                        : ""))
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

@@ -39,6 +39,14 @@ import Testing
         #expect(workspace("/w/b", idle: 40, dirty: 2).idleDays(now: now) == 0)
     }
 
+    @Test func repositoryWithUnknownGitStateIsTreatedLikeADirtyOne() {
+        var unknown = workspace("/w/big", idle: 60, sourceChange: 60)
+        unknown.git = nil  // git status timed out
+        let report = report(workspaces: [unknown], artifacts: [artifact(_path: "/w/big/node_modules", kind: .nodeModules, workspace: "/w/big")])
+        #expect(CleanupPlanner.plan(report, criteria: CleanupCriteria(minimumIdleDays: 30), now: now).isEmpty)
+        #expect(CleanupPlanner.plan(report, criteria: CleanupCriteria(minimumIdleDays: 30, includeDirty: true), now: now).count == 1)
+    }
+
     @Test func plansOnlyIdleCleanWorkspacesByDefault() {
         let report = report(
             workspaces: [workspace("/w/old", idle: 60), workspace("/w/new", idle: 3), workspace("/w/dirty", idle: 90, dirty: 1, sourceChange: 90)],

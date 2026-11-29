@@ -17,23 +17,7 @@ struct SettingsView: View {
 
             GrowthSensitivitySection(settings: settings)
 
-            Section(L("Folders to scan", "Thư mục cần quét")) {
-                ForEach(settings.roots, id: \.self) { root in
-                    HStack {
-                        Text(root.abbreviatingHome)
-                        Spacer()
-                        Button(role: .destructive) {
-                            settings.roots.removeAll { $0 == root }
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .help(L("Stop scanning this folder", "Ngừng quét thư mục này"))
-                        .accessibilityLabel(L("Remove \(root.abbreviatingHome)", "Bỏ \(root.abbreviatingHome)"))
-                    }
-                }
-                Button(L("Add folder…", "Thêm thư mục…"), action: addFolder)
-            }
+            ScanScopeSection(settings: settings)
 
             Section(L("Cleanup suggestions", "Gợi ý dọn dẹp")) {
                 Stepper(L("Idle for at least \(settings.idleDays) days", "Không dùng ít nhất \(settings.idleDays) ngày"), value: $settings.idleDays, in: 1...365)
@@ -68,6 +52,64 @@ struct SettingsView: View {
         .onAppear { launchAtLogin.refresh() }
         .onChange(of: settings.scanIntervalHours) { onChange() }
     }
+}
+
+/// "What DiskCare scans": the whole home folder, the Full Disk Access hint and the user's exclusions.
+private struct ScanScopeSection: View {
+    @Bindable var settings: AppSettings
+    @State private var fullDiskAccess = DiskExplorer.hasFullDiskAccess()
+
+    var body: some View {
+        Section {
+            Text(L("DiskCare scans your whole home folder for projects, build folders and worktrees, wherever they are. ~/Library, the Trash, media folders and known caches are measured separately.",
+                   "DiskCare quét toàn bộ thư mục nhà để tìm dự án, thư mục build và worktree, dù chúng nằm ở đâu. ~/Library, Thùng rác, thư mục ảnh/nhạc/phim và các cache đã biết được đo riêng."))
+                .font(.callout).fixedSize(horizontal: false, vertical: true)
+            if !fullDiskAccess {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(L("Desktop, Documents and Downloads are skipped until DiskCare has Full Disk Access.",
+                           "Desktop, Documents và Downloads bị bỏ qua cho đến khi DiskCare có quyền Truy cập toàn bộ ổ đĩa."))
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(L("Open Privacy Settings", "Mở cài đặt Quyền riêng tư")) { NSWorkspace.shared.open(FullDiskAccessHint.settingsURL) }
+                        .controlSize(.small)
+                }
+            }
+            let unreadable = fullDiskAccess ? [] : settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
+            if !unreadable.isEmpty {
+                Text(L("Not scanned until DiskCare has Full Disk Access (macOS does not let it read them): ",
+                       "Chưa được quét cho tới khi DiskCare có quyền Truy cập toàn bộ ổ đĩa (macOS không cho đọc): ")
+                     + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            if !settings.droppedScanRoots.isEmpty {
+                Text(L("No longer scanned (outside your home folder): ", "Không còn được quét (ngoài thư mục nhà): ")
+                     + settings.droppedScanRoots.joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup(L("Exclude folders (\(settings.excludedFolders.count))", "Loại trừ thư mục (\(settings.excludedFolders.count))")) {
+                ForEach(settings.excludedFolders, id: \.self) { folder in
+                    HStack {
+                        Text(folder.abbreviatingHome)
+                        Spacer()
+                        Button(role: .destructive) {
+                            settings.excludedFolders.removeAll { $0 == folder }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .buttonStyle(.borderless)
+                        .help(L("Scan this folder again", "Quét lại thư mục này"))
+                        .accessibilityLabel(L("Stop excluding \(folder.abbreviatingHome)", "Thôi loại trừ \(folder.abbreviatingHome)"))
+                    }
+                }
+                Button(L("Add folder…", "Thêm thư mục…"), action: addFolder)
+            }
+        } header: {
+            Text(L("What DiskCare scans", "DiskCare quét gì"))
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            fullDiskAccess = DiskExplorer.hasFullDiskAccess()
+        }
+    }
 
     private func addFolder() {
         let panel = NSOpenPanel()
@@ -75,11 +117,12 @@ struct SettingsView: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
-        panel.message = L("Choose folders that contain your projects", "Chọn các thư mục chứa dự án của bạn")
-        panel.prompt = L("Add", "Thêm")
+        panel.message = L("Choose folders DiskCare should not scan (large data, network shares)",
+                          "Chọn thư mục DiskCare không cần quét (dữ liệu lớn, thư mục mạng)")
+        panel.prompt = L("Exclude", "Loại trừ")
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls where !settings.roots.contains(url.path) {
-            settings.roots.append(url.path)
+        for url in panel.urls where !settings.excludedFolders.contains(url.path) {
+            settings.excludedFolders.append(url.path)
         }
     }
 }

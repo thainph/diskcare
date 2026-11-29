@@ -11,12 +11,33 @@ public struct ScanRecord: Sendable, Codable, Identifiable, Equatable {
     /// Free space for important usage at scan time (includes purgeable; see `free_samples` for `df` free).
     public let freeBytes: Int64?
     public let dockerBytes: Int64?
+    /// Bytes inside projects (`ScanReport.projectBytes`); nil for scans recorded before schema v5.
+    public var projectBytes: Int64? = nil
 
     /// Whether `path` lies inside one of the scanned roots.
     public func covers(_ path: String) -> Bool {
         roots.contains { root in
             root == "/" || path == root || path.hasPrefix(root + "/")
         }
+    }
+}
+
+/// A repository's totals at one scan (main checkout + linked worktrees).
+public struct RepositorySize: Sendable, Codable, Equatable {
+    public let mainPath: String
+    /// Linked worktrees (the main checkout not counted).
+    public let worktreeCount: Int
+    public let totalBytes: Int64
+    public let artifactBytes: Int64
+    /// Main checkout first.
+    public let worktreePaths: [String]
+
+    public init(mainPath: String, worktreeCount: Int, totalBytes: Int64, artifactBytes: Int64, worktreePaths: [String]) {
+        self.mainPath = mainPath
+        self.worktreeCount = worktreeCount
+        self.totalBytes = totalBytes
+        self.artifactBytes = artifactBytes
+        self.worktreePaths = worktreePaths
     }
 }
 
@@ -189,6 +210,24 @@ public final class HistoryStore: @unchecked Sendable {
             at REAL NOT NULL
         );
         """,
+        // v4: per-repository totals (main checkout + linked worktrees) at each scan, for repository rows in
+        // the growth feed. Worktree paths are newline-separated, main checkout first.
+        """
+        CREATE TABLE repository_sizes (
+            scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            main_path TEXT NOT NULL,
+            worktree_count INTEGER NOT NULL,
+            total_bytes INTEGER NOT NULL,
+            artifact_bytes INTEGER NOT NULL,
+            worktree_paths TEXT NOT NULL,
+            PRIMARY KEY (scan_id, main_path)
+        ) WITHOUT ROWID;
+        """,
+        // v5: bytes inside projects at each scan, so the scan's remainder splits like the space breakdown
+        // (files in projects vs. the rest of home).
+        """
+        ALTER TABLE scans ADD COLUMN project_bytes INTEGER;
+        """,
     ]
 
     func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -202,34 +241,48 @@ public final class HistoryStore: @unchecked Sendable {
     /// Stores a scan summary plus per-artifact and per-workspace sizes; prunes old history.
     @discardableResult
     public func record(report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil) throws -> ScanRecord {
+        // Sizes compare against `scanned_bytes` ("other files" = scanned − artifacts), so checkouts measured by
+        // worktree discovery's extra scans are left out here; they count in the repository totals only.
+        let artifacts = report.scannedArtifacts, workspaces = report.scannedWorkspaces
+        let regenerableBytes = artifacts.reduce(0) { $0 + $1.totals.bytes }
+        let projectBytes = report.projectBytes
         let rootsJSON = String(decoding: try JSONEncoder().encode(report.roots), as: UTF8.self)
         let record = try locked {
             try database.transaction { () throws -> ScanRecord in
                 try database.run(
-                    "INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes, project_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     [
                         .double(report.scannedAt.timeIntervalSince1970), .text(rootsJSON),
-                        .int(report.stats.bytes), .int(report.regenerableBytes), .int(Int64(report.artifacts.count)),
-                        freeBytes.map(SQLValue.int) ?? .null, dockerBytes.map(SQLValue.int) ?? .null,
+                        .int(report.stats.bytes), .int(regenerableBytes), .int(Int64(artifacts.count)),
+                        freeBytes.map(SQLValue.int) ?? .null, dockerBytes.map(SQLValue.int) ?? .null, .int(projectBytes),
                     ]
                 )
                 let id = database.lastInsertRowID
                 try database.run(
                     "INSERT OR REPLACE INTO artifact_sizes (scan_id, path, kind, bytes) VALUES (?, ?, ?, ?)",
-                    report.artifacts.filter { $0.totals.bytes >= minimumStoredBytes }.map {
+                    artifacts.filter { $0.totals.bytes >= minimumStoredBytes }.map {
                         [.int(id), .text($0.path), .text($0.kind.rawValue), .int($0.totals.bytes)]
                     }
                 )
                 try database.run(
                     "INSERT OR REPLACE INTO workspace_sizes (scan_id, path, bytes, artifact_bytes) VALUES (?, ?, ?, ?)",
-                    report.workspaces.filter { $0.totals.bytes >= minimumStoredBytes }.map {
+                    workspaces.filter { $0.totals.bytes >= minimumStoredBytes }.map {
                         [.int(id), .text($0.path), .int($0.totals.bytes), .int($0.artifactBytes)]
                     }
                 )
+                if let repositories = report.repositories {
+                    try database.run(
+                        "INSERT OR REPLACE INTO repository_sizes (scan_id, main_path, worktree_count, total_bytes, artifact_bytes, worktree_paths) VALUES (?, ?, ?, ?, ?, ?)",
+                        repositories.map {
+                            [.int(id), .text($0.mainPath), .int(Int64($0.linkedCount)), .int($0.totalBytes), .int($0.artifactBytes),
+                             .text($0.worktrees.filter { !$0.isPrunable }.map(\.path).joined(separator: "\n"))]
+                        }
+                    )
+                }
                 return ScanRecord(
                     id: id, scannedAt: Date(timeIntervalSince1970: report.scannedAt.timeIntervalSince1970),
-                    roots: report.roots, scannedBytes: report.stats.bytes, regenerableBytes: report.regenerableBytes,
-                    artifactCount: report.artifacts.count, freeBytes: freeBytes, dockerBytes: dockerBytes
+                    roots: report.roots, scannedBytes: report.stats.bytes, regenerableBytes: regenerableBytes,
+                    artifactCount: artifacts.count, freeBytes: freeBytes, dockerBytes: dockerBytes, projectBytes: projectBytes
                 )
             }
         }
@@ -277,14 +330,14 @@ public final class HistoryStore: @unchecked Sendable {
 
     // MARK: Queries
 
-    private static let scanColumns = "id, time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes"
+    private static let scanColumns = "id, time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes, project_bytes"
 
     private static func scanRecord(_ row: SQLiteDatabase.Row) -> ScanRecord {
         let roots = (try? JSONDecoder().decode([String].self, from: Data(row.text(2).utf8))) ?? []
         return ScanRecord(
             id: row.int(0), scannedAt: Date(timeIntervalSince1970: row.double(1)), roots: roots,
             scannedBytes: row.int(3), regenerableBytes: row.int(4), artifactCount: Int(row.int(5)),
-            freeBytes: row.optionalInt(6), dockerBytes: row.optionalInt(7)
+            freeBytes: row.optionalInt(6), dockerBytes: row.optionalInt(7), projectBytes: row.optionalInt(8)
         )
     }
 
@@ -327,6 +380,22 @@ public final class HistoryStore: @unchecked Sendable {
             if let kind { sizes[path] = (kind, bytes) }
         }
         return sizes
+    }
+
+    /// Repository totals recorded with a scan, keyed by main checkout path.
+    public func repositorySizes(scanID: Int64) throws -> [String: RepositorySize] {
+        let rows = try locked {
+            try database.query(
+                "SELECT main_path, worktree_count, total_bytes, artifact_bytes, worktree_paths FROM repository_sizes WHERE scan_id = ?",
+                [.int(scanID)]
+            ) { row in
+                RepositorySize(
+                    mainPath: row.text(0), worktreeCount: Int(row.int(1)), totalBytes: row.int(2), artifactBytes: row.int(3),
+                    worktreePaths: row.text(4).split(separator: "\n").map(String.init)
+                )
+            }
+        }
+        return Dictionary(rows.map { ($0.mainPath, $0) }, uniquingKeysWith: { $1 })
     }
 
     public func workspaceSizes(scanID: Int64) throws -> [String: Int64] {

@@ -5,7 +5,7 @@ import Foundation
 public struct UnexplainedDirectory: Sendable, Codable, Equatable {
     public let path: String
     public let bytes: Int64
-    /// Holds a git repository near the top: worth adding as a scan root.
+    /// Holds a git repository near the top: worth scanning for projects (not excluding it).
     public let containsProjects: Bool
     /// The bytes of a parent not covered by its listed children ("other files in ~/x").
     public let isRemainder: Bool
@@ -56,6 +56,9 @@ public enum DiskExplorer {
         public var home: String
         /// Project roots: already measured by the main scan.
         public var scanRoots: [String]
+        /// What the main scan skipped inside its roots (`HomeScanScope.excludedPaths`). When a root
+        /// is home itself, only its top-level folders listed here are read.
+        public var scanExcluded: Set<String>
         /// Cache locations: already measured by the cache scan.
         public var cachePaths: [String]
         public var known: [KnownSource]
@@ -71,7 +74,8 @@ public enum DiskExplorer {
         public var runCommand: CommandRunner
 
         public init(
-            home: String = NSHomeDirectory(), scanRoots: [String] = [], cachePaths: [String] = [], known: [KnownSource] = [],
+            home: String = NSHomeDirectory(), scanRoots: [String] = [], scanExcluded: Set<String> = [], cachePaths: [String] = [],
+            known: [KnownSource] = [],
             fullDiskAccess: Bool? = nil, minimumBytes: Int64 = 1_000_000_000, limit: Int = 15,
             measureOutsideHome: Bool = true, countSnapshots: Bool = true,
             priority: ScanPriority = .background, progress: ScanProgress? = nil,
@@ -79,6 +83,7 @@ public enum DiskExplorer {
         ) {
             self.home = home
             self.scanRoots = scanRoots
+            self.scanExcluded = scanExcluded
             self.cachePaths = cachePaths
             self.known = known
             self.fullDiskAccess = fullDiskAccess
@@ -115,13 +120,16 @@ public enum DiskExplorer {
         }
         let withheld = fullDiskAccess ? [] : privacyFolders.map { home + "/" + $0 }.filter { FileManager.default.fileExists(atPath: $0) }
         excluded.formUnion(withheld)
-        excluded.formUnion(options.scanRoots.map(ScanOptions.normalize))
+        excluded.formUnion(projectScanned(home: home, roots: options.scanRoots, skipped: options.scanExcluded))
         excluded.formUnion(options.cachePaths.map(ScanOptions.normalize))
 
         let tree = FileSystemScanner.scan(ScanOptions(
             roots: [home], excludedPaths: excluded, stayOnDevice: true, priority: options.priority, progress: options.progress
         ))
         let unexplained = largest(in: tree, home: home, minimumBytes: options.minimumBytes, limit: options.limit)
+        // Files directly in home belong to a project scan of home.
+        let looseFiles = options.scanRoots.map(ScanOptions.normalize).contains(home)
+            ? tree.nodes.first { $0.parent < 0 && $0.path == home }?.own.bytes ?? 0 : 0
 
         var outside: [KnownSource] = []
         if options.measureOutsideHome {
@@ -139,7 +147,7 @@ public enum DiskExplorer {
         return DiskExplanation(
             exploredAt: Date(), durationSeconds: (ContinuousClock.now - clock).seconds,
             volume: VolumeSpace.measure(at: home), known: options.known, unexplained: unexplained,
-            exploredBytes: tree.stats.bytes, skippedDirectories: tree.stats.errors,
+            exploredBytes: max(0, tree.stats.bytes - looseFiles), skippedDirectories: tree.stats.errors,
             notReadWithoutFullDiskAccess: withheld, outsideHome: outside, localSnapshots: snapshots,
             cancelled: options.progress?.isCancelled == true
         )
@@ -152,6 +160,17 @@ public enum DiskExplorer {
                 options.priority.applyToCurrentThread()
                 continuation.resume(returning: explore(options))
             }
+        }
+    }
+
+    /// What the project scan already measured, as paths to leave out. A root that is home itself
+    /// stands for every top-level folder except the ones that scan skipped entirely.
+    static func projectScanned(home: String, roots: [String], skipped: Set<String>) -> [String] {
+        let skipped = Set(skipped.map(ScanOptions.normalize))
+        return roots.map(ScanOptions.normalize).flatMap { root -> [String] in
+            guard root == home else { return [root] }
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: home)) ?? []
+            return names.map { home + "/" + $0 }.filter { !skipped.contains($0) }
         }
     }
 

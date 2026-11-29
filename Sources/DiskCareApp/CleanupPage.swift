@@ -523,7 +523,8 @@ struct ReviewSheet: View {
                     if !safeTargets.isEmpty { Divider() }
                     line(.safe, title: item.title, detail: item.detail, bytes: item.bytes)
                 }
-                ForEach(rebuildLines, id: \.title) { item in
+                // By position: several build folders of one worktree share a title ("wt: node_modules").
+                ForEach(Array(rebuildLines.enumerated()), id: \.offset) { _, item in
                     Divider()
                     line(.rebuild, title: item.title, detail: item.detail, bytes: item.bytes)
                 }
@@ -618,8 +619,17 @@ struct ReviewSheet: View {
             + targets.filter { !safeIDs.contains($0.id) }.map { ($0.title, $0.kind == .entry ? L("whole cache", "toàn bộ cache") : "", $0.bytes) }
             + projects.map { candidate in
                 let name = URL(fileURLWithPath: candidate.workspacePath ?? candidate.path).lastPathComponent
-                return ("\(name): \(candidate.kind?.displayName ?? URL(fileURLWithPath: candidate.path).lastPathComponent)",
-                        candidate.kind.map { L("restore: \($0.restoreHint)", "khôi phục: \($0.restoreHint)") } ?? "", candidate.bytes)
+                switch candidate.action {
+                case .removeWorktree:
+                    return (L("\(name): whole worktree", "\(name): cả worktree"),
+                            L("git worktree remove · branch kept · not via Trash", "git worktree remove · giữ nhánh · không qua Thùng rác"), candidate.bytes)
+                case .pruneWorktrees:
+                    return (L("\(name): forget missing worktrees", "\(name): bỏ worktree đã mất thư mục"),
+                            "git worktree prune", candidate.bytes)
+                case .deleteArtifact:
+                    return ("\(name): \(candidate.kind?.displayName ?? URL(fileURLWithPath: candidate.path).lastPathComponent)",
+                            candidate.kind.map { L("restore: \($0.restoreHint)", "khôi phục: \($0.restoreHint)") } ?? "", candidate.bytes)
+                }
             }
     }
 
