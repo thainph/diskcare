@@ -347,9 +347,12 @@ extension View {
 /// One line of cleanup progress or result, for the Overview card and the menu popover.
 struct CleanupStatusLine: View {
     let model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
-        if let progress = model.cleanupProgress {
+        if !isVisible {
+            EmptyView()
+        } else if let progress = model.cleanupProgress {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)

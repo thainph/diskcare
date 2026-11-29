@@ -14,7 +14,6 @@ struct ProjectsPage: View {
     var body: some View {
         let projects = model.projects
         let expanded = model.expandedRepositories
-        let revision = projects.key.revision
         ScrollViewReader { proxy in
             Page(title: MainSection.projects.title, subtitle: summary(projects)) {
                 SelectStaleButtons(model: model, staleCount: projects.staleWorktreeCount, idleBuilds: projects.idleBuildPaths)
@@ -36,7 +35,7 @@ struct ProjectsPage: View {
                             .id(card.id)
                         if isExpanded {
                             ForEach(card.rows) { row in
-                                WorktreeRowContainer(model: model, revision: revision, groupID: card.id, row: row, isLast: row.id == card.rows.last?.id)
+                                WorktreeRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
                             }
                         }
                         CardGap()
@@ -48,7 +47,7 @@ struct ProjectsPage: View {
                             .id(card.id)
                         if isExpanded {
                             ForEach(card.rows) { row in
-                                BuildFolderRowContainer(model: model, revision: revision, row: row, isLast: row.id == card.rows.last?.id)
+                                BuildFolderRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
                             }
                         }
                         CardGap()
@@ -255,18 +254,18 @@ private struct DuplicationHint: View {
 // MARK: Rows
 
 /// Reads what changes often (selection, cleanup state, busy flags) and hands it to the row as values: a
-/// checkbox re-renders this container for each row on screen, but only the ticked row's content.
+/// checkbox re-renders this container for each row on screen, but only the ticked row's content. Row
+/// actions stay enabled during a scan: the review they open cannot be confirmed until it ends.
 private struct WorktreeRowContainer: View {
     let model: AppModel
-    let revision: Int
-    let groupID: String
+    @Environment(\.isPageVisible) private var isVisible
     let row: WorktreeRowData
     let isLast: Bool
 
     var body: some View {
         WorktreeRow(
-            model: model, revision: revision, row: row, isSelected: model.worktreeSelection.contains(row.id),
-            cleanupState: model.cleanupState(under: row.cleanupPaths), actionsDisabled: model.isCleaning || model.isScanning
+            model: model, row: row, isSelected: model.worktreeSelection.contains(row.id),
+            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil, actionsDisabled: isVisible && model.isCleaning
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
@@ -276,14 +275,13 @@ private struct WorktreeRowContainer: View {
 /// One checkout: checkbox, name and chips, branch and activity, why it cannot be removed, sizes and actions.
 private struct WorktreeRow: View, Equatable {
     @Bindable var model: AppModel
-    let revision: Int
     let row: WorktreeRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
     let actionsDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.revision == rhs.revision && lhs.row.id == rhs.row.id && lhs.isSelected == rhs.isSelected
+        lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
             && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
     }
 
@@ -351,14 +349,14 @@ private struct WorktreeRow: View, Equatable {
 /// Like `WorktreeRowContainer`, for build folder rows.
 private struct BuildFolderRowContainer: View {
     let model: AppModel
-    let revision: Int
+    @Environment(\.isPageVisible) private var isVisible
     let row: BuildRowData
     let isLast: Bool
 
     var body: some View {
         BuildFolderRow(
-            model: model, revision: revision, row: row, isSelected: model.selectedPlanPaths.contains(row.id),
-            cleanupState: model.cleanupState(under: [row.id]), actionsDisabled: model.isCleaning
+            model: model, row: row, isSelected: model.selectedPlanPaths.contains(row.id),
+            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil, actionsDisabled: isVisible && model.isCleaning
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
@@ -367,14 +365,13 @@ private struct BuildFolderRowContainer: View {
 
 private struct BuildFolderRow: View, Equatable {
     @Bindable var model: AppModel
-    let revision: Int
     let row: BuildRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
     let actionsDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.revision == rhs.revision && lhs.row.id == rhs.row.id && lhs.isSelected == rhs.isSelected
+        lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
             && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
     }
 

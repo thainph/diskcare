@@ -23,9 +23,10 @@ struct OverviewView: View {
 /// The running scan, step by step; only this view follows its progress.
 private struct ScanStatusCard: View {
     let model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
-        if let status = model.scanStatus {
+        if isVisible, let status = model.scanStatus {
             Card { ScanStatusView(status: status) }
                 .followsScanProgress(model)
         }
@@ -42,7 +43,7 @@ private struct StatusCard: View {
                 summary.frame(maxWidth: .infinity, alignment: .leading)
                 QuickCleanButton(model: model).frame(width: 260)
             }
-            if model.cleanupProgress != nil || model.cleanupResult != nil {
+            if model.isCleaning || model.cleanupResult != nil {
                 CleanupStatusLine(model: model)
             }
             let rows = model.abnormalRows

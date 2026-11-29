@@ -188,6 +188,20 @@ extension DockerReport {
     }
 }
 
+/// A small indeterminate spinner that only animates on the shown page: it redraws at the display rate,
+/// even on a page kept alive behind another one (`PageStack`).
+struct PageSpinner: View {
+    @Environment(\.isPageVisible) private var isVisible
+
+    var body: some View {
+        if isVisible {
+            ProgressView().controlSize(.small)
+        } else {
+            Color.clear.frame(width: 16, height: 16)
+        }
+    }
+}
+
 /// Step-by-step scan progress: "Step 2 of 5 · Scanning ~/Workspace · 412,000 files".
 struct ScanStatusView: View {
     let status: AppModel.ScanStatus

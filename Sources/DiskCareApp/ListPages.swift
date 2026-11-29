@@ -38,12 +38,17 @@ struct ListItemRow: View {
     let detail: String
     let bytes: Int64?
     let actionTitle: String
-    var isDisabled = false
-    /// Part of the running cleanup: shown instead of the action.
-    var cleanupState: RowCleanupState?
+    /// Read here, not by the page (`isCleaning` flips at the start and end of every cleanup).
+    var isDisabled: @MainActor () -> Bool = { false }
+    /// Part of the running cleanup: shown instead of the action. Read here, not by the page, so a progress
+    /// update re-renders the rows only (and not at all on a hidden page).
+    var cleanupState: @MainActor () -> RowCleanupState? = { nil }
     let action: () -> Void
+    @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
+        let cleanupState = isVisible ? cleanupState() : nil
+        let isDisabled = isVisible && isDisabled()
         VStack(spacing: 0) {
             Divider()
             HStack(spacing: 12) {
@@ -140,8 +145,8 @@ struct CachesPage: View {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
                     ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
-                                cleanupState: model.cleanupState(cacheIDs: ids)) {
+                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(cacheIDs: ids) }) {
                         model.reviewCaches(ids)
                     }
                 }
@@ -188,7 +193,7 @@ struct DockerPage: View {
                     }
                 }
             } else {
-                Card { ProgressView(L("Checking Docker…", "Đang kiểm tra Docker…")) }
+                Card { Label { Text(L("Checking Docker…", "Đang kiểm tra Docker…")) } icon: { PageSpinner() } }
             }
         }
     }
@@ -208,8 +213,8 @@ struct DockerPage: View {
             ListGroupCard(tier: L("Safe", "An toàn"), style: .ok, note: L("re-created on the next build", "tạo lại khi build"),
                           selectAll: { model.dockerBuildCacheSelected = true }) {
                 ListItemRow(isSelected: $model.dockerBuildCacheSelected, name: L("Build cache", "Build cache"),
-                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
-                            cleanupState: model.cleanupState(dockerPrefix: "pruneBuildCache:")) {
+                            detail: "docker builder prune", bytes: model.dockerBuildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                            cleanupState: { model.cleanupState(dockerPrefix: "pruneBuildCache:") }) {
                     model.reviewDocker(DockerCleanupSelection(buildCache: true))
                 }
             }
@@ -223,8 +228,8 @@ struct DockerPage: View {
                 if model.dockerImagesBytes > 0 {
                     ListItemRow(isSelected: $model.dockerImagesSelected, name: model.dockerImagesTitle,
                                 detail: AppModel.shortList(report.unusedImages.map { $0.tags.first ?? $0.shortID }, limit: 4),
-                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning,
-                                cleanupState: model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:")) {
+                                bytes: model.dockerImagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:") }) {
                         model.reviewDocker(DockerCleanupSelection(images: true, containers: true))
                     }
                 }
@@ -232,7 +237,7 @@ struct DockerPage: View {
                     ListItemRow(isSelected: $model.dockerAnonymousVolumesSelected,
                                 name: L("\(anonymous.flatMap(\.volumes).count) anonymous volumes", "\(anonymous.flatMap(\.volumes).count) volume ẩn danh"),
                                 detail: L("scratch data of removed containers", "dữ liệu tạm của container đã xoá"),
-                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: model.isCleaning) {
+                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning }) {
                         model.reviewDocker(DockerCleanupSelection(anonymousVolumes: true))
                     }
                 }
@@ -245,8 +250,8 @@ struct DockerPage: View {
                 ForEach(named, id: \.name) { volume in
                     ListItemRow(isSelected: $model[dockerVolume: volume.name], name: L("Volume \(volume.name)", "Volume \(volume.name)"),
                                 detail: L("no container uses it · may hold a database", "không container nào dùng · có thể chứa database"),
-                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: model.isCleaning,
-                                cleanupState: model.cleanupState(dockerPrefix: "removeVolume:" + volume.name)) {
+                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeVolume:" + volume.name) }) {
                         model.reviewDocker(DockerCleanupSelection(volumes: [volume.name]))
                     }
                 }
@@ -300,7 +305,7 @@ struct RestPage: View {
                 ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
                             detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
                             bytes: model.spaceBreakdown?.first { $0.kind == .system }?.bytes, actionTitle: L("Explain", "Giải thích"),
-                            isDisabled: model.explain.isRunning) { model.explainTheRest() }
+                            isDisabled: { model.explain.isRunning }) { model.explainTheRest() }
             }
         }
     }
@@ -319,7 +324,7 @@ private struct ExplainerBar: View {
         let explain = model.explain
         HStack(spacing: 10) {
             if explain.isRunning {
-                ProgressView().controlSize(.small)
+                PageSpinner()
                 Text(L("Reading your home folder outside projects and caches…", "Đang đọc thư mục nhà, ngoài dự án và cache…"))
                     .font(.callout).foregroundStyle(.secondary)
                 Spacer()

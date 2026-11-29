@@ -72,7 +72,7 @@ struct MainWindow: View {
             .safeAreaInset(edge: .bottom) { MonitoringStatus().padding(10) }
         } detail: {
             let section = model.selectedSection ?? .overview
-            detail(section)
+            PageStack(model: model, section: section)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Palette.pageBackground.ignoresSafeArea())
                 // Always visible without scrolling: pinned to the bottom of the window. Its own view, so a
@@ -103,9 +103,41 @@ struct MainWindow: View {
         .doctorDialogs(model.doctor) { [model] in model.report }
         .id(model.settings.language)
     }
+}
+
+/// The pages stay alive, hidden: switching only shows another one (no rebuild, and each page keeps its
+/// scroll position). The shown page is built first, the others right after in the background.
+private struct PageStack: View {
+    let model: AppModel
+    let section: MainSection
+    @State private var opened: Set<MainSection> = []
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(MainSection.allCases.filter { opened.contains($0) || $0 == section }) { page in
+                let isShown = page == section
+                Self.page(page, model: model)
+                    .opacity(isShown ? 1 : 0)
+                    .allowsHitTesting(isShown)
+                    .accessibilityHidden(!isShown)
+                    .zIndex(isShown ? 1 : 0)
+                    .environment(\.isPageVisible, isShown)
+            }
+        }
+        .onChange(of: section, initial: true) { opened.insert(section) }
+        // Builds the other pages one by one shortly after the window opens, so the first visit of each
+        // is as fast as a return to it (each costs one layout pass, done while the user reads).
+        .task {
+            for page in MainSection.allCases where !opened.contains(page) {
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                opened.insert(page)
+            }
+        }
+    }
 
     @ViewBuilder
-    private func detail(_ section: MainSection) -> some View {
+    private static func page(_ section: MainSection, model: AppModel) -> some View {
         switch section {
         case .overview: OverviewView(model: model)
         case .projects: ProjectsPage(model: model)
@@ -114,6 +146,12 @@ struct MainWindow: View {
         case .rest: RestPage(model: model)
         }
     }
+}
+
+extension EnvironmentValues {
+    /// False on pages kept alive behind the shown one (`PageStack`): views that follow fast-changing state
+    /// (scan and cleanup progress) skip reading it there, so hidden pages do not re-render with it.
+    @Entry var isPageVisible = true
 }
 
 /// What the bottom of the window shows: cleanup progress, the last cleanup's result, or the page's selection.
