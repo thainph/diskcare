@@ -106,6 +106,10 @@ final class AppModel {
     private static let exploredCoverage = "exploredCoverage"
     /// Free space fell without explanation since the last exploration: the Rest page explores when it shows.
     private static let explainWanted = "explainWanted"
+    /// Kept in UserDefaults across launches; observed by the Rest page, which explores when it shows or is shown.
+    private(set) var isExplainWanted = UserDefaults.standard.bool(forKey: AppModel.explainWanted) {
+        didSet { UserDefaults.standard.set(isExplainWanted, forKey: Self.explainWanted) }
+    }
     /// Free-space check interval: resource values only, no scanning. The system may fire it up to
     /// `spaceCheckLeeway` late to batch the wakeup with others.
     static let spaceCheckInterval: TimeInterval = 15 * 60
@@ -454,7 +458,7 @@ final class AppModel {
             let changed = UserDefaults.standard.string(forKey: Self.exploredCoverage) != coverage
             if !result.cancelled {
                 UserDefaults.standard.set(coverage, forKey: Self.exploredCoverage)
-                UserDefaults.standard.removeObject(forKey: Self.explainWanted)
+                if isExplainWanted { isExplainWanted = false }
             }
             growth.didExplain(result, forgetEarlier: changed && !result.cancelled)
         }
@@ -477,7 +481,7 @@ final class AppModel {
         guard baseline.shouldExplore(availableBytes: space.availableBytes, knownBytes: knownBytes, totalBytes: space.totalBytes) else { return }
         // Once per drop: the next notification needs another drop of the same size.
         saveExploreBaseline(now)
-        UserDefaults.standard.set(true, forKey: Self.explainWanted)
+        isExplainWanted = true
         guard settings.notifyGrowth else { return }
         let content = UNMutableNotificationContent()
         let lost = ByteFormat.string(baseline.availableBytes - space.availableBytes)
@@ -489,7 +493,7 @@ final class AppModel {
 
     /// Explores once the Rest page shows after an unexplained drop in free space (`notifyIfUnexplained`).
     func explainIfWanted() {
-        guard UserDefaults.standard.bool(forKey: Self.explainWanted), report != nil, !explain.isRunning else { return }
+        guard isExplainWanted, report != nil, !explain.isRunning else { return }
         Task { await explainDiskUsage(priority: .userInitiated) }
     }
 

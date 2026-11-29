@@ -233,50 +233,116 @@ private func write(_ path: String, bytes: Int) throws {
     }
 }
 
-private final class FreeSpace: @unchecked Sendable {
-    private let lock = NSLock()
-    private var bytes: Int64 = 100_000_000_000
-    var value: Int64 {
-        get { lock.withLock { bytes } }
-        set { lock.withLock { bytes = newValue } }
-    }
-}
-
 @Suite struct GrowthBoundTests {
-    @Test func droppedEventsWalkOnlyWhenTheVolumeLostEnough() async throws {
+    /// The FSEvents batch for a subtree whose events were dropped.
+    private func dropped(_ path: String) -> FSEventBatch {
+        FSEventBatch(directories: [], subtreesChanged: [path], rootChanged: false, historyDone: false, lastEventID: 0)
+    }
+
+    @Test func droppedEventsWalkEvenWhenFreeSpaceIsOffset() async throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(atPath: root) }
         try write(root + "/rust/Cargo.toml", bytes: 10)
         try write(root + "/rust/target/debug/a.bin", bytes: 100_000)
+        try write(root + "/elsewhere/old.iso", bytes: 4_000_000)
+        let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
+
+        var configuration = GrowthWatcher.Configuration()
+        configuration.settleSeconds = 0.05
+        configuration.windowGrowthBytes = 2_000_000
+        configuration.droppedEventsWalkInterval = 0.3
+        let alerts = Collected<GrowthWatcher.Alert>()
+        let watcher = GrowthWatcher(report: report, configuration: configuration, onAlert: alerts.append)
+
+        // The artifact grows 3 MB while 4 MB are freed elsewhere: free space went up, the events were lost.
+        try write(root + "/rust/target/debug/big.bin", bytes: 3_000_000)
+        try FileManager.default.removeItem(atPath: root + "/elsewhere/old.iso")
+        watcher.ingest(dropped(root))
+
+        let alerted = await alerts.wait(timeout: 5) { !$0.isEmpty }
+        #expect(alerted)
+        #expect(alerts.all.first?.measurement.path == root + "/rust/target")
+        #expect((alerts.all.first?.measurement.bytes ?? 0) >= 3_000_000)
+    }
+
+    @Test func droppedEventsWalkAnArtifactAtMostOncePerInterval() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
         try write(root + "/web/package.json", bytes: 10)
         try write(root + "/web/node_modules/x/index.js", bytes: 100_000)
         let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
 
         var configuration = GrowthWatcher.Configuration()
         configuration.settleSeconds = 0.05
-        configuration.windowGrowthBytes = 2_000_000
-        let free = FreeSpace()
-        let walks = Collected<String>()
+        configuration.droppedEventsWalkInterval = 1.5
+        let walks = Collected<Date>()
         let watcher = GrowthWatcher(report: report, configuration: configuration, measure: { path in
-            walks.append(path)
+            walks.append(Date())
             return GrowthWatcher.measure(path)
-        }, volumeFreeBytes: { _ in free.value }, onAlert: { _ in })
+        }, onAlert: { _ in })
+
+        // Right after the scan: waits for the interval since the scan, then one walk for both drops.
+        watcher.ingest(dropped(root))
+        watcher.ingest(dropped(root))
+        _ = await walks.wait(timeout: 5) { !$0.isEmpty }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(walks.all.count == 1)
+        #expect((walks.all.first?.timeIntervalSince(report.scannedAt) ?? 0) >= 1.4)
+
+        // Another drop right after that walk: deferred again, not skipped.
+        watcher.ingest(dropped(root))
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(walks.all.count == 1)
+        _ = await walks.wait(timeout: 5) { $0.count >= 2 }
+        #expect(walks.all.count == 2)
+    }
+
+    @Test func newProjectInAFolderWithoutProjectsIsDiscovered() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try write(root + "/Code/web/package.json", bytes: 10)
+        try write(root + "/Code/web/node_modules/x/index.js", bytes: 1_000)
+        let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
+
+        var configuration = GrowthWatcher.Configuration()
+        configuration.latency = 0.2
+        configuration.discoveryLatency = 0.5
+        configuration.settleSeconds = 0.3
+        configuration.windowGrowthBytes = 2_000_000
+        let alerts = Collected<GrowthWatcher.Alert>()
+        let watcher = GrowthWatcher(report: report, configuration: configuration, onAlert: alerts.append)
+        #expect(watcher.watchedPaths == [root + "/Code/web"])
         #expect(watcher.start())
         defer { watcher.stop() }
-        let dropped = FSEventBatch(directories: [], subtreesChanged: [root], rootChanged: false, historyDone: false, lastEventID: 0)
+        try await Task.sleep(for: .milliseconds(300))
 
-        // FSEvents lost track of the whole root, but the volume lost only 500 KB: no artifact can have grown 2 MB.
-        free.value -= 500_000
-        watcher.ingest(dropped)
+        // A first project under ~/Other, outside every watched folder.
+        try write(root + "/Other/rust/Cargo.toml", bytes: 10)
+        try write(root + "/Other/rust/target/release/app", bytes: 3_000_000)
+
+        let alerted = await alerts.wait(timeout: 20) { $0.contains { $0.measurement.path == root + "/Other/rust/target" } }
+        #expect(alerted, "alerts: \(alerts.all.map(\.measurement.path))")
+        #expect(watcher.trackedCount == 2)
+    }
+
+    @Test func discoveryStreamLeavesWatchedFoldersToTheMainStream() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try write(root + "/Code/rust/Cargo.toml", bytes: 10)
+        try write(root + "/Code/rust/target/debug/a.bin", bytes: 100_000)
+        let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
+        var configuration = GrowthWatcher.Configuration()
+        configuration.settleSeconds = 0.05
+        configuration.windowGrowthBytes = 1
+        let walks = Collected<String>()
+        let watcher = GrowthWatcher(report: report, configuration: configuration, measure: { walks.append($0); return 0 }, onAlert: { _ in })
+        #expect(watcher.watchedPaths == [root + "/Code/rust"])
+
+        try write(root + "/Code/rust/target/debug/b.bin", bytes: 100_000)
+        watcher.ingestDiscovery(FSEventBatch(directories: [root + "/Code/rust/target/debug", root + "/.cache/x"], subtreesChanged: [root],
+                                             rootChanged: false, historyDone: false, lastEventID: 0))
         try await Task.sleep(for: .milliseconds(500))
-        #expect(walks.all.isEmpty)
-
-        // Another 3 MB gone: every artifact below may have grown enough, so each is walked once.
-        free.value -= 3_000_000
-        watcher.ingest(dropped)
-        _ = await walks.wait(timeout: 5) { $0.count >= 2 }
-        #expect(Set(walks.all) == [root + "/rust/target", root + "/web/node_modules"])
-        #expect(walks.all.count == 2)
+        #expect(walks.all.isEmpty, "covered by the main stream")
     }
 
     @Test func countsOnlyTheFilesDirectlyInADirectory() throws {
