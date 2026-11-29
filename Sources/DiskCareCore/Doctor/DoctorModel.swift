@@ -190,6 +190,7 @@ public enum Doctor {
         PnpmGlobalVirtualStoreCheck(),
         DockerBuildCacheGCCheck(),
         TimeMachineSnapshotsCheck(),
+        WorktreeDuplicationCheck(),
     ]
 
     public static func run(report: ScanReport?) -> [CheckResult] {

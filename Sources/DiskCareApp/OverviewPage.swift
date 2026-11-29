@@ -445,9 +445,36 @@ struct GrowthFeedRow: View {
     var actionTitle: String?
     let perform: () -> Void
     var ignore: (() -> Void)?
+    /// A repository row shows the rows it groups.
+    @State private var showsChildren = false
 
     var body: some View {
         let abnormal = item.isAbnormal(at: sensitivity)
+        VStack(alignment: .leading, spacing: 0) {
+            row(abnormal: abnormal)
+            if showsChildren, let children = item.repository?.children {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(children) { child in
+                        HStack(spacing: 8) {
+                            Text(child.displayTitle).lineLimit(1).truncationMode(.middle)
+                            Text(child.path.map { shortPath($0) } ?? child.displayDetail)
+                                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                .help(child.path ?? child.displayDetail)
+                            Spacer(minLength: 8)
+                            Text(signedBytes(child.delta)).monospacedDigit()
+                        }
+                        .font(.caption)
+                    }
+                }
+                .padding(.leading, 26)
+                .padding(.trailing, 10)
+                .padding(.bottom, 8)
+            }
+        }
+        .background(abnormal ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func row(abnormal: Bool) -> some View {
         HStack(alignment: .center, spacing: 12) {
             RoundedRectangle(cornerRadius: 2).fill(item.category.color).frame(width: 4).padding(.vertical, 2)
                 .accessibilityHidden(true)
@@ -464,6 +491,17 @@ struct GrowthFeedRow: View {
                 if let reason = item.reasonText {
                     Text(reason).font(.caption.weight(abnormal ? .semibold : .regular))
                         .foregroundStyle(abnormal ? Color.orange : .secondary)
+                }
+                if let children = item.repository?.children {
+                    Button {
+                        showsChildren.toggle()
+                    } label: {
+                        Label(showsChildren ? L("Hide \(children.count) items", "Ẩn \(children.count) mục")
+                                            : L("Show \(children.count) items", "Xem \(children.count) mục"),
+                              systemImage: showsChildren ? "chevron.down" : "chevron.right")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
             Spacer(minLength: 8)
@@ -490,7 +528,6 @@ struct GrowthFeedRow: View {
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 10)
-        .background(abnormal ? Color.orange.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 

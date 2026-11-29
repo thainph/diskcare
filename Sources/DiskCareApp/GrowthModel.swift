@@ -34,6 +34,8 @@ final class GrowthModel {
 
     @ObservationIgnored private let store: HistoryStore?
     @ObservationIgnored private var watcher: GrowthWatcher?
+    /// New linked worktrees of every scanned repository (their `.git` directories, wherever they are).
+    @ObservationIgnored private var worktreeWatcher: WorktreeWatcher?
     @ObservationIgnored private var watched: (report: ScanReport, excludedPaths: Set<String>)?
     /// Holds (a running scan) plus history writes in flight: rebuilds wait until it drops to zero, so a
     /// scan that records projects, Docker and caches rebuilds the feed once.
@@ -153,6 +155,7 @@ final class GrowthModel {
     /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
     func startWatching(_ report: ScanReport, excludedPaths: Set<String> = [], replay: Bool = true) {
         watched = (report, excludedPaths)
+        startWatchingWorktrees(report)
         if let watcher, watcher.roots == report.roots {
             watcher.update(report: report)
             return
@@ -171,6 +174,27 @@ final class GrowthModel {
     func stopWatching() {
         watcher?.stop()
         watcher = nil
+        worktreeWatcher?.stop()
+        worktreeWatcher = nil
+    }
+
+    /// Watches the main checkout of every scanned repository for new worktrees (restarted when the set changes).
+    private func startWatchingWorktrees(_ report: ScanReport) {
+        let mains = Set(report.workspaces.filter { $0.kind == .repository }.map(\.path) + (report.repositories ?? []).map(\.mainPath))
+        guard Set(worktreeWatcher?.repositories ?? []) != Set(mains.map(ScanOptions.normalize)) else { return }
+        worktreeWatcher?.stop()
+        worktreeWatcher = nil
+        guard !mains.isEmpty else { return }
+        let watcher = WorktreeWatcher(repositories: Array(mains)) { [weak self] event in
+            Task { @MainActor in self?.handle(event) }
+        }
+        if watcher.start() { worktreeWatcher = watcher }
+    }
+
+    /// A worktree settled: worth a row and a notification when it is as large as a listed change.
+    private func handle(_ event: WorktreeWatcher.Event) {
+        guard event.bytes >= sensitivity.listMinimumBytes else { return }
+        handle(event.alert)
     }
 
     // MARK: Feed

@@ -406,3 +406,38 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(event.alert.reason == .worktreeAdded(count: 2))
     }
 }
+
+@Suite struct WorktreeDuplicationCheckTests {
+    private func checkout(_ path: String, main: Bool = false) -> WorktreeInfo {
+        WorktreeInfo(path: path, isMain: main, branch: nil, head: nil, isDetached: false, locked: nil, isPrunable: false,
+                     isOutsideScanRoots: false, totalBytes: GB, artifactBytes: GB, artifactCount: 1, lastActivityAt: nil,
+                     uncommittedChanges: 0, branchState: WorktreeBranchState())
+    }
+
+    private func artifact(_ path: String, _ kind: ArtifactKind, _ bytes: Int64) -> ArtifactEntry {
+        var totals = Totals()
+        totals.bytes = bytes
+        return ArtifactEntry(path: path, kind: kind, totals: totals, workspacePath: nil, projectLastChangeAt: nil)
+    }
+
+    @Test func sameLockfileAcrossWorktreesIsDuplicated() {
+        let checkouts = ["/r/app"] + (1...4).map { "/r/wt-\($0)" }
+        var artifacts = checkouts.map { artifact($0 + "/node_modules", .nodeModules, GB) }
+        artifacts += checkouts.prefix(3).map { artifact($0 + "/target", .cargoTarget, 3 * GB) }
+        artifacts.append(artifact("/r/wt-4/web/node_modules", .nodeModules, GB))  // only once: not a duplicate
+        var report = ScanReport(roots: ["/r"], scannedAt: Date(), stats: ScanStats(), gitDurationSeconds: 0, artifacts: artifacts, workspaces: [])
+        report.repositories = [RepositoryGroup(mainPath: "/r/app", worktrees: [checkout("/r/app", main: true)] + checkouts.dropFirst().map { checkout($0) })]
+        // wt-4 updated its dependencies: another lockfile.
+        let files: [String: String] = Dictionary(uniqueKeysWithValues: checkouts.map { ($0 + "/package-lock.json", $0 == "/r/wt-4" ? "v2" : "v1") })
+
+        let findings = WorktreeDuplicationCheck.findings(in: report) { files[$0].map { Data($0.utf8) } }
+        let duplicates = findings.first?.duplicates ?? []
+        #expect(duplicates.map(\.kind) == [.cargoTarget, .nodeModules])
+        #expect(duplicates[0].copies == 3 && duplicates[0].duplicateBytes == 6 * GB)
+        #expect(duplicates[1].copies == 4 && duplicates[1].duplicateBytes == 3 * GB && duplicates[1].lockfile == "package-lock.json")
+
+        var fewer = report
+        fewer.repositories = [RepositoryGroup(mainPath: "/r/app", worktrees: [checkout("/r/app", main: true)] + checkouts.dropFirst().prefix(3).map { checkout($0) })]
+        #expect(WorktreeDuplicationCheck.findings(in: fewer) { files[$0].map { Data($0.utf8) } }.isEmpty, "3 worktrees are not flagged")
+    }
+}
