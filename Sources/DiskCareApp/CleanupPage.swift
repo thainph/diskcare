@@ -82,7 +82,7 @@ struct CleanupPage: View {
             }
             if model.cleanupFilter == .projects {
                 Card(title: L("All projects", "Tất cả dự án"), systemImage: "list.bullet") {
-                    WorkspacesList(workspaces: (model.report?.workspaces ?? []).filter { search.isEmpty || matches($0.path) })
+                    WorkspacesList(workspaces: (model.report?.workspaces ?? []).filter { search.isEmpty || matches($0.path) }, model: model)
                 }
             }
         }

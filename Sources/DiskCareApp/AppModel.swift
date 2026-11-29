@@ -97,7 +97,8 @@ final class AppModel {
     var plan: [CleanupCandidate] {
         guard let report else { return [] }
         let key = PlanKey(scannedAt: report.scannedAt, idleDays: settings.idleDays,
-                          minimumMB: settings.minimumArtifactMB, worktrees: settings.removeMergedWorktrees)
+                          minimumMB: settings.minimumArtifactMB, worktrees: settings.removeMergedWorktrees,
+                          ignored: settings.ignoredProjects)
         if let cached = planCache, cached.key == key { return cached.plan }
         let plan = CleanupPlanner.plan(report, criteria: settings.criteria)
         planCache = (key, plan)
@@ -109,9 +110,28 @@ final class AppModel {
         let idleDays: Int
         let minimumMB: Int
         let worktrees: Bool
+        let ignored: Set<String>
     }
 
     @ObservationIgnored private var planCache: (key: PlanKey, plan: [CleanupCandidate])?
+
+    /// What can be cleaned by hand in each workspace (project list), memoized per scan.
+    var manualCandidates: [String: [CleanupCandidate]] {
+        guard let report else { return [:] }
+        if let cached = manualCache, cached.scannedAt == report.scannedAt { return cached.candidates }
+        let candidates = CleanupPlanner.manualCandidates(report)
+        manualCache = (report.scannedAt, candidates)
+        return candidates
+    }
+
+    @ObservationIgnored private var manualCache: (scannedAt: Date, candidates: [String: [CleanupCandidate]])?
+
+    /// Suggested items first, then anything picked by hand from the project list.
+    var selectableCandidates: [CleanupCandidate] {
+        let suggested = plan
+        let known = Set(suggested.map(\.path))
+        return suggested + manualCandidates.values.joined().filter { !known.contains($0.path) }
+    }
 
     // MARK: Snapshot
 
@@ -150,7 +170,7 @@ final class AppModel {
     }
 
     var selectedPlan: [CleanupCandidate] {
-        plan.filter { selectedPlanPaths.contains($0.path) }
+        selectableCandidates.filter { selectedPlanPaths.contains($0.path) }
     }
 
     var planBytes: Int64 { plan.reduce(0) { $0 + $1.bytes } }
@@ -184,6 +204,25 @@ final class AppModel {
     func selectAllPlan() { selectedPlanPaths = Set(plan.map(\.path)) }
 
     func selectNoPlan() { selectedPlanPaths.removeAll() }
+
+    /// Quick clean from the project list: pick exactly these project items, then review.
+    func reviewProjects(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        caches.selection.removeAll()
+        selectedPlanPaths = Set(paths)
+        isReviewing = true
+    }
+
+    /// Never suggest this project again (or undo it).
+    func setIgnored(_ path: String, _ ignored: Bool) {
+        if ignored {
+            settings.ignoredProjects.insert(path)
+            let inside = Set((manualCandidates[path] ?? []).map(\.path))
+            selectedPlanPaths.subtract(inside)
+        } else {
+            settings.ignoredProjects.remove(path)
+        }
+    }
 
     /// What "Clean safely" cleans: caches re-created automatically.
     var safeCleanBytes: Int64 { caches.report?.safeReclaimableBytes ?? 0 }

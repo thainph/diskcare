@@ -11,10 +11,13 @@ public struct CleanupCriteria: Sendable {
     public var mergedOnly: Bool
     /// Remove whole linked worktrees that are clean, merged and idle (`git worktree remove`).
     public var removeMergedWorktrees: Bool
+    /// Workspaces the user chose to never have suggested.
+    public var excludedWorkspaces: Set<String>
 
     public init(
         kinds: Set<ArtifactKind>? = nil, minimumIdleDays: Int = 30, minimumBytes: Int64 = 1_000_000,
-        includeDirty: Bool = false, mergedOnly: Bool = false, removeMergedWorktrees: Bool = false
+        includeDirty: Bool = false, mergedOnly: Bool = false, removeMergedWorktrees: Bool = false,
+        excludedWorkspaces: Set<String> = []
     ) {
         self.kinds = kinds
         self.minimumIdleDays = minimumIdleDays
@@ -22,6 +25,7 @@ public struct CleanupCriteria: Sendable {
         self.includeDirty = includeDirty
         self.mergedOnly = mergedOnly
         self.removeMergedWorktrees = removeMergedWorktrees
+        self.excludedWorkspaces = excludedWorkspaces
     }
 }
 
@@ -53,7 +57,7 @@ public enum CleanupPlanner {
         var removedWorktrees: [String] = []
 
         if criteria.removeMergedWorktrees {
-            for workspace in report.workspaces where workspace.kind == .worktree {
+            for workspace in report.workspaces where workspace.kind == .worktree && !criteria.excludedWorkspaces.contains(workspace.path) {
                 guard let git = workspace.git, git.uncommittedChanges == 0, let merged = git.mergedInto,
                       workspace.mainRepositoryPath != nil,
                       let idle = workspace.idleDays(now: now), idle >= criteria.minimumIdleDays,
@@ -72,6 +76,7 @@ public enum CleanupPlanner {
             guard artifact.kind.isRegenerable,
                   criteria.kinds?.contains(artifact.kind) ?? true,
                   artifact.totals.bytes >= criteria.minimumBytes || artifact.kind == .cleanupLeftover,
+                  !(artifact.workspacePath.map(criteria.excludedWorkspaces.contains) ?? false),
                   !removedWorktrees.contains(where: { artifact.path.hasPrefix($0) }) else { continue }
 
             let workspace = artifact.workspacePath.flatMap { workspaces[$0] }
@@ -112,5 +117,33 @@ public enum CleanupPlanner {
             ))
         }
         return candidates.sorted { $0.bytes > $1.bytes }
+    }
+
+    /// Everything that could be cleaned in each workspace, picked by hand: every regenerable
+    /// artifact whatever its size or age, plus removing a clean, merged linked worktree.
+    /// The plan's suggestions are a subset; the review sheet still confirms each one.
+    public static func manualCandidates(_ report: ScanReport, now: Date = Date()) -> [String: [CleanupCandidate]] {
+        let workspaces = Dictionary(report.workspaces.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        var result: [String: [CleanupCandidate]] = [:]
+        for artifact in report.artifacts where artifact.kind.isRegenerable && artifact.totals.bytes > 0 {
+            guard let path = artifact.workspacePath, let workspace = workspaces[path] else { continue }
+            result[path, default: []].append(CleanupCandidate(
+                action: .deleteArtifact, path: artifact.path, kind: artifact.kind,
+                bytes: artifact.totals.bytes, hardlinkedBytes: artifact.totals.hardlinkedBytes,
+                idleDays: workspace.idleDays(now: now), workspacePath: path,
+                mainRepositoryPath: workspace.mainRepositoryPath, reason: "picked by hand"
+            ))
+        }
+        for workspace in report.workspaces where workspace.kind == .worktree {
+            guard let git = workspace.git, git.uncommittedChanges == 0, let merged = git.mergedInto,
+                  workspace.mainRepositoryPath != nil else { continue }
+            result[workspace.path, default: []].append(CleanupCandidate(
+                action: .removeWorktree, path: workspace.path, kind: nil,
+                bytes: workspace.totals.bytes, hardlinkedBytes: workspace.totals.hardlinkedBytes,
+                idleDays: workspace.idleDays(now: now), workspacePath: workspace.path,
+                mainRepositoryPath: workspace.mainRepositoryPath, reason: "worktree clean, merged into \(merged), picked by hand"
+            ))
+        }
+        return result.mapValues { $0.sorted { $0.bytes > $1.bytes } }
     }
 }

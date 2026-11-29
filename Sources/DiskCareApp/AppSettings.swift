@@ -36,6 +36,10 @@ final class AppSettings {
     var scanIntervalHours: Int {
         didSet { defaults.set(scanIntervalHours, forKey: Keys.scanIntervalHours) }
     }
+    /// Projects the user asked never to suggest for cleanup (still listed, still cleanable by hand).
+    var ignoredProjects: Set<String> {
+        didSet { defaults.set(ignoredProjects.sorted(), forKey: Keys.ignoredProjects) }
+    }
     /// Interface language (English / Tiếng Việt / follow macOS).
     var language: AppLanguage {
         didSet { defaults.set(language.rawValue, forKey: AppLanguage.defaultsKey) }
@@ -68,6 +72,7 @@ final class AppSettings {
         criticalSpacePercent = defaults.integer(forKey: Keys.criticalSpacePercent)
         scanIntervalHours = defaults.integer(forKey: Keys.scanIntervalHours)
         hasCompletedWelcome = defaults.bool(forKey: Keys.hasCompletedWelcome)
+        ignoredProjects = Set(defaults.stringArray(forKey: Keys.ignoredProjects) ?? [])
         language = defaults.string(forKey: AppLanguage.defaultsKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
     }
 
@@ -75,7 +80,8 @@ final class AppSettings {
         CleanupCriteria(
             minimumIdleDays: idleDays,
             minimumBytes: Int64(minimumArtifactMB) * 1_000_000,
-            removeMergedWorktrees: removeMergedWorktrees
+            removeMergedWorktrees: removeMergedWorktrees,
+            excludedWorkspaces: ignoredProjects
         )
     }
 
@@ -106,5 +112,6 @@ final class AppSettings {
         static let criticalSpacePercent = "criticalSpacePercent"
         static let scanIntervalHours = "scanIntervalHours"
         static let hasCompletedWelcome = "hasCompletedWelcome"
+        static let ignoredProjects = "ignoredProjects"
     }
 }

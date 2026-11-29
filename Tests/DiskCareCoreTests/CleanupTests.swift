@@ -80,6 +80,38 @@ import Testing
         #expect(mergedOnly.map(\.path) == ["/w/wt/done/.terraform"])
     }
 
+    @Test func excludedWorkspacesAreNeverSuggested() {
+        let report = report(
+            workspaces: [workspace("/w/old", idle: 60), workspace("/w/wt/done", kind: .worktree, idle: 60, merged: "origin/main")],
+            artifacts: [
+                artifact(_path: "/w/old/node_modules", kind: .nodeModules, workspace: "/w/old"),
+                artifact(_path: "/w/wt/done/node_modules", kind: .nodeModules, workspace: "/w/wt/done"),
+            ]
+        )
+        let criteria = CleanupCriteria(minimumIdleDays: 30, removeMergedWorktrees: true, excludedWorkspaces: ["/w/old", "/w/wt/done"])
+        #expect(CleanupPlanner.plan(report, criteria: criteria, now: now).isEmpty)
+    }
+
+    @Test func manualCandidatesIncludeActiveWorkspaces() {
+        let report = report(
+            workspaces: [
+                workspace("/w/active", idle: 0),
+                workspace("/w/wt/done", kind: .worktree, idle: 1, merged: "origin/main"),
+                workspace("/w/wt/dirty", kind: .worktree, idle: 1, dirty: 2, merged: "origin/main"),
+            ],
+            artifacts: [
+                artifact(_path: "/w/active/node_modules", kind: .nodeModules, workspace: "/w/active", bytes: 10),
+                artifact(_path: "/w/active/.next", kind: .jsFrameworkBuild, workspace: "/w/active"),
+                artifact(_path: "/w/loose/target", kind: .cargoTarget, workspace: nil),
+            ]
+        )
+        let manual = CleanupPlanner.manualCandidates(report, now: now)
+        #expect(manual["/w/active"]?.map(\.path) == ["/w/active/.next", "/w/active/node_modules"])
+        #expect(manual["/w/wt/done"]?.map(\.action) == [.removeWorktree])
+        #expect(manual["/w/wt/dirty"] == nil)
+        #expect(manual.values.joined().contains { $0.path == "/w/loose/target" } == false)
+    }
+
     @Test func cleanerDeletesOnlyValidatedPathsInsideRoots() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("diskcare-clean-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: root) }
