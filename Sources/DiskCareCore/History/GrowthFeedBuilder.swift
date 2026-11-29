@@ -259,7 +259,8 @@ public enum GrowthFeedBuilder {
             // Scans from before `project_bytes` have one remainder: project folders, or all of home since the home scan.
             let legacyIsHome = latest.roots == [ScanOptions.normalize(NSHomeDirectory())]
             switch comparison.id {
-            case otherProjectFilesID, otherProjectsID where !legacyIsHome:
+            case otherProjectFilesID,
+                 otherProjectsID where !legacyIsHome:
                 return Row(comparison: comparison, title: "Other files in projects", detail: "Source and data, not build folders",
                            category: .projects, action: .reveal, path: rootPath, kind: .otherProjectFiles)
             case otherHomeFilesID, otherProjectsID:
