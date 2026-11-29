@@ -667,6 +667,62 @@ private func analyze(_ roots: [String]) -> ScanReport {
         #expect(event.bytes == 4 * GB)
         #expect(event.alert.reason == .worktreeAdded(count: 2))
     }
+
+    @Test func coveredRepositoriesListenToTheSharedStream() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        var configuration = WorktreeWatcher.Configuration()
+        configuration.settleSeconds = 0.05
+        let events = LockedArray<WorktreeWatcher.Event?>(repeating: nil, count: 1)
+        let watcher = WorktreeWatcher(repositories: [repo], configuration: configuration, coveredPaths: [scanned(base)],
+                                      measure: { _ in GB }) { event in events[0] = event }
+        #expect(watcher.uncoveredGitDirectories.isEmpty, "no stream of its own")
+        #expect(watcher.start())
+        defer { watcher.stop() }
+
+        try addWorktree(repo, at: base + "/wt-1", branch: "one", file: "1.txt")
+        // What the growth watcher's stream reports for `git worktree add`, among the files it wrote.
+        watcher.ingest(FSEventBatch(directories: [scanned(repo) + "/src", scanned(repo) + "/.git/worktrees/wt-1"], subtreesChanged: [],
+                                    rootChanged: false, historyDone: false, lastEventID: 0))
+        for _ in 0..<200 where events[0] == nil { Thread.sleep(forTimeInterval: 0.02) }
+        #expect(events[0]?.worktreePath == base + "/wt-1")
+    }
+
+    @Test func findsTheRepositoriesABatchTouches() {
+        let repos: Set<String> = ["/w/a", "/w/b", "/w/c", "/x/d"]
+        let batch = FSEventBatch(
+            directories: ["/w/a/.git", "/w/b/.git/worktrees/feature", "/w/c/.git/objects/ab", "/w/c/.github", "/w/a/src", "/w/e/.git"],
+            subtreesChanged: ["/x"], rootChanged: false, historyDone: false, lastEventID: 0
+        )
+        #expect(WorktreeWatcher.repositoriesWithWorktreeChanges(in: batch, among: repos) == ["/w/a", "/w/b", "/x/d"],
+                "objects and .github do not count; a dropped-events subtree covers the repositories below it")
+    }
+
+    @Test func sharesTheGrowthWatchersStream() async throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        let report = analyze([base])
+
+        var worktreeConfiguration = WorktreeWatcher.Configuration()
+        worktreeConfiguration.settleSeconds = 0.05
+        let events = LockedArray<WorktreeWatcher.Event?>(repeating: nil, count: 1)
+        var growthConfiguration = GrowthWatcher.Configuration()
+        growthConfiguration.latency = 0.2
+        let covered = GrowthWatcher.watchPaths(for: report, excludedPaths: [])
+        #expect(covered == [scanned(repo)])
+        let worktrees = WorktreeWatcher(repositories: [repo], configuration: worktreeConfiguration, coveredPaths: covered,
+                                        measure: { _ in GB }) { event in events[0] = event }
+        let growth = GrowthWatcher(report: report, configuration: growthConfiguration, onBatch: worktrees.ingest, onAlert: { _ in })
+        #expect(worktrees.start() && growth.start())
+        defer { growth.stop(); worktrees.stop() }
+        try await Task.sleep(for: .milliseconds(300))
+
+        try addWorktree(repo, at: base + "/wt-1", branch: "one", file: "1.txt")
+        for _ in 0..<1000 where events[0] == nil { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(events[0]?.worktreePath == base + "/wt-1")
+    }
 }
 
 @Suite struct WorktreeDuplicationCheckTests {

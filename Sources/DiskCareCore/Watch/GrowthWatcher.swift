@@ -1,14 +1,15 @@
 import CoreServices
 import Foundation
 
-/// Watches scanned roots with FSEvents and re-measures only the artifacts that changed,
-/// so fast growth (e.g. a Rust `target/` filling the disk) is reported within minutes.
+/// Watches the folders holding the scanned projects with FSEvents and re-measures only the artifacts that
+/// changed, so fast growth (e.g. a Rust `target/` filling the disk) is reported within minutes. The rest of
+/// the home folder (dotfile caches, browsers, editors) is not watched: it never wakes the app.
 ///
 /// Callbacks run on a private background queue; hop to the main actor for UI work.
 public final class GrowthWatcher: @unchecked Sendable {
     public struct Configuration: Sendable {
-        /// FSEvents coalescing delay.
-        public var latency: TimeInterval = 15
+        /// FSEvents coalescing delay: at most one wakeup per this many seconds while builds write.
+        public var latency: TimeInterval = 60
         /// Re-measure once an artifact has been quiet for this long…
         public var settleSeconds: TimeInterval = 30
         /// …but at least this often while it keeps changing (a long `cargo build`).
@@ -86,6 +87,8 @@ public final class GrowthWatcher: @unchecked Sendable {
     }
 
     public let roots: [String]
+    /// What the FSEvents stream watches (`watchPaths(for:excludedPaths:)`).
+    public let watchedPaths: [String]
     public let configuration: Configuration
     /// Subtrees ignored like in the scan (e.g. ~/Library when watching home).
     public let excludedPaths: Set<String>
@@ -93,6 +96,7 @@ public final class GrowthWatcher: @unchecked Sendable {
     private let history: HistoryStore?
     private let onMeasure: @Sendable ([Measurement]) -> Void
     private let onAlert: @Sendable (Alert) -> Void
+    private let onBatch: (@Sendable (FSEventBatch) -> Void)?
     private let queue = DispatchQueue(label: "dev.diskcare.growth-watcher", qos: .utility)
     private let measureQueue = DispatchQueue(label: "dev.diskcare.growth-measure", qos: .utility)
 
@@ -105,6 +109,8 @@ public final class GrowthWatcher: @unchecked Sendable {
     private var lastEventSave = Date.distantPast
     private var watcher: FSEventsWatcher?
 
+    /// The event id is also saved on `stop()`; between saves a crash only replays more.
+    static let eventIDSaveInterval: TimeInterval = 900
     private static let eventIDKey = "growthWatcher.lastEventID"
     private static let eventDatabaseKey = "growthWatcher.eventDatabaseUUID"
 
@@ -114,19 +120,23 @@ public final class GrowthWatcher: @unchecked Sendable {
     ///   - history: stores the FSEvents id between runs (optional).
     ///   - onMeasure: every batch of re-measured artifacts.
     ///   - onAlert: an artifact crossed the size threshold or grew too fast.
+    ///   - onBatch: every FSEvents batch, so another watcher can share the stream (`WorktreeWatcher.ingest`).
     public init(
         report: ScanReport,
         configuration: Configuration = Configuration(),
         excludedPaths: Set<String> = [],
         history: HistoryStore? = nil,
         onMeasure: @escaping @Sendable ([Measurement]) -> Void = { _ in },
+        onBatch: (@Sendable (FSEventBatch) -> Void)? = nil,
         onAlert: @escaping @Sendable (Alert) -> Void
     ) {
         roots = report.roots
         self.configuration = configuration
         self.excludedPaths = Set(excludedPaths.map(ScanOptions.normalize))
+        watchedPaths = Self.watchPaths(for: report, excludedPaths: self.excludedPaths)
         self.history = history
         self.onMeasure = onMeasure
+        self.onBatch = onBatch
         self.onAlert = onAlert
         tracked = Self.trackedArtifacts(of: report)
     }
@@ -143,8 +153,9 @@ public final class GrowthWatcher: @unchecked Sendable {
         queue.sync {
             guard watcher == nil else { return true }
             let since = configuration.replayFromLastRun ? storedEventID() : nil
+            guard !watchedPaths.isEmpty else { return false }
             let watcher = FSEventsWatcher(
-                paths: roots, sinceWhen: since, latency: configuration.latency, exclusionPaths: Self.exclusionOrder(excludedPaths)
+                paths: watchedPaths, sinceWhen: since, latency: configuration.latency, exclusionPaths: Self.exclusionOrder(excludedPaths)
             ) { [weak self] batch in
                 guard let self else { return }
                 queue.async { self.handle(batch) }
@@ -183,6 +194,33 @@ public final class GrowthWatcher: @unchecked Sendable {
         }
     }
 
+    /// The folders worth watching: the parent folder of every scanned project (so a fresh clone next to it
+    /// is discovered too), or the project itself when its parent is a scan root (never all of home). Artifacts
+    /// outside a project count like projects. Nested and excluded folders are dropped; with no project
+    /// at all, the roots themselves.
+    public static func watchPaths(for report: ScanReport, excludedPaths: Set<String>) -> [String] {
+        let roots = report.roots.map(ScanOptions.normalize)
+        func isInside(_ path: String, _ ancestor: String) -> Bool {
+            path.hasPrefix(ancestor == "/" ? "/" : ancestor + "/")
+        }
+        let excluded = excludedPaths.map(ScanOptions.normalize)
+        /// Below an exclusion of its own root (`~/Documents` does not hide the root `~/Documents/Code`).
+        func isExcluded(_ path: String, root: String) -> Bool {
+            excluded.contains { ($0 == path || isInside(path, $0)) && isInside($0, root) }
+        }
+        let projects = report.workspaces.map(\.path) + report.artifacts.filter { $0.workspacePath == nil }.map(\.path)
+        var candidates = Set<String>()
+        for project in projects.map(ScanOptions.normalize) {
+            // Checkouts measured outside the roots (`externalPaths`) are not watched: no artifact there is located.
+            guard let root = deepestRoot(containing: project, in: roots), project != root,
+                  !isExcluded(project, root: root) else { continue }
+            let parent = (project as NSString).deletingLastPathComponent
+            candidates.insert(parent != root && !isExcluded(parent, root: root) ? parent : project)
+        }
+        guard !candidates.isEmpty else { return roots }
+        return candidates.filter { path in !candidates.contains { $0 != path && isInside(path, $0) } }.sorted()
+    }
+
     /// Exclusions for FSEvents, busiest first: only 8 fit, and ~/Library alone is most of a home's churn.
     static func exclusionOrder(_ paths: Set<String>) -> [String] {
         let busiest = ["Library", ".Trash", "OrbStack", "Pictures", "Movies", "Music"]
@@ -208,6 +246,7 @@ public final class GrowthWatcher: @unchecked Sendable {
     // MARK: Event handling (on `queue`)
 
     private func handle(_ batch: FSEventBatch) {
+        onBatch?(batch)
         for directory in batch.directories {
             if let artifact = locate(directory) { pending.insert(artifact) }
         }
@@ -216,7 +255,7 @@ public final class GrowthWatcher: @unchecked Sendable {
             let prefix = directory == "/" ? "/" : directory + "/"
             for path in tracked.keys where path.hasPrefix(prefix) { pending.insert(path) }
         }
-        if batch.historyDone || Date().timeIntervalSince(lastEventSave) > 60 {
+        if batch.historyDone || Date().timeIntervalSince(lastEventSave) > Self.eventIDSaveInterval {
             lastEventSave = Date()
             saveEventID(batch.lastEventID)
         }

@@ -135,6 +135,99 @@ private func write(_ path: String, bytes: Int) throws {
         #expect(alerts.all.first?.measurement.baselineBytes == 0)
         #expect(watcher.trackedCount == 1)
     }
+
+    @Test func foldersWithoutProjectsNeverReachTheWatcher() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try write(root + "/web/package.json", bytes: 10)
+        try write(root + "/web/node_modules/x/index.js", bytes: 1_000)
+        try write(root + "/.cache/tool/blob", bytes: 10)
+        let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
+
+        var configuration = GrowthWatcher.Configuration()
+        configuration.latency = 0.2
+        let batches = Collected<FSEventBatch>()
+        let watcher = GrowthWatcher(report: report, configuration: configuration, onBatch: batches.append, onAlert: { _ in })
+        #expect(watcher.watchedPaths == [root + "/web"])
+        #expect(watcher.start())
+        defer { watcher.stop() }
+        try await Task.sleep(for: .milliseconds(300))
+
+        // Churn outside any project first (a tool cache, a dotfile in the root), then a project change.
+        try write(root + "/.cache/tool/blob2", bytes: 100_000)
+        try write(root + "/.zsh_history", bytes: 100)
+        try await Task.sleep(for: .milliseconds(800))
+        try write(root + "/web/node_modules/x/more.js", bytes: 1_000)
+
+        let seen = await batches.wait(timeout: 20) { $0.contains { $0.directories.contains(root + "/web/node_modules/x") } }
+        #expect(seen)
+        let reported = batches.all.flatMap { $0.directories.union($0.subtreesChanged) }
+        #expect(reported.allSatisfy { $0.hasPrefix(root + "/web") }, "reported: \(reported)")
+    }
+
+    @Test func replaysChangesMadeWhileStopped() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try write(root + "/rust/Cargo.toml", bytes: 10)
+        try write(root + "/rust/target/debug/a.bin", bytes: 100_000)
+        let report = await DiskAnalyzer.analyze(ScanOptions(roots: [root]), inspectGit: false)
+        let history = try HistoryStore(path: root + "-history.sqlite")
+        defer { try? FileManager.default.removeItem(atPath: root + "-history.sqlite") }
+
+        var configuration = GrowthWatcher.Configuration()
+        configuration.latency = 0.2
+        configuration.settleSeconds = 0.3
+        configuration.windowGrowthBytes = 2_000_000
+        let first = GrowthWatcher(report: report, configuration: configuration, history: history, onAlert: { _ in })
+        #expect(first.start())
+        try await Task.sleep(for: .milliseconds(300))
+        first.stop()
+
+        // The app is not running: a build fills `target/`.
+        try write(root + "/rust/target/debug/big.bin", bytes: 5_000_000)
+        try await Task.sleep(for: .milliseconds(500))
+
+        let alerts = Collected<GrowthWatcher.Alert>()
+        let second = GrowthWatcher(report: report, configuration: configuration, history: history, onAlert: alerts.append)
+        #expect(second.start())
+        defer { second.stop() }
+        let alerted = await alerts.wait(timeout: 20) { $0.contains { $0.measurement.path == root + "/rust/target" } }
+        #expect(alerted)
+    }
+}
+
+@Suite struct WatchPathTests {
+    private func report(roots: [String], workspaces: [String], looseArtifacts: [String] = []) -> ScanReport {
+        let entries = workspaces.map {
+            WorkspaceEntry(path: $0, kind: .repository, mainRepositoryPath: nil, totals: Totals(), artifactBytes: 0, artifactCount: 0, lastSourceChangeAt: nil)
+        }
+        let artifacts = looseArtifacts.map { ArtifactEntry(path: $0, kind: .nodeModules, totals: Totals(), workspacePath: nil, projectLastChangeAt: nil) }
+        return ScanReport(roots: roots, scannedAt: Date(), stats: ScanStats(), gitDurationSeconds: 0, artifacts: artifacts, workspaces: entries)
+    }
+
+    @Test func watchesTheFoldersHoldingProjectsNotAllOfHome() {
+        let home = "/Users/u"
+        let report = report(roots: [home], workspaces: [
+            home + "/Workspace/a", home + "/Workspace/client/b", home + "/Tools/c", home + "/solo", home + "/.oh-my-zsh",
+        ], looseArtifacts: [home + "/Sites/blog/node_modules"])
+        #expect(GrowthWatcher.watchPaths(for: report, excludedPaths: [home + "/Library"]) == [
+            home + "/.oh-my-zsh", home + "/Sites/blog", home + "/Tools", home + "/Workspace", home + "/solo",
+        ], "parents of projects, nested ones merged, the project itself when its parent is home")
+    }
+
+    @Test func excludedAndExternalProjectsAreNotWatched() {
+        let home = "/Users/u"
+        let report = report(roots: [home, home + "/Documents/Code"], workspaces: [
+            home + "/Documents/Code/app", home + "/Documents/Other/x", home + "/Big/proj", "/Volumes/ext/repo",
+        ])
+        let excluded: Set<String> = [home + "/Documents", home + "/Big"]
+        #expect(GrowthWatcher.watchPaths(for: report, excludedPaths: excluded) == [home + "/Documents/Code/app"],
+                "a privacy root below an excluded folder still counts; its parent is a root")
+    }
+
+    @Test func withoutProjectsTheRootsAreWatched() {
+        #expect(GrowthWatcher.watchPaths(for: report(roots: ["/Users/u"], workspaces: []), excludedPaths: []) == ["/Users/u"])
+    }
 }
 
 @Suite struct WatchExclusionTests {
