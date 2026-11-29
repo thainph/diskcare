@@ -68,6 +68,10 @@ final class AppModel {
     var worktreeSelection: Set<String> = []
     /// Repository cards expanded on the Projects page (main checkout or repository paths).
     var expandedRepositories: Set<String> = []
+    /// Long worktree sections opened past their first rows ("Show N more"), by section id.
+    var expandedWorktreeSections: Set<String> = []
+    /// The last worktree ticked by hand: a shift-click selects the rows between it and the clicked one.
+    @ObservationIgnored var worktreeSelectionAnchor: String?
     /// Repository card to scroll to once (an abnormal row's "Show").
     var worktreeFocus: String?
     /// Docker parts ticked on the Docker page; the build cache is preselected.
