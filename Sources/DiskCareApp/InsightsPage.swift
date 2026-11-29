@@ -13,10 +13,18 @@ struct InsightsPage: View {
                 subtitle: L("How free space changed, what grows fastest and where the rest of the disk goes.",
                             "Dung lượng trống thay đổi ra sao, cái gì tăng nhanh nhất và phần còn lại của ổ nằm ở đâu.")
             )
+        } content: {
             FreeSpaceHistoryCard(model: model)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 18, alignment: .top)], alignment: .leading, spacing: 18) {
-                growingCard
-                ExplainCard(model: model)
+            // Two equal columns that share the full width; stacked when the window is narrow.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 18) {
+                    growingCard.frame(minWidth: 340, maxWidth: .infinity)
+                    ExplainCard(model: model).frame(minWidth: 340, maxWidth: .infinity)
+                }
+                VStack(alignment: .leading, spacing: 18) {
+                    growingCard
+                    ExplainCard(model: model)
+                }
             }
         }
     }

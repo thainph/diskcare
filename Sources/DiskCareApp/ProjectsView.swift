@@ -165,10 +165,11 @@ struct WorkspacesList: View {
             if rows.isEmpty {
                 Text(L("No projects found.", "Không tìm thấy dự án nào.")).foregroundStyle(.secondary).padding(.vertical, 12)
             }
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array((showAll ? rows : Array(rows.prefix(collapsedCount))).enumerated()), id: \.element.id) { index, workspace in
                     if index > 0 { Divider() }
-                    WorkspaceRowView(workspace: workspace, suggested: suggested[workspace.path] ?? [], model: model)
+                    WorkspaceRowView(workspace: workspace, suggested: suggested[workspace.path] ?? [],
+                                     showsTotal: sort == .total, model: model)
                         .padding(.vertical, 8)
                 }
             }
@@ -238,6 +239,8 @@ struct WorkspaceRowView: View {
     let workspace: WorkspaceEntry
     /// Build folders the plan suggests for this project (idle long enough).
     let suggested: [CleanupCandidate]
+    /// Sorted by total size: the total is the prominent number, so the order reads at a glance.
+    var showsTotal = false
     @Bindable var model: AppModel
     @State private var showClean = false
 
@@ -266,9 +269,11 @@ struct WorkspaceRowView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(ByteFormat.string(workspace.artifactBytes)).font(.body.weight(.semibold)).monospacedDigit()
-                Text(L("build files", "file build")).font(.caption2).foregroundStyle(.secondary)
-                Text(L("total \(ByteFormat.string(workspace.totals.bytes))", "tổng \(ByteFormat.string(workspace.totals.bytes))"))
+                let build = ByteFormat.string(workspace.artifactBytes)
+                let total = ByteFormat.string(workspace.totals.bytes)
+                Text(showsTotal ? total : build).font(.body.weight(.semibold)).monospacedDigit()
+                Text(showsTotal ? L("total", "tổng") : L("build files", "file build")).font(.caption2).foregroundStyle(.secondary)
+                Text(showsTotal ? L("build files \(build)", "file build \(build)") : L("total \(total)", "tổng \(total)"))
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
             .fixedSize()

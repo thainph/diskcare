@@ -10,26 +10,28 @@ struct CleanupPage: View {
     @State private var search = ""
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    header
-                    if let message = model.lastCleanupMessage {
-                        StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
+        VStack(spacing: 0) {
+            PinnedHeader { header }
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if let message = model.lastCleanupMessage {
+                            StatusBanner(message: message, isError: message.contains(L("Failed", "Lỗi"))) { model.dismissCleanupMessage() }
+                        }
+                        if let status = model.scanStatus {
+                            Card { ScanStatusView(status: status) }
+                        }
+                        content
                     }
-                    if let status = model.scanStatus {
-                        Card { ScanStatusView(status: status) }
-                    }
-                    content
+                    .padding(Metrics.pagePadding)
+                    .padding(.bottom, 96)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(Metrics.pagePadding)
-                .padding(.bottom, 96)
-                .frame(maxWidth: 1080, alignment: .leading)
-            }
-            if model.cleanupFilter != .docker {
-                SelectionBar(model: model)
-                    .padding(.horizontal, Metrics.pagePadding)
-                    .padding(.bottom, 18)
+                if model.cleanupFilter != .docker {
+                    SelectionBar(model: model)
+                        .padding(.horizontal, Metrics.pagePadding)
+                        .padding(.bottom, 18)
+                }
             }
         }
     }
