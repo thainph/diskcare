@@ -97,15 +97,19 @@ final class AppModel {
     }
 
     private var scheduler: NSBackgroundActivityScheduler?
-    @ObservationIgnored private var spaceMonitor: Task<Void, Never>?
+    @ObservationIgnored private var spaceMonitor: CoalescingTimer?
     @ObservationIgnored var didStart = false
     private static let spaceAlertState = "spaceAlertState"
     /// Free space and known bytes at the last exploration (`ExploreTrigger`).
     private static let exploreBaseline = "exploreBaseline"
     /// Project scan roots and exclusions of the last recorded exploration.
     private static let exploredCoverage = "exploredCoverage"
-    /// Free-space check interval: resource values only, no scanning.
-    static let spaceCheckInterval: Duration = .seconds(15 * 60)
+    /// Free space fell without explanation since the last exploration: the Rest page explores when it shows.
+    private static let explainWanted = "explainWanted"
+    /// Free-space check interval: resource values only, no scanning. The system may fire it up to
+    /// `spaceCheckLeeway` late to batch the wakeup with others.
+    static let spaceCheckInterval: TimeInterval = 15 * 60
+    static let spaceCheckLeeway: TimeInterval = 3 * 60
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -130,6 +134,10 @@ final class AppModel {
                 // Row wording is part of the projects snapshot.
                 self?.refreshProjects()
             }
+        }
+        // Scans deferred on battery or in Low Power Mode catch up when it ends.
+        NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scanIfDue() }
         }
         // A Mac that sleeps a lot misses scheduled scans: catch up after wake.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -264,7 +272,29 @@ final class AppModel {
 
     private(set) var scanStatus: ScanStatus?
     /// Views showing `scanStatus` on screen (`followsScanProgress`); the detail is not refreshed without one.
-    @ObservationIgnored var scanProgressViewers = 0
+    @ObservationIgnored var scanProgressViewers = 0 {
+        didSet { updateProgressTicker() }
+    }
+    /// The running scan's counters, and the once-a-second task copying them into `scanStatus.detail`: it only
+    /// exists while a scan runs and a view shows it, so a background scan with the window closed never ticks.
+    @ObservationIgnored private var scanProgress: ScanProgress?
+    @ObservationIgnored private var progressTicker: Task<Void, Never>?
+
+    private func updateProgressTicker() {
+        let wanted = scanProgress != nil && scanProgressViewers > 0
+        if wanted, progressTicker == nil {
+            progressTicker = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let progress = self?.scanProgress else { return }
+                    self?.refreshStatusDetail(progress)
+                    try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(250))
+                }
+            }
+        } else if !wanted, let ticker = progressTicker {
+            ticker.cancel()
+            progressTicker = nil
+        }
+    }
 
     /// Scans step by step — the home folder, then Docker, then caches — never several at once.
     func performScan(priority: ScanPriority) async {
@@ -277,14 +307,11 @@ final class AppModel {
         let totalSteps = 3
         let progress = ScanProgress()
         // The file and repository counts, once a second and only while a window or the popover shows them.
-        let ticker = Task { [weak self] in
-            while !Task.isCancelled {
-                if let self, scanProgressViewers > 0 { refreshStatusDetail(progress) }
-                try? await Task.sleep(for: .seconds(1))
-            }
-        }
+        scanProgress = progress
+        updateProgressTicker()
         defer {
-            ticker.cancel()
+            scanProgress = nil
+            updateProgressTicker()
             scanStatus = nil
             isScanning = false
             growth.release()
@@ -359,13 +386,11 @@ final class AppModel {
 
     /// Checks free space every 15 minutes, independently of scans: records a sample, updates the
     /// forecast and sends low-space alerts.
+    /// Runs whatever the power source: low-space alerts must never wait.
     func startSpaceMonitor() {
         spaceMonitor?.cancel()
-        spaceMonitor = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.checkSpace()
-                try? await Task.sleep(for: Self.spaceCheckInterval)
-            }
+        spaceMonitor = CoalescingTimer(interval: Self.spaceCheckInterval, leeway: Self.spaceCheckLeeway, fireNow: true) { [weak self] in
+            Task { @MainActor in await self?.checkSpace() }
         }
     }
 
@@ -376,7 +401,7 @@ final class AppModel {
         if forecast != self.forecast { self.forecast = forecast }
         evaluateSpaceAlerts()
         postDailySummaryIfDue()
-        await exploreIfUnexplained(space)
+        notifyIfUnexplained(space)
     }
 
     // MARK: Growth feed
@@ -427,7 +452,10 @@ final class AppModel {
             // What the explorer reads depends on what the project scan covered; do not compare across a change.
             let coverage = (roots + ["exclude:"] + scope.userExcluded.sorted()).joined(separator: "\n")
             let changed = UserDefaults.standard.string(forKey: Self.exploredCoverage) != coverage
-            if !result.cancelled { UserDefaults.standard.set(coverage, forKey: Self.exploredCoverage) }
+            if !result.cancelled {
+                UserDefaults.standard.set(coverage, forKey: Self.exploredCoverage)
+                UserDefaults.standard.removeObject(forKey: Self.explainWanted)
+            }
             growth.didExplain(result, forgetEarlier: changed && !result.cancelled)
         }
         if let available = result?.volume?.availableBytes {
@@ -436,26 +464,33 @@ final class AppModel {
         return result
     }
 
-    /// Free space fell by `max(10 GB, 2%)` since the last exploration and the scans explain less
-    /// than half of it: look for it in the background and say where it went.
-    private func exploreIfUnexplained(_ space: VolumeSpace) async {
+    /// Free space fell by `max(10 GB, 2%)` since the last exploration and the scans explain less than half
+    /// of it: say so. The explorer reads the whole home folder and only reports, so it does not run in the
+    /// background: the Rest page runs it when it next shows (`explainIfWanted`), e.g. from this notification.
+    private func notifyIfUnexplained(_ space: VolumeSpace) {
         guard report != nil, !isScanning, !explain.isRunning else { return }
+        let now = ExploreTrigger(availableBytes: space.availableBytes, knownBytes: knownBytes)
         guard let baseline = loadExploreBaseline() else {
-            saveExploreBaseline(ExploreTrigger(availableBytes: space.availableBytes, knownBytes: knownBytes))
+            saveExploreBaseline(now)
             return
         }
-        guard baseline.shouldExplore(availableBytes: space.availableBytes, knownBytes: knownBytes, totalBytes: space.totalBytes),
-              let result = await explainDiskUsage(priority: .background), !result.cancelled, settings.notifyGrowth else { return }
+        guard baseline.shouldExplore(availableBytes: space.availableBytes, knownBytes: knownBytes, totalBytes: space.totalBytes) else { return }
+        // Once per drop: the next notification needs another drop of the same size.
+        saveExploreBaseline(now)
+        UserDefaults.standard.set(true, forKey: Self.explainWanted)
+        guard settings.notifyGrowth else { return }
         let content = UNMutableNotificationContent()
         let lost = ByteFormat.string(baseline.availableBytes - space.availableBytes)
         content.title = L("\(lost) of free space went somewhere new", "\(lost) dung lượng trống đã đi đâu đó mới")
-        let top = result.unexplained.prefix(3).map { "\($0.path.abbreviatingHome) \(ByteFormat.string($0.bytes))" }
-        content.body = top.isEmpty
-            ? L("Your projects and caches do not explain it. Open DiskCare › Everything else.",
-                "Dự án và cache không giải thích được. Mở DiskCare › Còn lại.")
-            : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ")
-                + L(". See DiskCare › Everything else.", ". Xem DiskCare › Còn lại.")
-        try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "explain", content: content, trigger: nil))
+        content.body = L("Your projects and caches do not explain it. Open DiskCare › Everything else to find where it went.",
+                         "Dự án và cache không giải thích được. Mở DiskCare › Còn lại để tìm xem nó đi đâu.")
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "explain", content: content, trigger: nil))
+    }
+
+    /// Explores once the Rest page shows after an unexplained drop in free space (`notifyIfUnexplained`).
+    func explainIfWanted() {
+        guard UserDefaults.standard.bool(forKey: Self.explainWanted), report != nil, !explain.isRunning else { return }
+        Task { await explainDiskUsage(priority: .userInitiated) }
     }
 
     private func loadExploreBaseline() -> ExploreTrigger? {
@@ -468,8 +503,10 @@ final class AppModel {
 
     /// Scans in the background right away when the last full scan is older than twice the schedule
     /// interval (launch, wake from sleep).
+    /// Waits on battery or in Low Power Mode while the results are recent enough (`BackgroundWorkPolicy`).
     func scanIfDue() {
-        guard ScanFreshness.isScanDue(lastScan: lastScanAt, intervalHours: settings.scanIntervalHours) else { return }
+        guard ScanFreshness.isScanDue(lastScan: lastScanAt, intervalHours: settings.scanIntervalHours),
+              !BackgroundWorkPolicy.shouldDeferScan(.current(), lastScan: lastScanAt) else { return }
         scan(priority: .background)
     }
 
@@ -483,7 +520,10 @@ final class AppModel {
         scheduler.qualityOfService = .background
         scheduler.schedule { [weak self] completion in
             Task { @MainActor in
-                await self?.performScan(priority: .background)
+                guard let self else { return completion(.finished) }
+                // On battery or in Low Power Mode the system asks again later.
+                if BackgroundWorkPolicy.shouldDeferScan(.current(), lastScan: self.lastScanAt) { return completion(.deferred) }
+                await self.performScan(priority: .background)
                 completion(.finished)
             }
         }

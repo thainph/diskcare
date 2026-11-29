@@ -352,6 +352,7 @@ private struct DockerSelectAll: View {
 /// Report only: app data, large folders the explorer found, and the system share nobody can measure.
 struct RestPage: View {
     @Bindable var model: AppModel
+    @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
         ShownValue(read: {
@@ -359,6 +360,8 @@ struct RestPage: View {
         }) { shown in
             content(explanation: shown.explanation, apps: shown.apps, systemBytes: shown.systemBytes)
         }
+        // The explorer runs on demand: an unexplained drop in free space is looked into once the page shows.
+        .onChange(of: isVisible, initial: true) { _, shown in if shown { model.explainIfWanted() } }
     }
 
     private func content(explanation: DiskExplanation?, apps: [CacheItem], systemBytes: Int64?) -> some View {

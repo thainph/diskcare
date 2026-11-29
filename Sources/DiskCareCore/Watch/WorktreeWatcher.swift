@@ -1,13 +1,15 @@
 import Foundation
 
 /// Watches repositories' git directories and reports each linked worktree created while it runs, once
-/// it has settled (checkout done, dependencies installed), with its measured size.
+/// it has settled (checkout done, dependencies installed), with its measured size. Git directories inside
+/// `coveredPaths` get their events from another stream (`ingest`, fed by `GrowthWatcher`); only the others
+/// get a stream of their own, so git activity wakes the app once, not twice.
 ///
 /// Callbacks run on a private background queue; hop to the main actor for UI work.
 public final class WorktreeWatcher: @unchecked Sendable {
     public struct Configuration: Sendable {
-        /// FSEvents coalescing delay.
-        public var latency: TimeInterval = 10
+        /// FSEvents coalescing delay; a new worktree is measured only after `settleSeconds` anyway.
+        public var latency: TimeInterval = 60
         /// First measurement this long after the worktree appears, then again at the same interval…
         public var settleSeconds: TimeInterval = 120
         /// …until two measurements agree within this fraction (or 10 MB)…
@@ -40,6 +42,8 @@ public final class WorktreeWatcher: @unchecked Sendable {
 
     public let repositories: [String]
     public let configuration: Configuration
+    /// Folders another stream already watches and feeds in through `ingest`.
+    public let coveredPaths: [String]
 
     private let onAdded: @Sendable (Event) -> Void
     private let measure: @Sendable (String) -> Int64
@@ -54,14 +58,16 @@ public final class WorktreeWatcher: @unchecked Sendable {
 
     /// - Parameters:
     ///   - repositories: main checkouts (their `.git` directories are watched).
+    ///   - coveredPaths: folders whose events arrive through `ingest` instead (`GrowthWatcher.watchedPaths`).
     ///   - measure: size of a worktree; defaults to the bulk scanner at background priority.
     public init(
-        repositories: [String], configuration: Configuration = Configuration(),
+        repositories: [String], configuration: Configuration = Configuration(), coveredPaths: [String] = [],
         measure: @escaping @Sendable (String) -> Int64 = WorktreeWatcher.measure,
         onAdded: @escaping @Sendable (Event) -> Void
     ) {
         self.repositories = Array(Set(repositories.map(ScanOptions.normalize))).sorted()
         self.configuration = configuration
+        self.coveredPaths = coveredPaths.map(ScanOptions.normalize)
         self.measure = measure
         self.onAdded = onAdded
         for repository in self.repositories {
@@ -73,15 +79,22 @@ public final class WorktreeWatcher: @unchecked Sendable {
         watcher?.stop()
     }
 
+    /// Git directories that need a stream of their own: existing ones outside `coveredPaths`.
+    public var uncoveredGitDirectories: [String] {
+        repositories.map { $0 + "/.git" }.filter { path in
+            var isDirectory: ObjCBool = false
+            return !coveredPaths.contains { path.hasPrefix($0 == "/" ? "/" : $0 + "/") }
+                && FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+        }
+    }
+
+    /// Starts the stream for the uncovered git directories, if there are any.
     @discardableResult
     public func start() -> Bool {
         queue.sync {
             guard watcher == nil else { return true }
-            let gitDirs = repositories.map { $0 + "/.git" }.filter { path in
-                var isDirectory: ObjCBool = false
-                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
-            }
-            guard !gitDirs.isEmpty else { return false }
+            let gitDirs = uncoveredGitDirectories
+            guard !gitDirs.isEmpty else { return !repositories.isEmpty }
             let watcher = FSEventsWatcher(paths: gitDirs, latency: configuration.latency) { [weak self] batch in
                 guard let self else { return }
                 queue.async { self.handle(batch) }
@@ -116,15 +129,40 @@ public final class WorktreeWatcher: @unchecked Sendable {
         FileSystemScanner.scan(ScanOptions(roots: [path], workerCount: 2, priority: .background)).stats.bytes
     }
 
+    /// A batch from a stream that covers some of the repositories (`coveredPaths`).
+    public func ingest(_ batch: FSEventBatch) {
+        queue.async { self.handle(batch) }
+    }
+
     // MARK: Event handling (on `queue`)
 
     private func handle(_ batch: FSEventBatch) {
-        let changed = batch.directories.union(batch.subtreesChanged)
-        for repository in repositories {
-            let gitDir = repository + "/.git"
-            guard changed.contains(where: { $0 == gitDir || $0 == gitDir + "/worktrees" || $0.hasPrefix(gitDir + "/worktrees/") }) else { continue }
+        for repository in Self.repositoriesWithWorktreeChanges(in: batch, among: Set(repositories)) {
             check(repository: repository)
         }
+    }
+
+    /// Repositories whose `.git` or `.git/worktrees…` changed, in one pass over the batch (a shared stream
+    /// reports every folder a build touched). Subtree changes above a `.git` count for the repositories below.
+    static func repositoriesWithWorktreeChanges(in batch: FSEventBatch, among repositories: Set<String>) -> Set<String> {
+        var found = Set<String>()
+        for directory in batch.directories.union(batch.subtreesChanged) {
+            let repository: Substring
+            if directory.hasSuffix("/.git") {
+                repository = directory.dropLast("/.git".count)
+            } else if let range = directory.range(of: "/.git/worktrees"),
+                      range.upperBound == directory.endIndex || directory[range.upperBound] == "/" {
+                repository = directory[..<range.lowerBound]
+            } else {
+                continue
+            }
+            if repositories.contains(String(repository)) { found.insert(String(repository)) }
+        }
+        for subtree in batch.subtreesChanged {
+            let prefix = subtree == "/" ? "/" : subtree + "/"
+            found.formUnion(repositories.filter { $0.hasPrefix(prefix) })
+        }
+        return found
     }
 
     /// Re-reads a repository's worktrees; new ones are measured once settled. Internal for tests.
