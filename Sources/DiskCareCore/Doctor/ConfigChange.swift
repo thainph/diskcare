@@ -137,8 +137,8 @@ public enum ProcessRunner {
             reader.signal()
         }
         if finished.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            _ = finished.wait(timeout: .now() + 1)
+            Subprocess.stop(process)
+            DiskCareLog.process.error("\(process.executableURL?.lastPathComponent ?? "", privacy: .public) timed out and was stopped")
             return nil
         }
         _ = reader.wait(timeout: .now() + 1)
@@ -171,8 +171,8 @@ public enum ProcessRunner {
             reader.signal()
         }
         if finished.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            _ = finished.wait(timeout: .now() + 1)
+            Subprocess.stop(process)
+            DiskCareLog.process.error("\(process.executableURL?.lastPathComponent ?? "", privacy: .public) timed out and was stopped")
             return nil
         }
         _ = reader.wait(timeout: .now() + 1)
