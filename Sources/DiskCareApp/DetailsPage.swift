@@ -37,8 +37,8 @@ struct DetailsPage: View {
         switch model.detailsTab {
         case .all: ""
         case .worktrees:
-            L("Repositories with several worktrees, each with its own build folders and dependencies. Includes worktrees outside your scan folders.",
-              "Các repository có nhiều worktree, mỗi worktree có thư mục build và dependency riêng. Gồm cả worktree ngoài thư mục quét.")
+            L("Repositories with several worktrees, each with its own build folders and dependencies. Includes worktrees outside your home folder or in excluded folders.",
+              "Các repository có nhiều worktree, mỗi worktree có thư mục build và dependency riêng. Gồm cả worktree ngoài thư mục nhà hoặc trong thư mục đã loại trừ.")
         case .history:
             L("How free space changed and everything that grew over the last \(model.growth.days) days, whatever the sensitivity.",
               "Dung lượng trống thay đổi ra sao và mọi mục đã tăng trong \(model.growth.days) ngày qua, không phụ thuộc độ nhạy.")

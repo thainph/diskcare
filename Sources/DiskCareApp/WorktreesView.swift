@@ -121,8 +121,8 @@ struct WorktreesTab: View {
                    "Mỗi worktree có bản riêng của node_modules, target và .terraform: \(ByteFormat.string(build)) thư mục build trong các worktree phụ."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if outside > 0 {
-                Text(L("\(outside) worktrees live outside your scan folders; DiskCare measured them anyway.",
-                       "\(outside) worktree nằm ngoài thư mục quét; DiskCare vẫn đo chúng."))
+                Text(L("\(outside) worktrees are outside the home scan (another volume, or an excluded folder); DiskCare measured them separately.",
+                       "\(outside) worktree nằm ngoài phạm vi quét thư mục nhà (ổ khác hoặc thư mục đã loại trừ); DiskCare đo riêng chúng."))
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
@@ -300,7 +300,7 @@ private struct WorktreeRow: View {
         }
         if worktree.isDirty { chips.append((L("uncommitted changes", "có thay đổi chưa commit"), .blue)) }
         if worktree.isLocked { chips.append((L("locked", "bị khoá"), .secondary)) }
-        if worktree.isOutsideScanRoots { chips.append((L("outside scan folders", "ngoài thư mục quét"), .secondary)) }
+        if worktree.isOutsideScanRoots { chips.append((L("outside the home scan", "ngoài phạm vi quét"), .secondary)) }
         return chips
     }
 }
