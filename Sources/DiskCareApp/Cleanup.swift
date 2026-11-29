@@ -11,14 +11,14 @@ struct ReviewRequest: Identifiable {
     var docker: DockerCleanupPlan?
     /// Shown under the list, in grey.
     var note: String
-    /// Selected worktrees that cannot be removed and are skipped.
-    var blockedWorktrees = 0
+    /// "Remove worktrees + builds": what happens to each picked item (the list is grouped by outcome).
+    var removalPlan: WorktreeRemovalPlan?
 
     var dockerBytes: Int64 { docker?.items.reduce(0) { $0 + ($1.estimatedBytes ?? 0) } ?? 0 }
     var bytes: Int64 { projects.reduce(0) { $0 + $1.bytes } + cacheTargets.reduce(0) { $0 + $1.bytes } + dockerBytes }
     var isEmpty: Bool { projects.isEmpty && cacheTargets.isEmpty && (docker?.items.isEmpty ?? true) }
-    /// Only worktree removals: the confirm button says "Remove N worktrees".
-    var removesWorktrees: Bool { !projects.isEmpty && projects.allSatisfy { $0.action == .removeWorktree } }
+    /// Removes worktree folders: the confirm button is red and names them.
+    var removesWorktrees: Bool { projects.contains { $0.action == .removeWorktree } }
 }
 
 /// The selection on one page, for the bar pinned to the bottom of the window.
@@ -26,13 +26,10 @@ struct PageSelection {
     var title: String
     var cleanTitle: String
     var cleanBytes: Int64
-    var removable = 0
-    var blocked = 0
-    /// Picked worktrees whose folder is gone ("Forget N missing worktrees").
-    var missing = 0
-    var showsRemove = false
-
-    var isEmpty: Bool { cleanBytes == 0 && removable == 0 && blocked == 0 && title.isEmpty }
+    /// Projects: "Remove worktrees + builds · N" (nil on the other pages).
+    var removeTitle: String?
+    /// Hover hint of the clean button.
+    var cleanHelp: String?
 }
 
 extension AppModel {
@@ -70,27 +67,22 @@ extension AppModel {
         ))
     }
 
-    /// `git worktree remove` of the picked worktrees that allow it; the others are counted as skipped.
-    func reviewWorktreeRemovals(_ candidates: [CleanupCandidate]? = nil) {
+    /// "Remove worktrees + builds" of these worktrees and build folders (the picked ones by default): removable
+    /// worktrees are removed (never `--force`), missing ones forgotten, the others only lose their build folders.
+    func reviewRemoval(worktrees: [WorktreeInfo]? = nil, builds: [CleanupCandidate]? = nil) {
         projectsNow()
-        let items = candidates ?? selectedWorktreeRemovals
-        // Missing worktrees are forgotten instead (`reviewPrunes`), not counted as blocked.
-        let blocked = candidates == nil ? selectedWorktrees.count - items.count - selectedMissingWorktrees.count : 0
+        let plan = removalPlan(worktrees: worktrees ?? selectedWorktrees, builds: builds ?? (worktrees == nil ? selectedRepositoryBuilds : []))
+        let removed = plan.removals.count, forgotten = plan.forgotten.count
         var request = ReviewRequest(
-            title: L("Remove \(items.count) worktrees", "Xoá \(items.count) worktree"),
-            projects: items,
-            note: L("Never uses --force.", "Không bao giờ dùng --force.")
+            title: removed > 0 ? L("Remove \(removed) worktrees + builds", "Xoá \(removed) worktree + build")
+                : forgotten > 0 ? L("Forget \(forgotten) missing worktrees + builds", "Gỡ \(forgotten) worktree đã mất + build")
+                : L("Clean build folders", "Dọn thư mục build"),
+            projects: plan.candidates,
+            note: L("Never uses --force: worktrees with changes, locked ones and the main checkout keep their folder and only lose their build folders. Branches and their commits stay.",
+                    "Không bao giờ dùng --force: worktree có thay đổi, đang khoá và worktree chính giữ nguyên thư mục, chỉ dọn build. Nhánh và commit vẫn còn.")
         )
-        request.blockedWorktrees = blocked
+        request.removalPlan = plan
         review(request)
-    }
-
-    func reviewPrunes(_ candidates: [CleanupCandidate]) {
-        review(ReviewRequest(
-            title: L("Forget missing worktrees", "Bỏ worktree đã mất thư mục"), projects: candidates,
-            note: L("git only forgets worktrees whose folder is gone; ones on an unplugged drive are kept. Frees no space.",
-                    "git chỉ bỏ bản ghi của worktree đã mất thư mục; worktree trên ổ ngoài chưa cắm được giữ lại. Không giải phóng dung lượng.")
-        ))
     }
 
     /// Caches ticked on the Caches page (or one row).
@@ -137,12 +129,13 @@ extension AppModel {
             if worktrees > 0 { parts.append(L("\(worktrees) worktrees", "\(worktrees) worktree")) }
             if folders > 0 { parts.append(L("\(folders) build folders", "\(folders) thư mục build")) }
             let builds = (selectedWorktreeBuilds + selectedRepositoryBuilds).reduce(Int64(0)) { $0 + $1.bytes }
-            let removable = selectedWorktreeRemovals.count, missing = selectedMissingWorktrees.count
+            // "Selected 9 worktrees · 20.0 GB build"
             return PageSelection(
-                title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · "),
-                cleanTitle: L("Clean builds \(ByteFormat.string(builds))", "Dọn build \(ByteFormat.string(builds))"),
-                cleanBytes: builds, removable: removable, blocked: worktrees - removable - missing, missing: missing,
-                showsRemove: worktrees > missing
+                title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · ") + " · " + L("\(ByteFormat.string(builds)) build", "\(ByteFormat.string(builds)) build"),
+                cleanTitle: L("Builds only · \(ByteFormat.string(builds))", "Chỉ dọn build · \(ByteFormat.string(builds))"),
+                cleanBytes: builds,
+                removeTitle: L("Remove worktrees + builds · \(worktrees + folders)", "Xoá worktree + build · \(worktrees + folders)"),
+                cleanHelp: L("Keeps the worktrees, code and branches", "Giữ worktree, code và nhánh")
             )
         case .caches:
             let targets = caches.selectedTargets
@@ -313,22 +306,17 @@ struct SelectionBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(L("Clear", "Bỏ chọn")) { model.clearSelection(section) }
                 .buttonStyle(ThemeButtonStyle(kind: .ghost))
-            if selection.missing > 0 {
-                Button(L("Forget \(selection.missing) missing worktrees", "Bỏ \(selection.missing) worktree đã mất")) {
-                    model.reviewPrunes(model.selectedPrunes)
-                }
-                .buttonStyle(ThemeButtonStyle(kind: .secondary))
-                .help(L("git worktree prune: forgets worktrees whose folder is gone", "git worktree prune: bỏ bản ghi của worktree đã mất thư mục"))
-            }
-            if selection.showsRemove {
-                Button(L("Remove \(selection.removable) worktrees", "Xoá \(selection.removable) worktree")
-                       + (selection.blocked > 0 ? L(" (\(selection.blocked) blocked)", " (\(selection.blocked) bị chặn)") : "")) {
-                    model.reviewWorktreeRemovals()
-                }
-                .buttonStyle(ThemeButtonStyle(kind: .destructive))
-                .disabled(selection.removable == 0)
-            }
-            if selection.cleanBytes > 0 || selection.missing == 0 {
+            if let removeTitle = selection.removeTitle {
+                // Projects: exactly two actions.
+                Button(selection.cleanTitle) { model.reviewPage(section) }
+                    .buttonStyle(ThemeButtonStyle(kind: .secondary))
+                    .disabled(selection.cleanBytes == 0)
+                    .help(selection.cleanHelp ?? "")
+                Button(removeTitle) { model.reviewRemoval() }
+                    .buttonStyle(ThemeButtonStyle(kind: .destructive))
+                    .help(L("Deletes the worktree folders; branches stay. Worktrees with changes only lose their builds.",
+                            "Xoá thư mục worktree, nhánh vẫn còn. Worktree có thay đổi chỉ bị dọn build."))
+            } else {
                 Button(selection.cleanTitle) { model.reviewPage(section) }
                     .buttonStyle(ThemeButtonStyle(kind: .primary))
                     .disabled(selection.cleanBytes == 0)
@@ -357,6 +345,14 @@ struct ReviewSheet: View {
                 VStack(spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                         if index > 0 { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
+                        if let group = line.group {
+                            // An outcome of "Remove worktrees + builds": its title, count and space.
+                            Text(group).font(Theme.font(11, .bold)).tracking(0.5).textCase(.uppercase)
+                                .foregroundStyle(Theme.mutedForeground)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
+                                .background(Theme.muted.opacity(0.35))
+                        }
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(line.name).font(Theme.font(13, .semibold)).lineLimit(1).truncationMode(.middle)
@@ -415,11 +411,22 @@ struct ReviewSheet: View {
     }
 
     private var confirmTitle: String {
+        if let plan = request.removalPlan {
+            let removed = plan.removals.count, forgotten = plan.forgotten.count
+            let builds = plan.buildsOnly.contains { !$0.candidates.isEmpty }
+            if removed > 0 {
+                return builds ? L("Remove \(removed) worktrees + clean builds", "Xoá \(removed) worktree + dọn build") : L("Remove \(removed) worktrees", "Xoá \(removed) worktree")
+            }
+            if forgotten > 0 {
+                return builds ? L("Forget \(forgotten) missing + clean builds", "Gỡ \(forgotten) worktree đã mất + dọn build") : L("Forget \(forgotten) missing worktrees", "Gỡ \(forgotten) worktree đã mất")
+            }
+        }
         if request.removesWorktrees { return L("Remove \(request.projects.count) worktrees", "Xoá \(request.projects.count) worktree") }
         return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
     }
 
-    private var lines: [(name: String, what: String, size: String)] {
+    private var lines: [(name: String, what: String, size: String, group: String?)] {
+        if let plan = request.removalPlan { return planLines(plan) }
         let worktrees = model.projects.linkedByPath
         let projectLines = request.projects.map { candidate -> (String, String, String) in
             let owner = URL(fileURLWithPath: candidate.workspacePath ?? candidate.path).lastPathComponent
@@ -450,7 +457,46 @@ struct ReviewSheet: View {
             }
             return (item.label, what, item.estimatedBytes.map(ByteFormat.string) ?? "—")
         }
-        return projectLines + cacheLines + dockerLines
+        return (projectLines + cacheLines + dockerLines).map { (name: $0.0, what: $0.1, size: $0.2, group: nil) }
+    }
+
+    /// "Remove worktrees + builds", grouped by outcome, each item with why it ends that way.
+    private func planLines(_ plan: WorktreeRemovalPlan) -> [(name: String, what: String, size: String, group: String?)] {
+        let worktrees = model.projects.linkedByPath
+        func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+        var lines: [(name: String, what: String, size: String, group: String?)] = []
+        func add(_ entries: [WorktreeRemovalPlan.Entry], title: String, what: (WorktreeRemovalPlan.Entry) -> String, size: (WorktreeRemovalPlan.Entry) -> String) {
+            for (index, entry) in entries.enumerated() {
+                lines.append((name: name(entry.path), what: what(entry), size: size(entry), group: index == 0 ? title : nil))
+            }
+        }
+        let removals = plan.removals, forgotten = plan.forgotten, buildsOnly = plan.buildsOnly
+        add(removals, title: L("Remove worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))",
+                               "Xoá worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))"),
+            what: { L("git worktree remove · keeps branch \(worktrees[$0.path]?.branch ?? "?")", "git worktree remove · giữ nhánh \(worktrees[$0.path]?.branch ?? "?")") },
+            size: { ByteFormat.string($0.bytes) })
+        add(forgotten, title: L("Forget missing worktrees (\(forgotten.count)) · frees no space", "Gỡ worktree đã mất thư mục (\(forgotten.count)) · không tốn chỗ"),
+            what: { _ in L("git worktree prune · the folder is already gone", "git worktree prune · thư mục đã không còn") }, size: { _ in "—" })
+        add(buildsOnly, title: L("Builds only (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))",
+                                 "Chỉ dọn build (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))"),
+            what: { entry in
+                guard case .buildsOnly(let reason) = entry.outcome else { return "" }
+                let why: String = switch reason {
+                case .uncommittedChanges(let count): L("\(count) uncommitted changes", "có \(count) thay đổi chưa commit")
+                case .locked: L("locked", "đang khoá")
+                case .mainCheckout: L("main worktree", "worktree chính")
+                case .notAWorktree: L("build folder, not a worktree", "thư mục build, không phải worktree")
+                case .unreachable: L("not reachable now", "hiện không truy cập được")
+                case .unknownState: L("git state unknown", "chưa đọc được trạng thái git")
+                case .detachedUnmerged: L("detached HEAD with unmerged commits", "HEAD tách rời có commit chưa merge")
+                }
+                let what = entry.candidates.isEmpty ? L("no build folder to clean", "không có thư mục build để dọn")
+                    : entry.candidates.count == 1 ? (entry.candidates[0].kind?.displayName ?? L("1 build folder", "1 thư mục build"))
+                    : L("\(entry.candidates.count) build folders", "\(entry.candidates.count) thư mục build")
+                return why + " · " + what
+            },
+            size: { $0.candidates.isEmpty ? "—" : ByteFormat.string($0.bytes) })
+        return lines
     }
 
     private var warnings: [String] {
@@ -509,11 +555,11 @@ struct ReviewSheet: View {
 
     private var note: String {
         var text = request.note
-        if request.blockedWorktrees > 0 {
-            text = L("\(request.blockedWorktrees) selected worktrees cannot be removed (uncommitted changes, locked…) and are skipped. ",
-                     "\(request.blockedWorktrees) worktree đã chọn không xoá được (có thay đổi chưa commit, đã khoá…) nên bị bỏ qua. ") + text
+        if let plan = request.removalPlan {
+            text = L("Frees about \(ByteFormat.string(plan.bytes)). ", "Giải phóng khoảng \(ByteFormat.string(plan.bytes)). ") + text
         }
-        if model.settings.moveToTrash, !request.removesWorktrees {
+        let movesToTrash = request.projects.contains { $0.action == .deleteArtifact } || !request.cacheTargets.isEmpty
+        if model.settings.moveToTrash, movesToTrash {
             text += L(" Moved to the Trash: space returns when you empty it.", " Chuyển vào Thùng rác: chỉ lấy lại chỗ khi dọn Thùng rác.")
         }
         return text

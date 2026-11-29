@@ -69,8 +69,31 @@ enum SnapshotDebug {
             model.showProjects(focus: card.id)
             try? await Task.sleep(for: .seconds(2))
             save(window: window(), to: "\(prefix)-projects-group-selected.png")
-            model.worktreeSelection.removeAll()
+            // A mixed pick for "Remove worktrees + builds": removable, missing, with changes, and a loose build folder.
+            let worktrees = model.projects.linkedByPath
+            let removable = card.selection.filters[.removable]?.prefix(3) ?? []
+            let missing = card.selection.filters[.missing]?.prefix(1) ?? []
+            let dirty = card.selection.selectable.filter { (worktrees[$0]?.uncommittedChanges ?? 0) > 0 }.prefix(1)
+            model.worktreeSelection = Set(removable + missing + dirty)
+            if let loose = model.projects.looseBuilds.first { model.selectedPlanPaths = [loose.path] }
+            try? await Task.sleep(for: .seconds(1.5))
+            save(window: window(), to: "\(prefix)-projects-mixed-selected.png")
+            model.reviewRemoval()
+            try? await Task.sleep(for: .seconds(1.5))
+            if let sheet = window()?.attachedSheet { save(window: sheet, to: "\(prefix)-review-removal.png") }
+            model.reviewRequest = nil
+            model.clearSelection(.projects)
             model.expandedRepositories.remove(card.id)
+            // Caches with everything picked.
+            model.selectedSection = .caches
+            let cacheIDs = model.caches.report?.entries.filter { $0.tier != .reportOnly && $0.bytes > 0 }
+                .flatMap { $0.tier == .safe && $0.isCleanable ? [$0.id] : $0.recommendedItems.filter(\.isCleanable).map(\.id) } ?? []
+            let previous = model.caches.selection
+            model.caches.selection = Set(cacheIDs)
+            try? await Task.sleep(for: .seconds(1.5))
+            save(window: window(), to: "\(prefix)-caches-select-all.png")
+            model.caches.selection = previous
+            model.selectedSection = .projects
         }
         model.selectStaleWorktrees(in: group)
         model.showProjects(focus: group.id)

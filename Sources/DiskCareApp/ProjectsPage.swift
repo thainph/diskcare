@@ -387,7 +387,8 @@ extension RepositorySelectionBar {
         }
         if !card.mergedRemovals.isEmpty {
             Button(L("Remove \(card.mergedRemovals.count) merged worktrees", "Xoá \(card.mergedRemovals.count) worktree đã merge")) {
-                model.reviewWorktreeRemovals(card.mergedRemovals)
+                let merged = Set(card.mergedRemovals.map(\.path))
+                model.reviewRemoval(worktrees: card.group.linkedWorktrees.filter { merged.contains($0.path) })
             }
             .controlSize(.small)
             .buttonStyle(ThemeButtonStyle(kind: .destructive))
@@ -594,16 +595,22 @@ private struct WorktreeRow: View, Equatable {
         .background(isSelected ? Theme.primarySoft : .clear)
     }
 
+    /// "Remove" by the same rule as the bar's "Remove worktrees + builds": removed when allowed, forgotten when
+    /// its folder is gone, else only its build folders are cleaned. The main checkout is never removed.
     @ViewBuilder
     private var removeButton: some View {
-        if row.isPrunable {
-            IconAction(systemImage: "trash", label: L("Forget missing worktree", "Bỏ worktree đã mất"), tint: Theme.destructive,
-                       hint: row.removeHelp) { model.reviewPrunes(row.prunes) }
-                .disabled(row.prunes.isEmpty)
-        } else {
+        if row.isMain {
             IconAction(systemImage: "trash", label: L("Remove worktree", "Xoá worktree"), tint: Theme.destructive,
-                       hint: row.removeHelp.isEmpty ? nil : row.removeHelp) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
-                .disabled(row.removal == nil)
+                       hint: L("The main worktree is never removed", "Worktree chính không bao giờ bị xoá")) {}
+                .disabled(true)
+        } else {
+            let label = row.isPrunable ? L("Forget missing worktree", "Gỡ worktree đã mất")
+                : row.removal != nil ? L("Remove worktree", "Xoá worktree")
+                : L("Remove worktree (only its builds can be cleaned)", "Xoá worktree (chỉ dọn được build)")
+            IconAction(systemImage: "trash", label: label, tint: Theme.destructive, hint: row.removeHelp.isEmpty ? nil : row.removeHelp) {
+                if let worktree = model.projects.linkedByPath[row.id] { model.reviewRemoval(worktrees: [worktree]) }
+            }
+            .disabled(row.isPrunable ? row.prunes.isEmpty : (row.removal == nil && row.artifacts.isEmpty))
         }
     }
 }
