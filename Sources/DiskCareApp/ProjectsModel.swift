@@ -27,6 +27,18 @@ extension AppModel {
         selectedWorktrees.compactMap { worktreeCandidates.manual[$0.path]?.removal }
     }
 
+    /// Picked worktrees whose folder is gone: forgotten with `git worktree prune`, not removed (nor blocked).
+    var selectedMissingWorktrees: [WorktreeInfo] {
+        selectedWorktrees.filter(\.isPrunable)
+    }
+
+    /// `git worktree prune` of the repositories of the picked missing worktrees (one per repository).
+    var selectedPrunes: [CleanupCandidate] {
+        let missing = Set(selectedMissingWorktrees.map(\.path))
+        let repositories = Set(projects.repositories.filter { group in group.worktrees.contains { missing.contains($0.path) } }.map(\.mainPath))
+        return worktreeCandidates.prunes.filter { $0.mainRepositoryPath.map(repositories.contains) == true }
+    }
+
     /// Selects the stale worktrees of one repository (or all) and shows them.
     func selectStaleWorktrees(in group: RepositoryGroup) {
         guard let card = projectsNow().repositoryCards.first(where: { $0.id == group.id }) else { return }

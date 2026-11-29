@@ -28,6 +28,8 @@ struct PageSelection {
     var cleanBytes: Int64
     var removable = 0
     var blocked = 0
+    /// Picked worktrees whose folder is gone ("Forget N missing worktrees").
+    var missing = 0
     var showsRemove = false
 
     var isEmpty: Bool { cleanBytes == 0 && removable == 0 && blocked == 0 && title.isEmpty }
@@ -72,7 +74,8 @@ extension AppModel {
     func reviewWorktreeRemovals(_ candidates: [CleanupCandidate]? = nil) {
         projectsNow()
         let items = candidates ?? selectedWorktreeRemovals
-        let blocked = candidates == nil ? selectedWorktrees.count - items.count : 0
+        // Missing worktrees are forgotten instead (`reviewPrunes`), not counted as blocked.
+        let blocked = candidates == nil ? selectedWorktrees.count - items.count - selectedMissingWorktrees.count : 0
         var request = ReviewRequest(
             title: L("Remove \(items.count) worktrees", "Xoá \(items.count) worktree"),
             projects: items,
@@ -134,11 +137,12 @@ extension AppModel {
             if worktrees > 0 { parts.append(L("\(worktrees) worktrees", "\(worktrees) worktree")) }
             if folders > 0 { parts.append(L("\(folders) build folders", "\(folders) thư mục build")) }
             let builds = (selectedWorktreeBuilds + selectedRepositoryBuilds).reduce(Int64(0)) { $0 + $1.bytes }
-            let removable = selectedWorktreeRemovals.count
+            let removable = selectedWorktreeRemovals.count, missing = selectedMissingWorktrees.count
             return PageSelection(
                 title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · "),
                 cleanTitle: L("Clean builds \(ByteFormat.string(builds))", "Dọn build \(ByteFormat.string(builds))"),
-                cleanBytes: builds, removable: removable, blocked: worktrees - removable, showsRemove: worktrees > 0
+                cleanBytes: builds, removable: removable, blocked: worktrees - removable - missing, missing: missing,
+                showsRemove: worktrees > missing
             )
         case .caches:
             let targets = caches.selectedTargets
@@ -309,6 +313,13 @@ struct SelectionBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(L("Clear", "Bỏ chọn")) { model.clearSelection(section) }
                 .buttonStyle(ThemeButtonStyle(kind: .ghost))
+            if selection.missing > 0 {
+                Button(L("Forget \(selection.missing) missing worktrees", "Bỏ \(selection.missing) worktree đã mất")) {
+                    model.reviewPrunes(model.selectedPrunes)
+                }
+                .buttonStyle(ThemeButtonStyle(kind: .secondary))
+                .help(L("git worktree prune: forgets worktrees whose folder is gone", "git worktree prune: bỏ bản ghi của worktree đã mất thư mục"))
+            }
             if selection.showsRemove {
                 Button(L("Remove \(selection.removable) worktrees", "Xoá \(selection.removable) worktree")
                        + (selection.blocked > 0 ? L(" (\(selection.blocked) blocked)", " (\(selection.blocked) bị chặn)") : "")) {
@@ -317,9 +328,11 @@ struct SelectionBar: View {
                 .buttonStyle(ThemeButtonStyle(kind: .destructive))
                 .disabled(selection.removable == 0)
             }
-            Button(selection.cleanTitle) { model.reviewPage(section) }
-                .buttonStyle(ThemeButtonStyle(kind: .primary))
-                .disabled(selection.cleanBytes == 0)
+            if selection.cleanBytes > 0 || selection.missing == 0 {
+                Button(selection.cleanTitle) { model.reviewPage(section) }
+                    .buttonStyle(ThemeButtonStyle(kind: .primary))
+                    .disabled(selection.cleanBytes == 0)
+            }
         }
         .disabled(model.isCleaning || model.isScanning)
         .bottomBarSurface()
