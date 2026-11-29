@@ -138,6 +138,14 @@ private func write(_ path: String, bytes: Int) throws {
 }
 
 @Suite struct WatchExclusionTests {
+    @Test func changesBelongToTheDeepestRoot() {
+        let roots = ["/Users/u", "/Users/u/Documents/Code"]
+        #expect(GrowthWatcher.deepestRoot(containing: "/Users/u/Documents/Code/app/node_modules", in: roots) == "/Users/u/Documents/Code",
+                "walking up from a privacy root must not reach the excluded ~/Documents")
+        #expect(GrowthWatcher.deepestRoot(containing: "/Users/u/Workspace/app", in: roots) == "/Users/u")
+        #expect(GrowthWatcher.deepestRoot(containing: "/Volumes/x", in: roots) == nil)
+    }
+
     @Test func homeWatcherExcludesTheBusiestFoldersFirst() {
         let home = "/Users/u"
         let excluded: Set<String> = Set(["Library", ".Trash", "OrbStack", "Pictures", "Movies", "Music", ".cache", ".npm", ".cargo/registry", "Documents", "Library/Caches"]

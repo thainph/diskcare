@@ -108,7 +108,9 @@ public enum CleanupPlanner {
                 } else if criteria.mergedOnly {
                     continue
                 }
-            } else if criteria.mergedOnly {
+            } else if criteria.mergedOnly || (workspace != nil && !criteria.includeDirty) {
+                // A repository whose git state could not be read (git status timed out) may hold uncommitted
+                // work next to its build folders: not suggested, like a dirty one.
                 continue
             }
 

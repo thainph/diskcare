@@ -95,6 +95,13 @@ public enum WorktreeGit {
     /// state of the worktree's HEAD. Base branches themselves report nothing.
     /// - Parameter squashCache: squash-merge verdicts by (HEAD, base) commit, reused across scans.
     public static func branchState(_ path: String, branch: String?, squashCache: SquashMergeCache? = nil) -> WorktreeBranchState {
+        branchState(path, branch: branch, squashCache: squashCache, squashCheck: isSquashMerged)
+    }
+
+    /// - Parameter squashCheck: decides a squash merge (nil = undetermined); replaceable in tests.
+    static func branchState(
+        _ path: String, branch: String?, squashCache: SquashMergeCache?, squashCheck: (String, String) -> Bool?
+    ) -> WorktreeBranchState {
         var state = WorktreeBranchState()
         if let branch, baseBranchNames.contains(branch) { return state }
         let bases = existingBaseCommits(path).filter { short($0.ref) != branch }
@@ -104,11 +111,11 @@ public enum WorktreeGit {
         }
         if state.mergedInto == nil, let head = GitInspector.run(path, ["rev-parse", "HEAD"]) {
             state.squashMergedInto = bases.first { base in
-                squashCache?.verdict(head: head, base: base.commit) ?? {
-                    let merged = isSquashMerged(path, into: base.ref)
-                    squashCache?.store(merged, head: head, base: base.commit)
-                    return merged
-                }()
+                if let cached = squashCache?.verdict(head: head, base: base.commit) { return cached }
+                // Undetermined (timeout, too much output): not merged for now, and not remembered.
+                guard let merged = squashCheck(path, base.ref) else { return false }
+                squashCache?.store(merged, head: head, base: base.commit)
+                return merged
             }.map { short($0.ref) }
         }
         if let branch {
@@ -136,27 +143,31 @@ public enum WorktreeGit {
 
     /// Whether `base` already holds HEAD's changes as other commits: every commit replayed one by one
     /// (`git cherry` lists only `-`), or the whole branch squashed into one commit with the same patch id.
-    static func isSquashMerged(_ path: String, into base: String) -> Bool {
-        guard let mergeBase = GitInspector.run(path, ["merge-base", base, "HEAD"]), !mergeBase.isEmpty else { return false }
+    /// Nil when git could not tell (timeout, output over the cap).
+    static func isSquashMerged(_ path: String, into base: String) -> Bool? {
+        guard let mergeBase = GitInspector.run(path, ["merge-base", base, "HEAD"]) else { return nil }
+        guard !mergeBase.isEmpty else { return false }
         if let cherry = GitInspector.run(path, ["cherry", base, "HEAD"]) {
             let lines = cherry.split(separator: "\n")
             if lines.isEmpty { return false }
             if lines.allSatisfy({ $0.hasPrefix("-") }) { return true }
         }
-        guard let diff = GitInspector.run(path, ["diff", "--no-color", "--no-ext-diff", mergeBase, "HEAD"]), !diff.isEmpty,
-              let branchID = patchIDs(path, Data((diff + "\n").utf8)).first else { return false }
+        guard let diff = GitInspector.run(path, ["diff", "--no-color", "--no-ext-diff", mergeBase, "HEAD"]) else { return nil }
+        guard !diff.isEmpty else { return false }
+        guard let branchID = patchIDs(path, Data((diff + "\n").utf8))?.first else { return nil }
         // Bounded: a long-diverged base would otherwise stream hundreds of MB through patch-id.
         guard let log = GitInspector.run(path, [
             "log", "-p", "--no-color", "--no-ext-diff", "--no-merges", "--format=commit %H",
             "--max-count=\(squashSearchDepth)", "\(mergeBase)..\(base)",
-        ], timeout: 30, maxOutputBytes: 64 << 20), !log.isEmpty else { return false }
-        return patchIDs(path, Data((log + "\n").utf8)).contains(branchID)
+        ], timeout: 30, maxOutputBytes: 64 << 20) else { return nil }
+        guard !log.isEmpty else { return false }
+        return patchIDs(path, Data((log + "\n").utf8)).map { $0.contains(branchID) }
     }
 
-    /// Stable patch ids of a diff or a `git log -p` stream.
-    private static func patchIDs(_ path: String, _ input: Data) -> [String] {
-        (GitInspector.run(path, ["patch-id", "--stable"], input: input) ?? "")
-            .split(separator: "\n").compactMap { $0.split(separator: " ").first.map(String.init) }
+    /// Stable patch ids of a diff or a `git log -p` stream; nil when git failed.
+    private static func patchIDs(_ path: String, _ input: Data) -> [String]? {
+        GitInspector.run(path, ["patch-id", "--stable"], input: input)
+            .map { $0.split(separator: "\n").compactMap { $0.split(separator: " ").first.map(String.init) } }
     }
 
     /// `origin/main` for `refs/remotes/origin/main`, `main` for `refs/heads/main`.
@@ -243,14 +254,14 @@ public enum WorktreeGit {
             let gitFile = gitdir.trimmingCharacters(in: .whitespacesAndNewlines)
             let worktree = (gitFile as NSString).deletingLastPathComponent
             guard gitFile.hasPrefix("/"), !FileManager.default.fileExists(atPath: gitFile), !FileManager.default.fileExists(atPath: worktree),
-                  isOnMountedVolume(worktree, repositoryDevice: repositoryDevice) else { return nil }
+                  isOnMountedVolume(worktree, repository: repository, repositoryDevice: repositoryDevice) else { return nil }
             return PrunableEntry(adminDirectory: entry, worktreePath: worktree)
         }
     }
 
-    /// Not under `/Volumes/`, and the nearest existing ancestor is on the repository's volume (an unmounted
-    /// drive leaves only its mount point's parent behind, on another device).
-    static func isOnMountedVolume(_ path: String, repositoryDevice: dev_t?) -> Bool {
+    /// Not under `/Volumes/`, and the nearest existing ancestor is on the repository's volume and mount (an
+    /// unmounted drive leaves only its mount point's parent behind, on another device or mount).
+    static func isOnMountedVolume(_ path: String, repository: String, repositoryDevice: dev_t?) -> Bool {
         let resolved = ScanOptions.normalize(path)
         guard !resolved.hasPrefix("/Volumes/"), let repositoryDevice else { return false }
         var ancestor = (resolved as NSString).deletingLastPathComponent
@@ -258,6 +269,16 @@ public enum WorktreeGit {
             ancestor = (ancestor as NSString).deletingLastPathComponent
         }
         return ancestor != "/" && device(of: ancestor) == repositoryDevice
+            && mountPoint(of: ancestor) != nil && mountPoint(of: ancestor) == mountPoint(of: repository)
+    }
+
+    /// Where the file system holding `path` is mounted (`statfs` `f_mntonname`).
+    static func mountPoint(of path: String) -> String? {
+        var info = statfs()
+        guard statfs(path, &info) == 0 else { return nil }
+        return withUnsafeBytes(of: &info.f_mntonname) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
     }
 
     private static func device(of path: String) -> dev_t? {

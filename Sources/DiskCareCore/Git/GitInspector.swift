@@ -38,10 +38,15 @@ public enum GitInspector {
         return results.values
     }
 
+    static let statusTimeout: TimeInterval = 600
+
     public static func inspect(_ path: String) -> GitInfo? {
         guard let branch = run(path, ["rev-parse", "--abbrev-ref", "HEAD"]) else { return nil }
         let lastCommit = run(path, ["log", "-1", "--format=%ct"]).flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
-        let status = run(path, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules"]) ?? ""
+        // `git status` walks the whole tree: allow a big repository on a throttled background scan more time.
+        // Unknown status is not "clean": without it there is no GitInfo, and cleanup skips the workspace.
+        guard let status = run(path, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules"], timeout: statusTimeout)
+        else { return nil }
         let changes = status.split(separator: "\n").count
 
         var mergedInto: String?

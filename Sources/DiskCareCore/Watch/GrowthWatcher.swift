@@ -318,9 +318,7 @@ public final class GrowthWatcher: @unchecked Sendable {
 
     /// The tracked artifact containing `directory`, discovering a new one if allowed.
     private func locate(_ directory: String) -> String? {
-        guard let root = roots.first(where: { directory == $0 || directory.hasPrefix($0 == "/" ? "/" : $0 + "/") }) else {
-            return nil
-        }
+        guard let root = Self.deepestRoot(containing: directory, in: roots) else { return nil }
         var path = directory
         while path.count > root.count {
             if tracked[path] != nil { return path }
@@ -329,6 +327,12 @@ public final class GrowthWatcher: @unchecked Sendable {
         }
         guard configuration.discoverNewArtifacts else { return nil }
         return discover(in: directory, below: root)
+    }
+
+    /// The innermost watched root containing `path`: with roots `[~, ~/Documents/Code]`, a change in
+    /// `~/Documents/Code` must not walk up into the excluded `~/Documents`.
+    static func deepestRoot(containing path: String, in roots: [String]) -> String? {
+        roots.filter { path == $0 || path.hasPrefix($0 == "/" ? "/" : $0 + "/") }.max { $0.count < $1.count }
     }
 
     /// Classifies ancestors of `directory` top-down (like the scanner) to find an artifact

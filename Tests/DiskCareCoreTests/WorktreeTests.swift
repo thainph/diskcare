@@ -279,6 +279,37 @@ private func analyze(_ roots: [String]) -> ScanReport {
     }
 }
 
+@Suite struct SquashMergeUndeterminedTests {
+    @Test func undeterminedVerdictIsNotCached() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        let repo = try makeRepository(in: base)
+        try addWorktree(repo, at: base + "/wt", branch: "s", file: "s.txt")
+        let cache = SquashMergeCache(path: nil)
+        let head = try git(base + "/wt", "rev-parse", "HEAD").trimmingCharacters(in: .whitespacesAndNewlines)
+        let main = try git(repo, "rev-parse", "main").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let timedOut = WorktreeGit.branchState(base + "/wt", branch: "s", squashCache: cache, squashCheck: { _, _ in nil })
+        #expect(timedOut.squashMergedInto == nil, "unknown counts as not merged for now")
+        #expect(cache.verdict(head: head, base: main) == nil, "and is asked again next scan")
+
+        let decided = WorktreeGit.branchState(base + "/wt", branch: "s", squashCache: cache, squashCheck: { _, _ in true })
+        #expect(decided.squashMergedInto == "main")
+        #expect(cache.verdict(head: head, base: main) == true)
+    }
+
+    @Test func pruneNeedsTheRepositorysMount() throws {
+        let base = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        var info = stat()
+        _ = stat(base, &info)
+        #expect(WorktreeGit.isOnMountedVolume(base + "/gone/wt", repository: base, repositoryDevice: info.st_dev))
+        #expect(!WorktreeGit.isOnMountedVolume("/Volumes/Drive/wt", repository: base, repositoryDevice: info.st_dev))
+        #expect(WorktreeGit.mountPoint(of: "/") == "/")
+        #expect(WorktreeGit.mountPoint(of: base) != nil)
+    }
+}
+
 @Suite struct WorktreeStalenessTests {
     private let now = Date(timeIntervalSince1970: 2_000_000_000)
 
