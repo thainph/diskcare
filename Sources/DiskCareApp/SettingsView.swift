@@ -1,4 +1,5 @@
 import AppKit
+import DiskCareCore
 import SwiftUI
 
 struct SettingsView: View {
@@ -13,6 +14,8 @@ struct SettingsView: View {
             Section {
                 LanguagePicker(language: $settings.language)
             }
+
+            GrowthSensitivitySection(settings: settings)
 
             Section(L("Folders to scan", "Thư mục cần quét")) {
                 ForEach(settings.roots, id: \.self) { root in
@@ -78,6 +81,70 @@ struct SettingsView: View {
         for url in panel.urls where !settings.roots.contains(url.path) {
             settings.roots.append(url.path)
         }
+    }
+}
+
+/// "Growth sensitivity": one slider from small to large changes, with what the chosen level means.
+private struct GrowthSensitivitySection: View {
+    @Bindable var settings: AppSettings
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 4) {
+                Slider(value: level, in: 1...5, step: 1) {
+                    Text(L("Growth sensitivity", "Độ nhạy biến động"))
+                }
+                .labelsHidden()
+                .accessibilityValue(settings.growthSensitivity.title)
+                HStack {
+                    ForEach(GrowthSensitivity.allCases, id: \.self) { level in
+                        Text(level.title)
+                            .font(.caption2)
+                            .fontWeight(level == settings.growthSensitivity ? .semibold : .regular)
+                            .foregroundStyle(level == settings.growthSensitivity ? .primary : .secondary)
+                            .frame(maxWidth: .infinity, alignment: level == .verySensitive ? .leading : level == .largeOnly ? .trailing : .center)
+                    }
+                }
+                .accessibilityHidden(true)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                row(L("Listed when it grows (7 days)", "Hiện trong danh sách khi tăng (7 ngày)"), "≥ \(ByteFormat.string(sensitivity.listMinimumBytes))")
+                row(L("Abnormal when faster than usual", "Bất thường khi nhanh hơn thường lệ"),
+                    "× \(sensitivity.rateMultiplier.formatted(.number.precision(.fractionLength(0...1))))")
+                row(L("New items", "Mục mới xuất hiện"), "≥ \(ByteFormat.string(sensitivity.newItemBytes))")
+                row(L("Notify at once when it grows within 1 hour", "Thông báo ngay khi tăng trong 1 giờ"), "≥ \(ByteFormat.string(sensitivity.liveWindowBytes))")
+            }
+            .font(.callout)
+            Toggle(L("Daily summary at 9:00", "Tóm tắt biến động mỗi ngày lúc 9:00"), isOn: $settings.dailyGrowthSummary)
+        } header: {
+            Text(L("Growth sensitivity", "Độ nhạy biến động"))
+        } footer: {
+            Text(L("At every level, the “Unknown source” row and the overall reconciliation are always shown.",
+                   "Ở mọi mức, dòng “Không rõ nguồn” và đối soát tổng luôn hiện."))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private var sensitivity: GrowthSensitivity { settings.growthSensitivity }
+
+    /// The slider works on a Double; the setting stays an enum.
+    private var level: Binding<Double> {
+        $settings.sensitivityLevel
+    }
+
+    private func row(_ title: String, _ value: String) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(value).fontWeight(.semibold).monospacedDigit().gridColumnAlignment(.trailing)
+        }
+    }
+}
+
+extension AppSettings {
+    /// `growthSensitivity` as 1…5 for a slider (key-path binding, see `AppModel` on closure bindings).
+    var sensitivityLevel: Double {
+        get { Double(growthSensitivity.rawValue) }
+        set { growthSensitivity = GrowthSensitivity(rawValue: Int(newValue.rounded())) ?? .default }
     }
 }
 

@@ -2,50 +2,8 @@ import Charts
 import DiskCareCore
 import SwiftUI
 
-/// Insights: free space over the last month, what grows fastest and where the rest of the disk goes.
-struct InsightsPage: View {
-    @Bindable var model: AppModel
-
-    var body: some View {
-        Page {
-            PageHeader(
-                title: L("Insights", "Phân tích"),
-                subtitle: L("How free space changed, what grows fastest and where the rest of the disk goes.",
-                            "Dung lượng trống thay đổi ra sao, cái gì tăng nhanh nhất và phần còn lại của ổ nằm ở đâu.")
-            )
-        } content: {
-            FreeSpaceHistoryCard(model: model)
-            // Two equal columns that share the full width; stacked when the window is narrow.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 18) {
-                    growingCard.frame(minWidth: 340, maxWidth: .infinity)
-                    ExplainCard(model: model).frame(minWidth: 340, maxWidth: .infinity)
-                }
-                VStack(alignment: .leading, spacing: 18) {
-                    growingCard
-                    ExplainCard(model: model)
-                }
-            }
-        }
-    }
-
-    private var growingCard: some View {
-        Card {
-            InsightsCardHeader(
-                title: L("Growing fastest", "Tăng nhanh nhất"), systemImage: "chart.line.uptrend.xyaxis",
-                caption: L("last \(model.growth.days) days", "\(model.growth.days) ngày qua")
-            )
-            GrowingFastestList(model: model.growth) { model.caches.report?.entry(id: $0)?.title }
-            Text(L("Low-space alerts name these when free space drops below the warning level.",
-                   "Cảnh báo sắp đầy sẽ nêu tên các mục này khi dung lượng trống xuống dưới ngưỡng."))
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
-
 /// Card title with a small caption beside it, as in the mockup ("Growing fastest · last 7 days").
-struct InsightsCardHeader<Trailing: View>: View {
+struct CardHeader<Trailing: View>: View {
     let title: String
     let systemImage: String
     var caption: String?
@@ -67,7 +25,7 @@ struct InsightsCardHeader<Trailing: View>: View {
     }
 }
 
-extension InsightsCardHeader where Trailing == EmptyView {
+extension CardHeader where Trailing == EmptyView {
     init(title: String, systemImage: String, caption: String? = nil) {
         self.init(title: title, systemImage: systemImage, caption: caption) { EmptyView() }
     }
@@ -76,13 +34,13 @@ extension InsightsCardHeader where Trailing == EmptyView {
 // MARK: Free space history
 
 /// "Free space, last 30 days" from the 15-minute samples, with the warning level as a dashed rule.
-private struct FreeSpaceHistoryCard: View {
+struct FreeSpaceHistoryCard: View {
     let model: AppModel
 
     var body: some View {
         let points = FreeSpaceHistory.points(model.growth.freeHistory)
         Card {
-            InsightsCardHeader(
+            CardHeader(
                 title: L("Free space, last \(model.growth.historyDays) days", "Dung lượng trống, \(model.growth.historyDays) ngày qua"),
                 systemImage: "internaldrive",
                 caption: L("from the 15-minute samples", "từ các lần đo mỗi 15 phút")
@@ -149,7 +107,7 @@ private struct FreeSpaceHistoryCard: View {
 }
 
 /// Colored capsule with an icon and words (color never alone).
-private struct TrendPill: View {
+struct TrendPill: View {
     let text: String
     let systemImage: String
     let color: Color
@@ -239,9 +197,10 @@ private struct FreeSpaceChart: View {
         }
         .chartYScale(domain: 0...yMaximum)
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+            // One mark per day (or every few days): automatic marks repeat a day label for each 12 hours.
+            AxisMarks(values: .stride(by: .day, count: dayStride)) { value in
                 AxisGridLine()
-                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                AxisValueLabel { if let date = value.as(Date.self) { Text(FreeSpaceHistory.day(date)) } }
             }
         }
         .chartYAxis {
@@ -254,6 +213,11 @@ private struct FreeSpaceChart: View {
         .frame(height: 190)
         .accessibilityLabel(L("Free space chart", "Biểu đồ dung lượng trống"))
         .accessibilityValue(summary(lowest: lowest))
+    }
+
+    private var dayStride: Int {
+        guard let first = points.first?.date, let last = points.last?.date else { return 1 }
+        return max(1, Int((last.timeIntervalSince(first) / 86_400 / 5).rounded(.up)))
     }
 
     private var yMaximum: Double {

@@ -1,6 +1,7 @@
 import AppKit
 import DiskCareCore
 import SwiftUI
+import UserNotifications
 
 @main
 struct DiskCareApp: App {
@@ -38,6 +39,8 @@ struct DiskCareApp: App {
 
 extension Notification.Name {
     static let showMainWindow = Notification.Name("DiskCare.showMainWindow")
+    /// A notification was clicked: show the Overview.
+    static let showOverview = Notification.Name("DiskCare.showOverview")
 }
 
 /// Menu bar label. It is always alive, so it also hosts app-level window opening.
@@ -46,9 +49,12 @@ private struct MenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Label(model.menuTitle, systemImage: model.isLowOnSpace ? "externaldrive.badge.exclamationmark" : "internaldrive")
+        // Warning variant when space is low or abnormal growth is waiting to be looked at.
+        let abnormal = model.growth.abnormalCount(at: model.settings.growthSensitivity)
+        Label(model.menuTitle, systemImage: model.isLowOnSpace || abnormal > 0 ? "externaldrive.badge.exclamationmark" : "internaldrive")
             .labelStyle(.titleAndIcon)
             .accessibilityLabel(model.freeBytes.map { L("DiskCare, \(ByteFormat.string($0)) free", "DiskCare, còn trống \(ByteFormat.string($0))") } ?? "DiskCare")
+            .accessibilityValue(abnormal > 0 ? L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường") : "")
             .task {
                 model.startOnce()
                 if !model.settings.hasCompletedWelcome {
@@ -61,11 +67,18 @@ private struct MenuBarLabel: View {
                 openWindow(id: MainWindow.windowID)
                 NSApp.activate()
             }
+            .onReceive(NotificationCenter.default.publisher(for: .showOverview)) { _ in
+                model.selectedSection = .overview
+                openWindow(id: MainWindow.windowID)
+                NSApp.activate()
+            }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // UserNotifications throws outside an app bundle (`swift run`, `--snapshot` from .build/debug).
+        if Bundle.main.bundleIdentifier != nil { UNUserNotificationCenter.current().delegate = self }
         // Menu bar only: no Dock icon even when launched as a bare executable.
         NSApp.setActivationPolicy(.accessory)
         if CommandLine.arguments.contains("--show") {
@@ -83,6 +96,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Every DiskCare notification (space, growth, daily summary) opens the Overview.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        await MainActor.run { NotificationCenter.default.post(name: .showOverview, object: nil) }
+    }
+
+    /// Still shown while DiskCare is the active app (e.g. the main window is in front).
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
     }
 }
 

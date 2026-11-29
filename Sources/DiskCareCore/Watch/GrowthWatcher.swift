@@ -26,6 +26,11 @@ public final class GrowthWatcher: @unchecked Sendable {
         public var replayFromLastRun = true
 
         public init() {}
+
+        /// Defaults, with the window alert at the sensitivity's live threshold.
+        public init(sensitivity: GrowthSensitivity) {
+            windowGrowthBytes = sensitivity.liveWindowBytes
+        }
     }
 
     public struct Measurement: Sendable, Codable, Equatable {

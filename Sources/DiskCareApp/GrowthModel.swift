@@ -1,0 +1,318 @@
+import AppKit
+import DiskCareCore
+import Observation
+import SwiftUI
+import UserNotifications
+
+/// Scan history, growth over the last days, the reconciled growth feed and live growth alerts from FSEvents.
+@MainActor
+@Observable
+final class GrowthModel {
+    let days: Int
+    /// Days of periodic free-space samples kept for the History chart.
+    let historyDays: Int
+    private(set) var report: GrowthReport?
+    /// Periodic free-space samples of the last `historyDays`, oldest first.
+    private(set) var freeHistory: [FreeSample] = []
+    private(set) var errorMessage: String?
+    /// Everything that changed over `days`, reconciled with free space; nil until history has been read.
+    private(set) var feed: GrowthFeed?
+    /// Feed item id → its size when the user chose "Ignore" (kept in the history store).
+    private(set) var acknowledged: [String: Int64] = [:]
+    /// What the feed builder needs from the rest of the app: the latest cache scan (titles, folders,
+    /// cleanability) and the Prevention checks already satisfied.
+    @ObservationIgnored var feedInputs: @MainActor () async -> (caches: CacheReport?, satisfiedChecks: Set<String>) = { (nil, []) }
+    /// Live alerts and their minimum growth follow this; changing it restarts the watcher.
+    var sensitivity: GrowthSensitivity = .default {
+        didSet {
+            guard sensitivity != oldValue, let watched else { return }
+            stopWatching()
+            // Only new events: replaying the last batch would alert again about growth already reported.
+            startWatching(watched.report, excludedPaths: watched.excludedPaths, replay: false)
+        }
+    }
+
+    @ObservationIgnored private let store: HistoryStore?
+    @ObservationIgnored private var watcher: GrowthWatcher?
+    @ObservationIgnored private var watched: (report: ScanReport, excludedPaths: Set<String>)?
+    /// Holds (a running scan) plus history writes in flight: rebuilds wait until it drops to zero, so a
+    /// scan that records projects, Docker and caches rebuilds the feed once.
+    @ObservationIgnored private var holds = 0
+    @ObservationIgnored private var rebuildWanted = false
+    @ObservationIgnored private var pendingRebuild: Task<Void, Never>?
+    @ObservationIgnored private var lastWrite: Task<Void, Never>?
+    /// Last live notification per folder.
+    @ObservationIgnored private var notifiedAt: [String: Date] = [:]
+    private static let notificationCooldown: TimeInterval = 3600
+    /// Acknowledgements from before they moved into the history store (temporary adapter).
+    private static let legacyAcknowledgementsKey = "growthAcknowledgements"
+
+    init(store: HistoryStore? = try? HistoryStore(), days: Int = 7, historyDays: Int = 30) {
+        self.store = store
+        self.days = days
+        self.historyDays = historyDays
+        if store == nil { errorMessage = L("History database unavailable", "Không mở được cơ sở dữ liệu lịch sử") }
+        migrateAcknowledgements()
+        acknowledged = (try? store?.acknowledgements()) ?? [:]
+        reload()
+    }
+
+    /// Call after every completed scan: records it, refreshes the growth list and
+    /// (re)starts live watching of the scanned roots.
+    func didScan(_ report: ScanReport, freeBytes: Int64?, dockerBytes: Int64? = nil, excludedPaths: Set<String> = []) {
+        record(L("scan", "lần quét")) { _ = try $0.record(report: report, freeBytes: freeBytes, dockerBytes: dockerBytes) }
+        startWatching(report, excludedPaths: excludedPaths)
+    }
+
+    /// Records cache entry and per-app data sizes after a cache scan.
+    func didScanCaches(_ report: CacheReport) {
+        record(L("cache sizes", "dung lượng cache")) { _ = try $0.record(caches: report) }
+    }
+
+    /// Records Docker object sizes after a Docker scan.
+    func didScanDocker(_ report: DockerReport) {
+        record("Docker") { try $0.record(docker: report) }
+    }
+
+    /// Records the folders a completed exploration found (cancelled ones are skipped by the store).
+    func didExplain(_ explanation: DiskExplanation) {
+        record(L("exploration", "lần phân tích")) { try $0.record(explanation: explanation) }
+    }
+
+    /// Writes to the store off the main thread, then reloads history and the feed (coalesced).
+    private func record(_ what: String, _ write: @escaping @Sendable (HistoryStore) throws -> Void) {
+        guard let store else { return }
+        hold()
+        Task {
+            do {
+                try await Task.detached(priority: .utility) { try write(store) }.value
+            } catch {
+                errorMessage = L("Could not record \(what): \(error)", "Không ghi được \(what): \(error)")
+            }
+            rebuildWanted = true
+            release()
+        }
+    }
+
+    /// Defers feed rebuilds (e.g. for the length of a scan) until the matching `release()`.
+    func hold() { holds += 1 }
+
+    func release() {
+        holds = max(0, holds - 1)
+        if holds == 0, rebuildWanted { reload() }
+    }
+
+    /// Records a periodic free-space sample and returns the updated trend.
+    func record(_ sample: FreeSample) async -> SpaceForecast? {
+        guard let store else { return nil }
+        do {
+            let forecast = try await Task.detached(priority: .utility) {
+                try store.record(sample: sample)
+                return SpaceForecast.make(samples: try store.freeSamples(since: sample.date.addingTimeInterval(-14 * 86_400)), now: sample.date)
+            }.value
+            let start = sample.date.addingTimeInterval(-Double(historyDays) * 86_400)
+            freeHistory = freeHistory.filter { $0.date >= start } + [sample]
+            rebuildFeed()
+            return forecast
+        } catch {
+            errorMessage = L("Could not record free space: \(error)", "Không ghi được dung lượng trống: \(error)")
+            return nil
+        }
+    }
+
+    /// Artifacts and caches that grew the most over the period, for notifications.
+    func fastestGrowing(limit: Int = 3) async -> [GrowthSource] {
+        guard let store else { return [] }
+        let days = days
+        return (try? await Task.detached(priority: .utility) {
+            try GrowthAnalyzer.fastestGrowing(store, days: days, limit: limit)
+        }.value) ?? []
+    }
+
+    func reload() {
+        guard let store else { return }
+        let days = days, historyDays = historyDays
+        Task {
+            do {
+                let loaded = try await Task.detached(priority: .utility) {
+                    let now = Date()
+                    return (
+                        report: try GrowthAnalyzer.analyze(store, days: days, now: now),
+                        history: try store.freeSamples(since: now.addingTimeInterval(-Double(historyDays) * 86_400))
+                    )
+                }.value
+                report = loaded.report
+                freeHistory = loaded.history
+            } catch {
+                errorMessage = L("Could not read history: \(error)", "Không đọc được lịch sử: \(error)")
+            }
+            rebuildFeed()
+        }
+    }
+
+    /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
+    func startWatching(_ report: ScanReport, excludedPaths: Set<String> = [], replay: Bool = true) {
+        watched = (report, excludedPaths)
+        if let watcher, watcher.roots == report.roots {
+            watcher.update(report: report)
+            return
+        }
+        stopWatching()
+        var configuration = GrowthWatcher.Configuration(sensitivity: sensitivity)
+        configuration.replayFromLastRun = replay
+        let watcher = GrowthWatcher(
+            report: report, configuration: configuration, excludedPaths: excludedPaths, history: store
+        ) { [weak self] alert in
+            Task { @MainActor in self?.handle(alert) }
+        }
+        if watcher.start() { self.watcher = watcher }
+    }
+
+    func stopWatching() {
+        watcher?.stop()
+        watcher = nil
+    }
+
+    // MARK: Feed
+
+    /// Hides an item until it grows by the sensitivity's list minimum again.
+    func acknowledge(_ item: GrowthFeedItem) {
+        acknowledged[item.id] = item.bytesNow
+        let id = item.id, bytes = item.bytesNow
+        write { try $0.acknowledge(id: id, bytes: bytes) }
+    }
+
+    func clearAcknowledgements() {
+        acknowledged.removeAll()
+        write { try $0.clearAcknowledgements() }
+    }
+
+    /// A small store write off the main thread that does not change the feed itself. Writes run in
+    /// order (an Ignore right after "Show again" must not be undone).
+    private func write(_ change: @escaping @Sendable (HistoryStore) throws -> Void) {
+        guard let store else { return }
+        let previous = lastWrite
+        lastWrite = Task.detached(priority: .utility) {
+            await previous?.value
+            try? change(store)
+        }
+    }
+
+    /// Rows to show at a sensitivity, with ignored items left out.
+    func visible(at sensitivity: GrowthSensitivity) -> GrowthFeed.Visible? {
+        feed?.visible(at: sensitivity, acknowledged: acknowledged)
+    }
+
+    /// Shown rows marked abnormal: the Overview badge and the menu bar warning.
+    func abnormalCount(at sensitivity: GrowthSensitivity) -> Int {
+        visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0
+    }
+
+    /// Rebuilds the feed from history off the main thread (after recordings and live alerts), at most once
+    /// per burst: deferred while held, then debounced. The sensitivity only filters it (`visible(at:)`).
+    func rebuildFeed() {
+        guard let store else { return }
+        guard holds == 0 else {
+            rebuildWanted = true
+            return
+        }
+        rebuildWanted = false
+        pendingRebuild?.cancel()
+        let days = days
+        pendingRebuild = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            let inputs = await feedInputs()
+            guard !Task.isCancelled else { return }
+            do {
+                let feed = try await Task.detached(priority: .utility) {
+                    try GrowthFeedBuilder.build(store, days: days, cacheReport: inputs.caches, satisfiedChecks: inputs.satisfiedChecks)
+                }.value
+                if !Task.isCancelled { self.feed = feed }
+            } catch {
+                errorMessage = L("Could not build the growth list: \(error)", "Không dựng được danh sách biến động: \(error)")
+            }
+        }
+    }
+
+    /// Moves "Ignore" choices kept in UserDefaults by the temporary adapter into the store, once.
+    private func migrateAcknowledgements() {
+        let defaults = UserDefaults.standard
+        guard let store, let legacy = defaults.dictionary(forKey: Self.legacyAcknowledgementsKey) else { return }
+        for (id, value) in legacy {
+            if let bytes = (value as? NSNumber)?.int64Value { try? store.acknowledge(id: id, bytes: bytes) }
+        }
+        defaults.removeObject(forKey: Self.legacyAcknowledgementsKey)
+    }
+
+    private func handle(_ alert: GrowthWatcher.Alert) {
+        guard let store else { return }
+        Task {
+            try? await Task.detached(priority: .utility) { try store.recordAlert(alert) }.value
+            rebuildFeed()
+        }
+
+        // One notification per folder within the cooldown, whatever restarts or replays the watcher.
+        let path = alert.measurement.path, now = Date()
+        if let last = notifiedAt[path], now.timeIntervalSince(last) < Self.notificationCooldown { return }
+        notifiedAt[path] = now
+
+        let content = UNMutableNotificationContent()
+        content.title = alert.localizedTitle
+        content.body = alert.localizedMessage
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: "growth:\(alert.measurement.path)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+}
+
+/// Icon-only button revealing `path` in Finder, labelled for VoiceOver.
+struct RevealInFinderButton: View {
+    let path: String
+
+    var body: some View {
+        Button {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        } label: {
+            Image(systemName: "magnifyingglass").frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(L("Reveal in Finder", "Hiện trong Finder"))
+        .accessibilityLabel(L("Reveal \(path.abbreviatingHome) in Finder", "Hiện \(path.abbreviatingHome) trong Finder"))
+    }
+}
+
+extension GrowthWatcher.Alert {
+    /// `alert.title` in the interface language.
+    var localizedTitle: String {
+        let name = URL(fileURLWithPath: measurement.path).lastPathComponent
+        return L("\(name) is growing fast", "\(name) đang tăng nhanh")
+    }
+
+    /// `alert.message` in the interface language.
+    var localizedMessage: String {
+        let name = measurement.path.abbreviatingHome
+        let now = ByteFormat.string(measurement.bytes)
+        switch reason {
+        case .crossedSize(let threshold):
+            return L("\(name) is now \(now) (over \(ByteFormat.string(threshold))).",
+                     "\(name) hiện đã \(now) (vượt \(ByteFormat.string(threshold))).")
+        case .fastGrowth(let bytes, let window):
+            let minutes = Int((window / 60).rounded())
+            let period = minutes >= 60 && minutes % 60 == 0
+                ? L("\(minutes / 60)h", "\(minutes / 60) giờ") : L("\(minutes) min", "\(minutes) phút")
+            return L("\(name) grew \(ByteFormat.string(bytes)) in the last \(period), now \(now).",
+                     "\(name) tăng \(ByteFormat.string(bytes)) trong \(period) qua, hiện \(now).")
+        }
+    }
+}
+
+/// "+1.2 GB" / "−300 MB".
+func signedBytes(_ bytes: Int64) -> String {
+    bytes < 0 ? "−" + ByteFormat.string(-bytes) : "+" + ByteFormat.string(bytes)
+}
+
+/// Last `components` path components: enough to recognise a folder without the full path.
+func shortPath(_ path: String, components: Int = 3) -> String {
+    path.split(separator: "/").suffix(components).joined(separator: "/")
+}

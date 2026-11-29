@@ -20,11 +20,20 @@ struct History: ParsableCommand {
     @Option(name: .long, help: "Hide growth smaller than this.")
     var minSize: String = "100MB"
 
+    @Option(name: .long, help: "What changed list: 1 lists every change from 100 MB, 5 only large jumps.")
+    var sensitivity: Int = GrowthSensitivity.default.rawValue
+
     @Option(name: .long, help: "History database path.")
     var database: String = HistoryStore.defaultPath
 
     @Flag(name: .long, help: "Print the growth report as JSON.")
     var json = false
+
+    func validate() throws {
+        guard GrowthSensitivity(rawValue: sensitivity) != nil else {
+            throw ValidationError("--sensitivity must be between 1 and 5")
+        }
+    }
 
     func run() throws {
         let store = try HistoryStore(path: database)
@@ -33,6 +42,9 @@ struct History: ParsableCommand {
             try printJSON(report)
             return
         }
+        let feed = try GrowthFeedBuilder.build(store, days: days)
+        let acknowledged = try store.acknowledgements()
+        defer { printFeed(feed, acknowledged: acknowledged) }
         printDisk(report.forecast)
         guard let latest = report.latest else {
             print("No scans recorded yet. Run `diskcare scan` first.")
@@ -96,6 +108,48 @@ struct History: ParsableCommand {
             .sorted { $0.0 < $1.0 }
         guard daily.count > 1 else { return }
         print("  " + daily.map { "\($0.0.formatted(.dateTime.month(.abbreviated).day())) \(ByteFormat.string($0.1))" }.joined(separator: " · "))
+    }
+
+    /// Every change over the period, reconciled with the free-space drop like the Overview.
+    private func printFeed(_ feed: GrowthFeed, acknowledged: [String: Int64]) {
+        let level = GrowthSensitivity(rawValue: sensitivity) ?? .default
+        let visible = feed.visible(at: level, acknowledged: acknowledged)
+        print("\nWhat changed (\(feed.days) days, sensitivity \(level.rawValue) \(level)): free space \(signed(-feed.freeSpaceDrop))")
+        table(
+            headers: ["GROWTH", "NOW", "", "WHAT", "WHERE"],
+            rows: visible.shown.map { item in
+                [signed(item.delta), ByteFormat.string(item.bytesNow), describe(item.reason, abnormal: item.isAbnormal(at: level)), item.title, item.detail]
+            },
+            rightAligned: [0, 1]
+        )
+        if !visible.hidden.isEmpty {
+            print("  \(visible.hidden.count) smaller changes (under \(ByteFormat.string(level.listMinimumBytes))): \(signed(visible.hiddenBytes))")
+        }
+        if !visible.dismissed.isEmpty {
+            print("  \(visible.dismissed.count) ignored: \(signed(visible.dismissed.reduce(0) { $0 + $1.delta }))")
+        }
+        if feed.shrunkBytes > 0 { print("  Shrank or cleaned: \(signed(-feed.shrunkBytes))") }
+        print("  Unknown source: \(signed(feed.unexplainedBytes))")
+        if !feed.freeSpaceCoversBaseline, !feed.items.isEmpty {
+            print("  Free space was not measured at the baseline: the drop covers a shorter window than the items.")
+        } else if !feed.isReconciled {
+            print("  Does not add up: items explain \(signed(-feed.reconciliationGap)) more than the free space lost.")
+        }
+        if !feed.shortHistory.isEmpty {
+            let since = feed.shortHistory.sorted { $0.key.rawValue < $1.key.rawValue }
+                .map { "\($0.key.rawValue) since \($0.value.formatted(date: .abbreviated, time: .shortened))" }
+            print("  Measured for less than the period: \(since.joined(separator: ", ")). Changes there before that are not attributed.")
+        }
+    }
+
+    private func describe(_ reason: GrowthFeedItem.Reason?, abnormal: Bool) -> String {
+        let text = switch reason {
+        case .new: "new"
+        case .fasterThanUsual(let multiplier): "\(Int(multiplier.rounded()))× usual"
+        case .spike(let bytes, let seconds): "spike \(ByteFormat.string(bytes))/\(Int((seconds / 60).rounded())) min"
+        case nil: ""
+        }
+        return abnormal ? "! " + text : text
     }
 
     private func row(_ entry: GrowthEntry) -> [String] {

@@ -105,6 +105,9 @@ public struct DockerReport: Sendable, Codable {
     /// Volumes with no referencing container: named groups by size, then the anonymous bucket.
     public let unusedVolumeGroups: [DockerVolumeGroup]
     public let buildCache: DockerBuildCacheSummary
+    /// Every image and volume (used or not), for per-object growth history. Nil in reports saved by older versions.
+    public var images: [DockerImageEntry]? = nil
+    public var volumes: [DockerVolumeEntry]? = nil
 
     public var totalBytes: Int64 { categories.reduce(0) { $0 + $1.totalBytes } }
     public var reclaimableBytes: Int64 { categories.reduce(0) { $0 + $1.reclaimableBytes } }
@@ -237,7 +240,9 @@ extension DockerReport {
                 inUse: cache.filter { $0.InUse == true }.count,
                 reclaimableBytes: cacheSummary.reclaimableBytes,
                 lastUsedAt: cache.compactMap { DockerDate.parse($0.LastUsedAt) }.max()
-            )
+            ),
+            images: images,
+            volumes: volumes
         )
     }
 
