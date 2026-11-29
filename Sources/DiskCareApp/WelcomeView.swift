@@ -21,7 +21,7 @@ struct WelcomeView: View {
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L("Welcome to DiskCare", "Chào mừng đến với DiskCare")).font(.title2.weight(.semibold))
-                    Text(L("Keeps an eye on your disk from the menu bar.", "Theo dõi ổ đĩa của bạn ngay trên thanh menu.")).foregroundStyle(.secondary)
+                    Text(L("Keeps an eye on your disk from the menu bar.", "Theo dõi ổ đĩa của bạn ngay trên thanh menu.")).foregroundStyle(Theme.mutedForeground)
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
@@ -32,7 +32,7 @@ struct WelcomeView: View {
                 Label(L("Never deletes anything without you reviewing it first.",
                         "Không bao giờ xoá gì khi bạn chưa xem lại."), systemImage: "checkmark.shield")
             }
-            .font(.callout)
+            .font(Theme.font(13))
             Divider()
             LanguagePicker(language: $settings.language)
                 .pickerStyle(.menu)
@@ -41,19 +41,19 @@ struct WelcomeView: View {
                     Text(L("Launch at login", "Mở cùng máy"))
                     Text(L("Recommended: warnings only work while DiskCare is running.",
                            "Nên bật: cảnh báo chỉ hoạt động khi DiskCare đang chạy."))
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 }
             }
             if !DiskExplorer.hasFullDiskAccess() {
                 Text(L("To include Desktop, Documents and Downloads, turn on DiskCare in System Settings › Privacy & Security › Full Disk Access. Folders can be excluded in Settings.",
                        "Để quét cả Desktop, Documents và Downloads, bật DiskCare trong Cài đặt hệ thống › Quyền riêng tư & Bảo mật › Truy cập toàn bộ ổ đĩa. Có thể loại trừ thư mục trong Cài đặt."))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).fixedSize(horizontal: false, vertical: true)
             }
             Text(L("Next, macOS asks whether DiskCare may send notifications (low disk space, fast-growing folders).",
                    "Tiếp theo, macOS sẽ hỏi DiskCare có được gửi thông báo không (sắp hết dung lượng, thư mục tăng nhanh)."))
-                .font(.caption).foregroundStyle(.secondary)
+                .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
             if let errorMessage {
-                Text(errorMessage).font(.caption).foregroundStyle(.red)
+                Text(errorMessage).font(Theme.font(11)).foregroundStyle(Theme.destructive)
             }
             HStack {
                 Spacer()
@@ -64,6 +64,8 @@ struct WelcomeView: View {
         }
         .padding(24)
         .frame(width: 440)
+        .foregroundStyle(Theme.foreground)
+        .background(AuroraBackground(drifts: false))
         .id(model.settings.language)
     }
 

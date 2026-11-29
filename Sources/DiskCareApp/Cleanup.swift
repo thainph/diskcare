@@ -28,6 +28,8 @@ struct PageSelection {
     var cleanBytes: Int64
     var removable = 0
     var blocked = 0
+    /// Picked worktrees whose folder is gone ("Forget N missing worktrees").
+    var missing = 0
     var showsRemove = false
 
     var isEmpty: Bool { cleanBytes == 0 && removable == 0 && blocked == 0 && title.isEmpty }
@@ -72,7 +74,8 @@ extension AppModel {
     func reviewWorktreeRemovals(_ candidates: [CleanupCandidate]? = nil) {
         projectsNow()
         let items = candidates ?? selectedWorktreeRemovals
-        let blocked = candidates == nil ? selectedWorktrees.count - items.count : 0
+        // Missing worktrees are forgotten instead (`reviewPrunes`), not counted as blocked.
+        let blocked = candidates == nil ? selectedWorktrees.count - items.count - selectedMissingWorktrees.count : 0
         var request = ReviewRequest(
             title: L("Remove \(items.count) worktrees", "Xoá \(items.count) worktree"),
             projects: items,
@@ -134,11 +137,12 @@ extension AppModel {
             if worktrees > 0 { parts.append(L("\(worktrees) worktrees", "\(worktrees) worktree")) }
             if folders > 0 { parts.append(L("\(folders) build folders", "\(folders) thư mục build")) }
             let builds = (selectedWorktreeBuilds + selectedRepositoryBuilds).reduce(Int64(0)) { $0 + $1.bytes }
-            let removable = selectedWorktreeRemovals.count
+            let removable = selectedWorktreeRemovals.count, missing = selectedMissingWorktrees.count
             return PageSelection(
                 title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · "),
                 cleanTitle: L("Clean builds \(ByteFormat.string(builds))", "Dọn build \(ByteFormat.string(builds))"),
-                cleanBytes: builds, removable: removable, blocked: worktrees - removable, showsRemove: worktrees > 0
+                cleanBytes: builds, removable: removable, blocked: worktrees - removable - missing, missing: missing,
+                showsRemove: worktrees > missing
             )
         case .caches:
             let targets = caches.selectedTargets
@@ -304,55 +308,34 @@ struct SelectionBar: View {
     let selection: PageSelection
 
     var body: some View {
-        HStack(spacing: 10) {
-            Text(selection.title).font(.callout.weight(.medium)).lineLimit(1)
+        HStack(spacing: 8) {
+            Text(selection.title).font(Theme.font(13, .semibold)).lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            Button {
-                model.reviewPage(section)
-            } label: {
-                Text(selection.cleanTitle).fontWeight(.semibold).padding(.horizontal, 4)
-            }
-            .buttonStyle(BarButtonStyle(filled: true))
-            .disabled(selection.cleanBytes == 0)
-            if selection.showsRemove {
-                Button {
-                    model.reviewWorktreeRemovals()
-                } label: {
-                    Text(L("Remove \(selection.removable) worktrees", "Xoá \(selection.removable) worktree")
-                         + (selection.blocked > 0 ? L(" (\(selection.blocked) blocked)", " (\(selection.blocked) bị chặn)") : ""))
-                        .padding(.horizontal, 4)
+            Button(L("Clear", "Bỏ chọn")) { model.clearSelection(section) }
+                .buttonStyle(ThemeButtonStyle(kind: .ghost))
+            if selection.missing > 0 {
+                Button(L("Forget \(selection.missing) missing worktrees", "Bỏ \(selection.missing) worktree đã mất")) {
+                    model.reviewPrunes(model.selectedPrunes)
                 }
-                .buttonStyle(BarButtonStyle(filled: false))
+                .buttonStyle(ThemeButtonStyle(kind: .secondary))
+                .help(L("git worktree prune: forgets worktrees whose folder is gone", "git worktree prune: bỏ bản ghi của worktree đã mất thư mục"))
+            }
+            if selection.showsRemove {
+                Button(L("Remove \(selection.removable) worktrees", "Xoá \(selection.removable) worktree")
+                       + (selection.blocked > 0 ? L(" (\(selection.blocked) blocked)", " (\(selection.blocked) bị chặn)") : "")) {
+                    model.reviewWorktreeRemovals()
+                }
+                .buttonStyle(ThemeButtonStyle(kind: .destructive))
                 .disabled(selection.removable == 0)
             }
-            Button(L("Clear", "Bỏ chọn")) { model.clearSelection(section) }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.white.opacity(0.7))
+            if selection.cleanBytes > 0 || selection.missing == 0 {
+                Button(selection.cleanTitle) { model.reviewPage(section) }
+                    .buttonStyle(ThemeButtonStyle(kind: .primary))
+                    .disabled(selection.cleanBytes == 0)
+            }
         }
         .disabled(model.isCleaning || model.isScanning)
-        .foregroundStyle(.white)
-        // Opaque: the bar floats over the list and must stay readable (glass renders poorly here).
         .bottomBarSurface()
-    }
-}
-
-/// White filled or outlined button on the dark selection bar.
-private struct BarButtonStyle: ButtonStyle {
-    let filled: Bool
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.callout)
-            .foregroundStyle(filled ? Color(white: 0.12) : .white)
-            .frame(minHeight: 30)
-            .padding(.horizontal, 10)
-            .background(filled ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay {
-                if !filled { RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.white.opacity(0.4)) }
-            }
-            .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.4)
-            .contentShape(Rectangle())
     }
 }
 
@@ -369,20 +352,20 @@ struct ReviewSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(request.title).font(.title3.weight(.bold))
+            Text(request.title).font(Theme.font(15, .bold))
             ScrollView {
                 VStack(spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        if index > 0 { Divider() }
+                        if index > 0 { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(line.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                                Text(line.what).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                                Text(line.name).font(Theme.font(13, .semibold)).lineLimit(1).truncationMode(.middle)
+                                Text(line.what).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(2).truncationMode(.middle)
                             }
                             Spacer(minLength: 8)
-                            Text(line.size).fontWeight(.semibold).monospacedDigit()
+                            Text(line.size).font(Theme.mono(12, .semibold))
                         }
-                        .font(.callout)
+                        .font(Theme.font(13))
                         .padding(.vertical, 8)
                         .padding(.horizontal, 12)
                     }
@@ -390,24 +373,24 @@ struct ReviewSheet: View {
             }
             .frame(maxHeight: 320)
             .fixedSize(horizontal: false, vertical: lines.count < 7)
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
+            .contentSurface(cornerRadius: 12)
             ForEach(warnings + ignoredWarnings, id: \.self) { warning in
                 Text(warning)
-                    .font(.callout)
-                    .foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.abnormalText)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Theme.abnormalSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .fixedSize(horizontal: false, vertical: true)
             }
             if removedWorktrees.count > 0, ignoredNow == nil {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(L("Listing ignored files in the worktrees…", "Đang liệt kê file bị ignore trong worktree…"))
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                 }
             }
-            Text(note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button(L("Cancel", "Huỷ")) { dismiss() }
@@ -418,7 +401,7 @@ struct ReviewSheet: View {
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
-                .primaryActionStyle()
+                .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees ? .destructive : .primary))
                 // Like the selection bar: nothing is cleaned while a scan is changing what is listed.
                 .disabled(model.isScanning || model.isCleaning)
             }
@@ -426,6 +409,8 @@ struct ReviewSheet: View {
         }
         .padding(22)
         .frame(width: 560)
+        .foregroundStyle(Theme.foreground)
+        .background(AuroraBackground(drifts: false))
         .task { await readIgnoredFiles() }
     }
 

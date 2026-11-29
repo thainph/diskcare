@@ -176,8 +176,8 @@ struct PreventionHint: View {
         let isOK = result?.status == .ok
         if result != nil, !isOK || okText != nil {
             HStack(spacing: 10) {
-                Image(systemName: "lightbulb").foregroundStyle(Color.accentColor)
-                Text(isOK ? okText ?? "" : text).font(.callout).foregroundStyle(Color(red: 0.04, green: 0.29, blue: 0.6))
+                Image(systemName: "lightbulb").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.primary)
+                Text(isOK ? okText ?? "" : text).font(Theme.font(11)).foregroundStyle(Theme.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if !isOK, let action = result.flatMap(Self.primaryAction) {
@@ -189,8 +189,8 @@ struct PreventionHint: View {
                     .disabled(model.doctor.runningActionID != nil)
                 }
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Theme.primarySoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 }

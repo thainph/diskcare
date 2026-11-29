@@ -47,15 +47,15 @@ struct FullDiskAccessHint: View {
                          "Đã có quyền Truy cập toàn bộ ổ đĩa. Phân tích lại để đo cả \(names).")
                      : L("\(names) were not measured: they need Full Disk Access.",
                          "Chưa đo \(names): cần quyền Truy cập toàn bộ ổ đĩa."))
-                    .font(.callout.weight(.medium))
+                    .font(Theme.font(13, .medium))
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
-                Image(systemName: granted ? "checkmark.shield.fill" : "lock.shield").foregroundStyle(granted ? .green : .accentColor)
+                Image(systemName: granted ? "checkmark.shield.fill" : "lock.shield").foregroundStyle(granted ? Theme.success : .accentColor)
             }
             if !granted {
                 Text(L("Turn on DiskCare in System Settings › Privacy & Security › Full Disk Access, then quit and reopen DiskCare. macOS ties the permission to this exact build: after installing a new build, turn it off and on again.",
                        "Bật DiskCare trong Cài đặt hệ thống › Quyền riêng tư & Bảo mật › Truy cập toàn bộ ổ đĩa, rồi thoát và mở lại DiskCare. macOS gắn quyền với đúng bản build này: sau khi cài bản build mới, hãy tắt rồi bật lại quyền."))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
@@ -74,7 +74,7 @@ struct FullDiskAccessHint: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background((granted ? Color.green : Color.accentColor).opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background((granted ? Theme.success : Theme.primary).opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             granted = DiskExplorer.hasFullDiskAccess()
         }

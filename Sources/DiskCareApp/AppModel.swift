@@ -229,6 +229,15 @@ final class AppModel {
         return L("Last full scan \(age)", "Quét gần nhất \(age)")
     }
 
+    /// "5′ ago" for the sidebar: minutes, hours or days since the last full scan.
+    var lastScanShortText: String {
+        guard let lastScanAt else { return "—" }
+        let minutes = max(0, Int(Date().timeIntervalSince(lastScanAt) / 60))
+        if minutes < 60 { return L("\(minutes)′ ago", "\(minutes)′ trước") }
+        if minutes < 48 * 60 { return L("\(minutes / 60)h ago", "\(minutes / 60)h trước") }
+        return L("\(minutes / 1440)d ago", "\(minutes / 1440)d trước")
+    }
+
     var menuTitle: String {
         freeBytes.map { ByteFormat.string($0) } ?? "DiskCare"
     }

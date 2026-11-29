@@ -18,7 +18,7 @@ struct ProjectsPage: View {
     private func content(projects: ProjectsSnapshot) -> some View {
         let expanded = model.expandedRepositories
         return ScrollViewReader { proxy in
-            Page(model: model, section: .projects, detail: summary(projects)) {
+            Page(model: model, section: .projects) {
                 SelectStaleButtons(model: model, staleCount: projects.staleWorktreeCount, idleBuilds: projects.idleBuildPaths)
                 ForEach(model.pageHints(.projects), id: \.checkID) { hint in
                     PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
@@ -27,7 +27,7 @@ struct ProjectsPage: View {
                     Card {
                         Label(model.isScanning ? L("Scanning your home folder…", "Đang quét thư mục nhà…") : L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."),
                               systemImage: model.isScanning ? "hourglass" : "folder")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Theme.mutedForeground)
                     }
                 }
                 LazyVStack(spacing: 0) {
@@ -37,7 +37,9 @@ struct ProjectsPage: View {
                             .cardPiece(top: true, bottom: !isExpanded || card.rows.isEmpty)
                             .id(card.id)
                         if isExpanded {
-                            ForEach(card.rows) { row in
+                            // Not `row.id`: the main checkout's path is also the card's id (scroll target), and two
+                            // items with one id in a lazy stack leave one of them blank.
+                            ForEach(card.rows, id: \.listID) { row in
                                 WorktreeRowContainer(model: model, row: row, isLast: row.id == card.rows.last?.id)
                             }
                         }
@@ -60,18 +62,6 @@ struct ProjectsPage: View {
             .onAppear { scroll(proxy) }
             .onChange(of: model.worktreeFocus) { scroll(proxy) }
         }
-    }
-
-    /// "6 repos with worktrees · 166 worktrees, 29 stale" (after the size); nil without worktrees.
-    private func summary(_ projects: ProjectsSnapshot) -> String? {
-        var parts: [String] = []
-        let groups = projects.repositories
-        if !groups.isEmpty {
-            parts.append(L("\(groups.count) repos with worktrees", "\(groups.count) repo có worktree"))
-            parts.append(L("\(projects.linkedWorktrees.count) worktrees, \(projects.staleWorktreeCount) stale",
-                           "\(projects.linkedWorktrees.count) worktree, \(projects.staleWorktreeCount) cũ"))
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func scroll(_ proxy: ScrollViewProxy) {
@@ -125,8 +115,7 @@ private extension View {
             topLeadingRadius: top ? radius : 0, bottomLeadingRadius: bottom ? radius : 0,
             bottomTrailingRadius: bottom ? radius : 0, topTrailingRadius: top ? radius : 0, style: .continuous
         )
-        return background(Palette.card, in: shape)
-            .overlay(shape.strokeBorder(.separator.opacity(0.5), lineWidth: 0.5))
+        return glassSurface(shape)
     }
 }
 
@@ -192,31 +181,29 @@ private struct CardHeaderRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button(action: toggle) {
                 Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .frame(width: 20, height: 20)
+                    .frame(width: 16, height: 20)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .accessibilityLabel(isExpanded ? L("Hide", "Ẩn") : L("Show", "Hiện"))
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(name).fontWeight(.bold).lineLimit(1)
-                    ForEach(chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
-                }
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            }
+            Text(name).font(Theme.font(14, .semibold)).lineLimit(1)
+            ForEach(chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
+            Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
+                .layoutPriority(-1)
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(ByteFormat.string(total)).fontWeight(.bold).monospacedDigit()
-                if let growth, growth != 0 {
-                    Text(L("\(signedBytes(growth)) / \(model.growth.days) days", "\(signedBytes(growth)) / \(model.growth.days) ngày"))
-                        .font(.caption.weight(abnormal ? .semibold : .regular)).monospacedDigit()
-                        .foregroundStyle(abnormal ? Color.orange : .secondary)
-                }
+            if let growth, growth != 0 {
+                Text(L("\(growth > 0 ? "▲" : "▼") \(ByteFormat.string(abs(growth))) / \(model.growth.days) days",
+                       "\(growth > 0 ? "▲" : "▼") \(ByteFormat.string(abs(growth))) / \(model.growth.days) ngày"))
+                    .font(Theme.font(11, .semibold)).monospacedDigit()
+                    .foregroundStyle(abnormal ? Theme.abnormalText : Theme.mutedForeground)
+                    .fixedSize()
             }
+            Text(ByteFormat.string(total)).font(Theme.mono(13, .semibold)).frame(minWidth: 72, alignment: .trailing)
             if let selectTitle {
                 Button(selectTitle, action: select)
                     .controlSize(.small)
@@ -224,7 +211,7 @@ private struct CardHeaderRow: View {
                     .disabled(model.isCleaning)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 14)
+        .padding(.horizontal, 16).padding(.vertical, 12)
         .contentShape(Rectangle())
         .onTapGesture(perform: toggle)
     }
@@ -299,53 +286,50 @@ private struct WorktreeRow: View, Equatable {
             } else {
                 Color.clear.frame(width: 16, height: 16)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(row.name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(row.isMain ? Theme.mutedForeground : Theme.foreground)
                     ForEach(row.chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
                 }
-                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(row.id)
+                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle).help(row.id)
                 if let blocker = row.blockerLine {
-                    Text(blocker).font(.caption).foregroundStyle(.secondary)
+                    Text(blocker).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 }
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(row.sizeText).fontWeight(.semibold).monospacedDigit()
-                Text(row.buildText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(row.sizeText).font(Theme.mono(12))
+                Text(row.buildText).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).monospacedDigit()
             }
             .frame(minWidth: 84, alignment: .trailing)
             // While it is being cleaned the row says so instead of offering actions.
             if let cleanupState {
                 RowCleanupBadge(state: cleanupState)
             } else {
-                HStack(spacing: 6) {
-                    Button(L("Clean build", "Dọn build")) { model.reviewProjectBuilds(row.artifacts) }
+                HStack(spacing: 2) {
+                    IconAction(systemImage: "paintbrush", label: L("Clean build", "Dọn build")) { model.reviewProjectBuilds(row.artifacts) }
                         .disabled(row.artifacts.isEmpty)
-                        .secondaryActionStyle()
                     removeButton
                 }
-                .controlSize(.small)
                 .disabled(actionsDisabled)
             }
         }
-        .padding(.vertical, 10)
-        .padding(.leading, 52).padding(.trailing, 16)
-        .background(isSelected ? Color.accentColor.opacity(0.08) : (row.isStale ? Color.orange.opacity(0.05) : .clear))
+        .padding(.vertical, 9)
+        .padding(.leading, 38).padding(.trailing, 16)
+        .background(isSelected ? Theme.primarySoft : .clear)
     }
 
     @ViewBuilder
     private var removeButton: some View {
         if row.isPrunable {
-            Button(L("Remove", "Xoá")) { model.reviewPrunes(row.prunes) }
-                .tint(.red).secondaryActionStyle()
+            IconAction(systemImage: "trash", label: L("Forget missing worktree", "Bỏ worktree đã mất"), tint: Theme.destructive,
+                       hint: row.removeHelp) { model.reviewPrunes(row.prunes) }
                 .disabled(row.prunes.isEmpty)
-                .help(row.removeHelp)
         } else {
-            Button(L("Remove", "Xoá")) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
-                .tint(.red).secondaryActionStyle()
+            IconAction(systemImage: "trash", label: L("Remove worktree", "Xoá worktree"), tint: Theme.destructive,
+                       hint: row.removeHelp.isEmpty ? nil : row.removeHelp) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
                 .disabled(row.removal == nil)
-                .help(row.removeHelp)
         }
     }
 }
@@ -388,54 +372,55 @@ private struct BuildFolderRow: View, Equatable {
                 .accessibilityLabel(row.name)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    Text(row.name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
                     if let idle = row.idleChip { Chip(text: idle, style: .stale) }
                 }
-                Text(row.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Text(row.sizeText).fontWeight(.semibold).monospacedDigit()
+            Text(row.sizeText).font(Theme.mono(12))
             if let cleanupState {
                 RowCleanupBadge(state: cleanupState)
             } else {
-                Button(L("Clean", "Dọn")) { model.reviewProjectBuilds([row.build]) }
-                    .controlSize(.small)
-                    .secondaryActionStyle()
+                IconAction(systemImage: "paintbrush", label: L("Clean", "Dọn")) { model.reviewProjectBuilds([row.build]) }
                     .disabled(actionsDisabled)
             }
         }
-        .padding(.vertical, 10)
-        .padding(.leading, 52).padding(.trailing, 16)
-        .background(isSelected ? Color.accentColor.opacity(0.08) : (row.isStale ? Color.orange.opacity(0.05) : .clear))
+        .padding(.vertical, 9)
+        .padding(.leading, 38).padding(.trailing, 16)
+        .background(isSelected ? Theme.primarySoft : .clear)
     }
 }
 
 // MARK: Chips
 
-enum ChipStyle {
+enum ChipStyle: Hashable {
     case stale, ok, info, muted, warn
 
+    /// Badge tokens: soft fill of the color, text in the color.
     var colors: (background: Color, foreground: Color) {
         switch self {
-        case .stale: (Color.orange.opacity(0.15), Color(red: 0.6, green: 0.27, blue: 0.03))
-        case .ok: (Color.green.opacity(0.14), Color(red: 0.08, green: 0.33, blue: 0.18))
-        case .info: (Color.accentColor.opacity(0.12), Color(red: 0.04, green: 0.29, blue: 0.6))
-        case .muted: (Color.secondary.opacity(0.12), Color.primary.opacity(0.8))
-        case .warn: (Color.red.opacity(0.12), Color(red: 0.62, green: 0.11, blue: 0.11))
+        case .stale: (Theme.warningSoft, Theme.warning)
+        case .ok: (Theme.successSoft, Theme.success)
+        case .info: (Theme.primarySoft, Theme.primary)
+        case .muted: (Theme.muted, Theme.mutedForeground)
+        case .warn: (Theme.destructiveSoft, Theme.destructive)
         }
     }
 }
 
+/// Devdy Badge: 10 pt semibold, soft fill, small radius.
 struct Chip: View {
     let text: String
     let style: ChipStyle
 
     var body: some View {
         Text(text)
-            .font(.caption2.weight(.semibold))
+            .font(Theme.font(10, .semibold))
             .foregroundStyle(style.colors.foreground)
-            .padding(.horizontal, 7).padding(.vertical, 1)
-            .background(style.colors.background, in: Capsule())
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(style.colors.background, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
             .lineLimit(1)
     }
 }

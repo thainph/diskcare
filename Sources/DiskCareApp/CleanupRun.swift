@@ -284,15 +284,15 @@ struct RowCleanupBadge: View {
                 ProgressView().controlSize(.small)
                 Text(L("Deleting…", "Đang xoá…"))
             case .done:
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.success)
                 Text(L("Deleted", "Đã xoá"))
             case .failed:
-                Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                Image(systemName: "xmark.octagon.fill").foregroundStyle(Theme.destructive)
                 Text(L("Failed", "Lỗi"))
             }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
+        .font(Theme.font(11))
+        .foregroundStyle(Theme.mutedForeground)
         .frame(minWidth: 120, alignment: .trailing)
     }
 }
@@ -306,17 +306,16 @@ struct CleanupProgressBar: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text(progress.line).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                Text(progress.line).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(progress.stopping ? L("Stopping…", "Đang dừng…") : L("Stop", "Dừng")) { model.stopCleanup() }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color.white.opacity(0.8))
+                    .foregroundStyle(Theme.mutedForeground)
                     .disabled(progress.stopping)
                     .help(L("Stops after the items being deleted now", "Dừng sau các mục đang xoá"))
             }
             ProgressView(value: progress.fraction)
         }
-        .foregroundStyle(.white)
         .bottomBarSurface()
     }
 }
@@ -329,34 +328,43 @@ struct CleanupResultBar: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(result.failures.isEmpty ? Color.green : .orange)
+                .foregroundStyle(result.failures.isEmpty ? Theme.success : .orange)
             VStack(alignment: .leading, spacing: 3) {
-                Text(result.message).font(.callout.weight(.medium))
+                Text(result.message).font(Theme.font(13, .medium))
                 if let failures = result.failureText {
-                    Text(failures).font(.caption).foregroundStyle(Color.white.opacity(0.75)).lineLimit(3)
+                    Text(failures).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(3)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(L("Close", "Đóng")) { model.cleanupResult = nil }
                 .buttonStyle(.plain)
-                .foregroundStyle(Color.white.opacity(0.8))
+                .foregroundStyle(Theme.mutedForeground)
         }
-        .foregroundStyle(.white)
         .bottomBarSurface()
     }
 }
 
 extension View {
-    /// The dark, opaque surface of the bars pinned to the bottom of the window.
+    /// The floating glass toolbar pinned to the bottom of the window (nearly opaque: it floats over lists).
     func bottomBarSurface() -> some View {
-        // Dark content (spinners, progress, disabled buttons) on the dark bar.
-        environment(\.colorScheme, .dark)
-            .padding(.vertical, 12)
-            .padding(.horizontal, 16)
-            .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .shadow(color: .black.opacity(0.25), radius: 15, y: 8)
+        modifier(BottomBarSurface())
+    }
+}
+
+private struct BottomBarSurface: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        content
+            .padding(.vertical, 8)
+            .padding(.leading, 16).padding(.trailing, 8)
+            .frame(minHeight: 48)
+            .background(reduceTransparency ? Theme.cardSolid : Theme.bar, in: shape)
+            .overlay(shape.strokeBorder(Theme.glassBorder, lineWidth: 1))
+            .shadow(color: .black.opacity(0.18), radius: 15, y: 10)
             .padding(.horizontal, Metrics.pagePadding)
-            .padding(.bottom, 16)
+            .padding(.bottom, 18)
     }
 }
 
@@ -372,15 +380,15 @@ struct CleanupStatusLine: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(progress.line).font(.callout).lineLimit(1).truncationMode(.middle)
+                    Text(progress.line).font(Theme.font(13)).lineLimit(1).truncationMode(.middle)
                 }
                 ProgressView(value: progress.fraction)
             }
         } else if let result = model.cleanupResult {
             Label(result.message + (result.failureText.map { " · " + $0 } ?? ""),
                   systemImage: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(.callout)
-                .foregroundStyle(result.failures.isEmpty ? Color.green : .orange)
+                .font(Theme.font(13))
+                .foregroundStyle(result.failures.isEmpty ? Theme.success : .orange)
                 .lineLimit(2)
         }
     }
