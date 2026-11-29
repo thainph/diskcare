@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// How aggressively a scan may use the machine.
 public enum ScanPriority: Sendable {
@@ -214,20 +215,18 @@ final class WorkQueue: @unchecked Sendable {
 }
 
 /// Inode ids of multi-link files already counted, sharded to limit lock contention.
-final class InodeSet: @unchecked Sendable {
-    private final class Shard {
-        var lock = os_unfair_lock()
-        var ids = Set<UInt64>()
+final class InodeSet: Sendable {
+    // `Mutex` owns its storage: an `os_unfair_lock` stored in a class and passed with `&` has no address
+    // Swift guarantees to be stable.
+    private final class Shard: Sendable {
+        let ids = Mutex(Set<UInt64>())
     }
 
     private let shards = (0..<64).map { _ in Shard() }
 
     /// Returns true the first time an id is seen.
     func insert(_ id: UInt64) -> Bool {
-        let shard = shards[Int(truncatingIfNeeded: (id &* 0x9E37_79B9_7F4A_7C15) >> 58)]
-        os_unfair_lock_lock(&shard.lock)
-        defer { os_unfair_lock_unlock(&shard.lock) }
-        return shard.ids.insert(id).inserted
+        shards[Int(truncatingIfNeeded: (id &* 0x9E37_79B9_7F4A_7C15) >> 58)].ids.withLock { $0.insert(id).inserted }
     }
 }
 

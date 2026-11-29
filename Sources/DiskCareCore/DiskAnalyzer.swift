@@ -3,8 +3,15 @@ import Foundation
 /// Entry point: scans the filesystem, then enriches workspaces with git state.
 public enum DiskAnalyzer {
     public static func analyze(_ options: ScanOptions, inspectGit: Bool = true) -> ScanReport {
+        let priority = options.priority == .background ? "background" : "user-initiated"
+        DiskCareLog.scan.info("Scan started: \(options.roots.count) roots, \(priority, privacy: .public)")
         let tree = FileSystemScanner.scan(options)
-        return report(from: tree, inspectGit: inspectGit, priority: options.priority, progress: options.progress)
+        let result = report(from: tree, inspectGit: inspectGit, priority: options.priority, progress: options.progress)
+        let stats = result.stats, outcome = options.progress?.isCancelled == true ? "cancelled" : "finished"
+        DiskCareLog.scan.notice(
+            "Scan \(outcome, privacy: .public) in \(stats.durationSeconds, format: .fixed(precision: 1)) s + git \(result.gitDurationSeconds, format: .fixed(precision: 1)) s: \(stats.directories) dirs, \(stats.files) files, \(stats.errors) unreadable, \(result.artifacts.count) artifacts"
+        )
+        return result
     }
 
     public static func analyze(_ options: ScanOptions, inspectGit: Bool = true) async -> ScanReport {

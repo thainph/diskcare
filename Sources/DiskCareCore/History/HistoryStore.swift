@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// One recorded scan (summary row).
 public struct ScanRecord: Sendable, Codable, Identifiable, Equatable {
@@ -77,9 +78,7 @@ public struct GrowthEntry: Sendable, Codable, Identifiable, Equatable {
 /// Scan history in SQLite (WAL). Safe to share across threads; calls are serialized.
 public final class HistoryStore: @unchecked Sendable {
     public static var defaultPath: String {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support")
-        return base.appendingPathComponent("DiskCare/history.sqlite").path
+        SupportDirectory.path + "/history.sqlite"
     }
 
     /// Artifacts/workspaces smaller than this are not stored (keeps the DB small: a home scan
@@ -96,21 +95,70 @@ public final class HistoryStore: @unchecked Sendable {
         )
         self.path = path
         self.minimumStoredBytes = minimumStoredBytes
-        database = try SQLiteDatabase(path: path)
-        try migrate()
+        database = try Self.openRecovering(path: path)
     }
 
     /// Schema version of the newest migration.
     static var schemaVersion: Int64 { Int64(migrations.count) }
 
-    /// Applies each migration newer than `PRAGMA user_version`, one transaction per step.
-    /// A database written by a newer version (higher user_version) is left untouched.
-    private func migrate() throws {
+    /// Suffix the database (and its `-wal`) is renamed to when it is found corrupt.
+    public static let corruptSuffix = ".corrupt"
+
+    /// History is a convenience: a corrupt or unreadable database (truncated by a crash, not a database at all)
+    /// is set aside as `history.sqlite.corrupt` and a fresh one is started rather than failing for good.
+    /// Busy, permission and I/O errors are thrown as they are: the file may be fine.
+    static func openRecovering(path: String) throws -> SQLiteDatabase {
+        do {
+            return try open(path: path)
+        } catch let error as SQLiteError where error.isCorruption {
+            guard setAside(path) else {
+                // Never delete what cannot be moved: leave it in place and keep this run's history in memory.
+                DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)) and cannot be moved aside; using a temporary in-memory history")
+                return try open(path: ":memory:")
+            }
+            DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)); set aside, starting a new one")
+            return try open(path: path)
+        }
+    }
+
+    private static func open(path: String) throws -> SQLiteDatabase {
+        let database = try SQLiteDatabase(path: path)
         try database.execute("PRAGMA journal_mode = WAL")
         try database.execute("PRAGMA synchronous = NORMAL")
         try database.execute("PRAGMA foreign_keys = ON")
+        // A checkpoint truncates the WAL back to this size (it otherwise keeps its largest size forever).
+        try database.execute("PRAGMA journal_size_limit = \(walSizeLimit)")
+        let check = try database.query("PRAGMA quick_check(1)") { $0.text(0) }.first ?? ""
+        guard check == "ok" else { throw SQLiteError(code: SQLITE_CORRUPT, message: "quick_check: \(check)") }
+        try migrate(database)
+        return database
+    }
+
+    static let walSizeLimit = 4 << 20
+
+    /// Moves the database and its WAL aside as `.corrupt` (atomically replacing an older corrupt copy); the
+    /// shared-memory index is rebuilt by SQLite. Nothing is deleted: when a move fails, everything is put back
+    /// where it was and false is returned.
+    static func setAside(_ path: String) -> Bool {
+        let target = path + corruptSuffix
+        guard rename(path, target) == 0 else { return false }
+        if rename(path + "-wal", target + "-wal") != 0, errno != ENOENT {
+            _ = rename(target, path)
+            return false
+        }
+        unlink(path + "-shm")
+        return true
+    }
+
+    /// Applies each migration newer than `PRAGMA user_version`, one transaction per step.
+    /// A database written by a newer version (higher user_version) is left untouched: migrations only add
+    /// tables and nullable columns, so this version's statements still work on it.
+    private static func migrate(_ database: SQLiteDatabase) throws {
         let version = try database.query("PRAGMA user_version") { $0.int(0) }.first ?? 0
-        for (index, sql) in Self.migrations.enumerated() where Int64(index + 1) > version {
+        if version > schemaVersion {
+            DiskCareLog.history.notice("History schema v\(version) is newer than this build's v\(schemaVersion); using it as is")
+        }
+        for (index, sql) in migrations.enumerated() where Int64(index + 1) > version {
             try database.transaction {
                 try database.execute(sql)
                 try database.execute("PRAGMA user_version = \(index + 1)")
@@ -247,7 +295,7 @@ public final class HistoryStore: @unchecked Sendable {
         let regenerableBytes = artifacts.reduce(0) { $0 + $1.totals.bytes }
         let projectBytes = report.projectBytes
         let rootsJSON = String(decoding: try JSONEncoder().encode(report.roots), as: UTF8.self)
-        let record = try locked {
+        let record = try logFailure("scan") { try locked {
             try database.transaction { () throws -> ScanRecord in
                 try database.run(
                     "INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes, project_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -285,14 +333,14 @@ public final class HistoryStore: @unchecked Sendable {
                     artifactCount: artifacts.count, freeBytes: freeBytes, dockerBytes: dockerBytes, projectBytes: projectBytes
                 )
             }
-        }
-        try prune()
+        } }
+        maintain(checkpoint: true)
         return record
     }
 
     /// Stores one periodic free-space measurement; prunes old samples.
     public func record(sample: FreeSample) throws {
-        try locked {
+        try logFailure("free-space sample") { try locked {
             try database.run(
                 "INSERT INTO free_samples (time, available_bytes, important_bytes, volume_used_bytes) VALUES (?, ?, ?, ?)",
                 [
@@ -300,14 +348,15 @@ public final class HistoryStore: @unchecked Sendable {
                     sample.importantBytes.map(SQLValue.int) ?? .null, sample.volumeUsedBytes.map(SQLValue.int) ?? .null,
                 ]
             )
-        }
-        try prune()
+        } }
+        maintain(checkpoint: false)
+        compactIfDue()
     }
 
     /// Stores the size of every entry of a cache scan; returns the cache scan id.
     @discardableResult
     public func record(caches report: CacheReport) throws -> Int64 {
-        let id = try locked {
+        let id = try logFailure("cache scan") { try locked {
             try database.transaction { () throws -> Int64 in
                 try database.run("INSERT INTO cache_scans (time) VALUES (?)", [.double(report.scannedAt.timeIntervalSince1970)])
                 let id = database.lastInsertRowID
@@ -323,8 +372,8 @@ public final class HistoryStore: @unchecked Sendable {
                 }
                 return id
             }
-        }
-        try prune()
+        } }
+        maintain(checkpoint: true)
         return id
     }
 
@@ -494,7 +543,70 @@ public final class HistoryStore: @unchecked Sendable {
             .sorted { $0.delta != $1.delta ? $0.delta > $1.delta : $0.name < $1.name }
     }
 
-    // MARK: Retention
+    // MARK: Retention and maintenance
+
+    /// Logs a failed write (a full disk ends up here as SQLITE_FULL; the transaction is rolled back) and rethrows.
+    private func logFailure<T>(_ what: StaticString, _ body: () throws -> T) rethrows -> T {
+        do {
+            return try body()
+        } catch {
+            DiskCareLog.history.error("Recording \(what) failed: \(String(describing: error), privacy: .public)")
+            throw error
+        }
+    }
+
+    /// After a write that succeeded: prune, and optionally checkpoint. Failures here (a full disk) never
+    /// turn a recorded scan into an error; they are retried after the next one.
+    private func maintain(checkpoint: Bool) {
+        do {
+            try prune()
+            if checkpoint { try self.checkpoint() }
+        } catch {
+            DiskCareLog.history.error("History maintenance failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Copies the WAL into the database and truncates it (a long-lived connection otherwise lets it grow past
+    /// the database itself). Cheap: runs after every scan.
+    public func checkpoint() throws {
+        try locked {
+            let busy = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }.first ?? 0
+            if busy != 0 { DiskCareLog.history.info("WAL checkpoint incomplete: a reader is active") }
+        }
+    }
+
+    /// Rewrites the file to give back pages pruning freed — but only rarely: at most once per
+    /// `vacuumInterval`, only when at least a quarter of the file (and 1 MB) is free, and only on AC power
+    /// outside Low Power Mode. Called from the periodic free-space sample, never from a scan the user started.
+    /// Returns whether it vacuumed.
+    @discardableResult
+    public func compactIfDue(now: Date = Date(), powerAllows: Bool = PowerState.allowsMaintenance) -> Bool {
+        guard powerAllows else { return false }
+        do {
+            return try locked {
+                if let last = try database.query("SELECT value FROM watch_state WHERE key = ?", [.text(Self.lastVacuumKey)], map: { $0.text(0) }).first
+                    .flatMap(Double.init), now.timeIntervalSince1970 - last < Self.vacuumInterval { return false }
+                let freePages = try database.query("PRAGMA freelist_count") { $0.int(0) }.first ?? 0
+                let pages = try database.query("PRAGMA page_count") { $0.int(0) }.first ?? 0
+                guard freePages >= Self.vacuumMinimumFreePages, freePages * 4 >= pages else { return false }
+                try database.execute("VACUUM")
+                _ = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }
+                try database.run("INSERT OR REPLACE INTO watch_state (key, value) VALUES (?, ?)",
+                                 [.text(Self.lastVacuumKey), .text(String(now.timeIntervalSince1970))])
+                DiskCareLog.history.info("History vacuumed: \(freePages) of \(pages) pages were free")
+                return true
+            }
+        } catch {
+            // A full disk ends here (VACUUM needs room for a copy): try again next time.
+            DiskCareLog.history.error("History compaction failed: \(String(describing: error), privacy: .public)")
+            return false
+        }
+    }
+
+    /// 1 MB at the default 4 KB page size: below that, a VACUUM is not worth rewriting the file.
+    static let vacuumMinimumFreePages: Int64 = 256
+    static let vacuumInterval: TimeInterval = 7 * 86_400
+    static let lastVacuumKey = "maintenance.last-vacuum"
 
     /// Deletes history older than `keepDays`. Beyond `fullResolutionDays` keeps only the last scan
     /// (and cache scan) of each local day, and the last free-space sample of each hour.

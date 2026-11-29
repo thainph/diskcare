@@ -8,6 +8,23 @@ struct DiskCareApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
     @State private var model = AppModel(settings: AppSettings())
 
+    init() {
+        // On case-insensitive APFS `Contents/MacOS/diskcare` is this binary, not the CLI (which lives in
+        // `Contents/Resources/diskcare`): answer CLI-style flags and exit instead of starting the menu bar app.
+        let arguments = CommandLine.arguments.dropFirst()
+        if arguments.contains("--version") {
+            print(DiskCareVersion.current)
+            exit(0)
+        }
+        // Anything else that is not one of the app's own flags or a system launch argument (`-NS…`, `-Apple…`,
+        // `-psn_…`) was meant for the CLI (`diskcare scan …`).
+        let systemPrefixes = ["-NS", "-Apple", "-psn"]
+        if let first = arguments.first, !["--show", "--snapshot", "--measure"].contains(first), !systemPrefixes.contains(where: first.hasPrefix) {
+            FileHandle.standardError.write(Data("This is the DiskCare app. The command-line tool is \(Bundle.main.bundlePath)/Contents/Resources/diskcare\n".utf8))
+            exit(64)
+        }
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuContent(model: model)
@@ -19,6 +36,7 @@ struct DiskCareApp: App {
 
         Window("DiskCare", id: MainWindow.windowID) {
             MainWindow(model: model)
+                .releasedWhenClosed(MainWindow.windowID)
         }
         // The aurora runs under the title bar; the traffic lights sit on the sidebar.
         .windowStyle(.hiddenTitleBar)
@@ -29,12 +47,14 @@ struct DiskCareApp: App {
 
         Window(L("Welcome to DiskCare", "Chào mừng đến với DiskCare"), id: WelcomeView.windowID) {
             WelcomeView(model: model)
+                .releasedWhenClosed(WelcomeView.windowID)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
 
         Window(L("DiskCare Settings", "Cài đặt DiskCare"), id: SettingsView.windowID) {
             SettingsView(settings: model.settings, onChange: { model.startSchedule() })
+                .releasedWhenClosed(SettingsView.windowID)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
@@ -64,23 +84,24 @@ private struct MenuBarLabel: View {
             .task {
                 model.startOnce()
                 if !model.settings.hasCompletedWelcome {
-                    openWindow(id: WelcomeView.windowID)
+                    openWindow.show(WelcomeView.windowID)
                     NSApp.activate()
                 }
-                await SnapshotDebug.run(model: model) { openWindow(id: MainWindow.windowID) }
+                MeasureDebug.start(model: model)
+                await SnapshotDebug.run(model: model) { openWindow.show(MainWindow.windowID) }
             }
             .onReceive(NotificationCenter.default.publisher(for: .showMainWindow)) { _ in
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
             .onReceive(NotificationCenter.default.publisher(for: .showOverview)) { _ in
                 model.selectedSection = .overview
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
             .onReceive(NotificationCenter.default.publisher(for: .showRest)) { _ in
                 model.selectedSection = .rest
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
     }
@@ -152,13 +173,15 @@ extension AppModel {
     func startOnce() {
         guard !didStart else { return }
         didStart = true
-        if settings.hasCompletedWelcome { requestNotificationPermission() }
+        // A measured copy runs under its own bundle id: no permission prompt for it.
+        if settings.hasCompletedWelcome && !MeasureDebug.isEnabled { requestNotificationPermission() }
         startSchedule()
         startSpaceMonitor()
         // Show the previous results instantly; refresh in the background only when they are stale.
         Task {
             await restoreSnapshot()
-            scanIfDue()
+            // Measurement starts scans itself so the idle state stays idle.
+            if !MeasureDebug.isEnabled { scanIfDue() }
         }
     }
 }

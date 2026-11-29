@@ -5,6 +5,11 @@ public struct SQLiteError: Error, CustomStringConvertible {
     public let code: Int32
     public let message: String
     public var description: String { "SQLite error \(code): \(message)" }
+
+    /// The file is damaged or not a database (primary result code, extended bits ignored).
+    public var isCorruption: Bool { code & 0xFF == SQLITE_CORRUPT || code & 0xFF == SQLITE_NOTADB }
+    /// The disk (or `max_page_count`) is full.
+    public var isFull: Bool { code & 0xFF == SQLITE_FULL }
 }
 
 /// Bindable SQL value.

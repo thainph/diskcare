@@ -115,7 +115,7 @@ public enum CacheCleaner {
         control: CleanupControl? = nil,
         progress: (@Sendable (CacheCleanOutcome) -> Void)? = nil
     ) -> CacheCleanResult {
-        let log = log ?? DeletionLog(path: home + "/Library/Application Support/DiskCare/deletions.jsonl")
+        let log = log ?? (SupportDirectory.isOverridden ? .standard : DeletionLog(path: home + "/Library/Application Support/DiskCare/deletions.jsonl"))
         let freeBefore = Cleaner.availableCapacity(at: home)
         let results = LockedArray<CacheCleanOutcome?>(repeating: nil, count: targets.count)
         DispatchQueue.concurrentPerform(iterations: targets.count) { index in
@@ -270,6 +270,6 @@ public enum CacheCleaner {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return }
-        process.waitUntilExit()
+        _ = Subprocess.collect(process, pipe: nil, timeout: 300)
     }
 }

@@ -110,36 +110,11 @@ public enum GitInspector {
                 try? writer.close()
             }
         }
-        // Read on this thread (a reader on a shared queue can starve when many scans block); a timer only
-        // terminates git, which closes the pipe and ends the read.
-        let state = RunState()
-        let watchdog = DispatchWorkItem {
-            state.timedOut = true
-            process.terminate()
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
-        let reader = output.fileHandleForReading
-        var data = Data()
-        while true {
-            let chunk = reader.availableData
-            if chunk.isEmpty { break }
-            data.append(chunk)
-            if data.count > maxOutputBytes {
-                state.tooLarge = true
-                process.terminate()
-                break
-            }
-        }
-        process.waitUntilExit()
-        watchdog.cancel()
-        guard process.terminationStatus == 0, !state.timedOut, !state.tooLarge else { return nil }
-        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Flags set by the watchdog timer and the reader.
-    private final class RunState: @unchecked Sendable {
-        var timedOut = false
-        var tooLarge = false
+        // Read on this thread (a reader on a shared queue can starve when many scans block), polling against the
+        // deadline: a git stuck on a hung filesystem, or a grandchild holding the pipe, cannot block the scan.
+        let result = Subprocess.collect(process, pipe: output, timeout: timeout, maxBytes: maxOutputBytes)
+        guard process.terminationStatus == 0, !result.timedOut, !result.tooLarge else { return nil }
+        return String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

@@ -26,9 +26,12 @@ public struct DeletionRecord: Sendable, Codable, Equatable {
 /// Append-only JSONL audit log of everything DiskCare deleted or tried to delete.
 public struct DeletionLog: Sendable {
     public let path: String
+    /// Past this size the log is rotated to `<name>.1.jsonl` (replacing the previous one).
+    public let rotationBytes: Int64
 
-    public init(path: String) {
+    public init(path: String, rotationBytes: Int64 = 4 << 20) {
         self.path = path
+        self.rotationBytes = rotationBytes
     }
 
     public static var defaultPath: String {
@@ -37,25 +40,86 @@ public struct DeletionLog: Sendable {
 
     public static var standard: DeletionLog { DeletionLog(path: defaultPath) }
 
-    /// Best effort: a failing log never blocks a cleanup. Each record is one `write(2)` to an
-    /// `O_APPEND` descriptor, so concurrent cleaners do not interleave lines.
+    /// The previous log, kept after a rotation.
+    public var rotatedPath: String {
+        ((path as NSString).deletingPathExtension) + ".1." + ((path as NSString).pathExtension.isEmpty ? "jsonl" : (path as NSString).pathExtension)
+    }
+
+    /// Sidecar file whose `flock` serializes appends across threads and processes (the app and the CLI):
+    /// the size check, the rotation and the write happen under it, so two writers never both rotate.
+    public var lockPath: String { path + ".lock" }
+
+    /// Best effort: a failing log (full disk) never blocks a cleanup for long. A line torn by a crash or a full
+    /// disk is closed with a newline first, so it cannot swallow the next record.
     public func append(_ record: DeletionRecord) {
+        Self.logOutcome(record)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = .sortedKeys
         guard var line = try? encoder.encode(record) else { return }
         line.append(0x0A)
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        let descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+        // Each call opens its own descriptor, so the flock also excludes other threads of this process.
+        let lock = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard lock >= 0 else {
+            DiskCareLog.storage.error("Deletion log lock unavailable: \(String(cString: strerror(errno)), privacy: .public)")
+            return
+        }
+        defer { close(lock) }  // closing releases the lock
+        while flock(lock, LOCK_EX) != 0 {
+            guard errno == EINTR else { return }
+        }
+        // Opened under the lock: another process may just have rotated the file.
+        var descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { return }
         defer { close(descriptor) }
-        _ = line.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+        var info = stat()
+        if fstat(descriptor, &info) == 0, info.st_size >= rotationBytes {
+            close(descriptor)
+            rename(path, rotatedPath)
+            descriptor = open(path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0o600)
+            guard descriptor >= 0 else { return }
+            info.st_size = 0
+        }
+        var last: UInt8 = 0x0A
+        if info.st_size > 0, pread(descriptor, &last, 1, info.st_size - 1) == 1, last != 0x0A {
+            line.insert(0x0A, at: line.startIndex)
+        }
+        do {
+            try DurableFile.writeAll(line, to: descriptor)
+        } catch {
+            DiskCareLog.storage.error("Deletion log write failed: \(String(describing: error), privacy: .public)")
+        }
     }
 
+    /// Records of the rotated log, then the current one, oldest first. Torn or unreadable lines are skipped.
     public func records() -> [DeletionRecord] {
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        return text.split(separator: "\n").compactMap { try? decoder.decode(DeletionRecord.self, from: Data($0.utf8)) }
+        return [rotatedPath, path].flatMap { file -> [DeletionRecord] in
+            guard let text = try? String(contentsOfFile: file, encoding: .utf8) else { return [] }
+            return text.split(separator: "\n").compactMap { try? decoder.decode(DeletionRecord.self, from: Data($0.utf8)) }
+        }
+    }
+
+    /// Deletions whose start was logged but whose outcome never was: DiskCare was killed or crashed mid-delete.
+    /// A directory renamed aside before that is found again by the next scan (`ArtifactKind.cleanupLeftover`).
+    public func unfinished() -> [DeletionRecord] {
+        var open: [String: DeletionRecord] = [:]
+        for record in records() {
+            if record.result == "started" { open[record.path] = record } else { open[record.path] = nil }
+        }
+        return open.values.sorted { $0.time < $1.time }
+    }
+
+    private static func logOutcome(_ record: DeletionRecord) {
+        switch record.result {
+        case "started":
+            break
+        case "ok":
+            DiskCareLog.cleanup.info("Removed \(record.path, privacy: .private) (\(record.bytes) bytes, \(record.mode, privacy: .public), \(record.source, privacy: .public))")
+        default:
+            DiskCareLog.cleanup.error("Failed to remove \(record.path, privacy: .private) (\(record.mode, privacy: .public)): \(record.result, privacy: .private)")
+        }
     }
 }

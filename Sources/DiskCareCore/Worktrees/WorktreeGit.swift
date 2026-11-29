@@ -317,7 +317,11 @@ public enum WorktreeGit {
     }
 
     /// Runs a git command that changes the repository; returns git's error text on failure, nil on success.
-    private static func runReportingError(_ directory: String, _ arguments: [String]) -> String? {
+    /// Never stopped on a timeout (an interrupted `git worktree remove` leaves a half-deleted checkout): it runs
+    /// to completion, and only a run longer than `slowAfter` is logged. If DiskCare itself dies meanwhile, the
+    /// next scan re-lists the worktrees: a fully removed one shows as a prunable entry (`prunableEntries`), a
+    /// partly removed one without its `.git` file is refused by `removalProblem` and nothing more is deleted.
+    static func runReportingError(_ directory: String, _ arguments: [String], slowAfter: TimeInterval = 300) -> String? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
         process.arguments = ["-C", directory] + arguments
@@ -331,9 +335,8 @@ public enum WorktreeGit {
         } catch {
             return "\(error)"
         }
-        let message = errors.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus != 0 else { return nil }
+        let message = Subprocess.waitToCompletion(process, pipe: errors, slowAfter: slowAfter)
+        guard process.terminationReason != .exit || process.terminationStatus != 0 else { return nil }
         let text = String(decoding: message, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? "git exited with status \(process.terminationStatus)" : text
     }
@@ -357,8 +360,7 @@ public final class SquashMergeCache: @unchecked Sendable {
 
     public init(path: String? = SquashMergeCache.defaultPath) {
         self.path = path
-        let stored = path.flatMap { FileManager.default.contents(atPath: $0) }
-            .flatMap { try? JSONDecoder().decode([[String]].self, from: $0) } ?? []
+        let stored = path.flatMap { DurableFile.loadJSON([[String]].self, from: $0) } ?? []
         order = stored.compactMap { $0.count == 2 ? $0[0] : nil }
         verdicts = Dictionary(stored.compactMap { $0.count == 2 ? ($0[0], $0[1] == "1") : nil }, uniquingKeysWith: { $1 })
     }
@@ -386,8 +388,7 @@ public final class SquashMergeCache: @unchecked Sendable {
             changed = false
             return order.compactMap { key in verdicts[key].map { [key, $0 ? "1" : "0"] } }
         }
-        guard let path, let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        guard let path, let snapshot else { return }
+        try? DurableFile.writeJSON(snapshot, to: path)
     }
 }

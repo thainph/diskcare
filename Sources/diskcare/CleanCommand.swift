@@ -52,6 +52,10 @@ struct Clean: ParsableCommand {
     @Flag(name: .long, help: "Print the plan (and outcomes) as JSON.")
     var json = false
 
+    func validate() throws {
+        if apply { try refuseInMeasurementRun() }
+    }
+
     func run() throws {
         let kinds = try kind.isEmpty ? nil : Set(kind.map { name in
             guard let kind = ArtifactKind(rawValue: name), kind.isRegenerable else {

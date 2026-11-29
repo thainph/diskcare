@@ -35,6 +35,7 @@ struct DoctorCommand: ParsableCommand {
 
     func run() throws {
         if let fix {
+            try refuseInMeasurementRun()
             try applyFix(fix)
             return
         }
