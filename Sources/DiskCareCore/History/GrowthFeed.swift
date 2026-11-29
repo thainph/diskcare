@@ -156,6 +156,20 @@ public struct GrowthFeed: Sendable, Codable, Equatable {
     /// equals `freeSpaceDrop` unless the items explain more than the drop.
     public var shrunkBytes: Int64 { grownBytes - categoryDeltas.values.reduce(0, +) }
 
+    /// Free space at the items' baseline is known (a sample or scan close to the baseline), so
+    /// `freeSpaceDrop` covers the same window as the items. False: the drop cannot be reconciled.
+    /// Set by `GrowthFeedBuilder`; defaults to true for feeds built by hand.
+    public var freeSpaceCoversBaseline: Bool = true
+
+    /// `freeSpaceDrop − (grownBytes − shrunkBytes + unexplainedBytes)`: negative when the items explain
+    /// more than the free space lost (double counting or a baseline mismatch). Zero when it adds up.
+    public var reconciliationGap: Int64 { freeSpaceDrop - (grownBytes - shrunkBytes + unexplainedBytes) }
+
+    /// The sums add up within a tolerance (max 500 MB or 2 % of the drop) over a common window.
+    public var isReconciled: Bool {
+        freeSpaceCoversBaseline && abs(reconciliationGap) <= max(500_000_000, abs(freeSpaceDrop) / 50)
+    }
+
     public static func empty(days: Int, since: Date) -> GrowthFeed {
         GrowthFeed(days: days, since: since, freeSpaceDrop: 0, items: [], categoryDeltas: [:], unexplainedBytes: 0)
     }
