@@ -10,6 +10,9 @@ struct ListGroupCard<Rows: View>: View {
     let style: ChipStyle
     let note: String
     var selectAll: (() -> Void)?
+    /// With `selectAll`: unticks the group; the link reads "Deselect the group" while all of it is ticked.
+    var deselectAll: (() -> Void)?
+    var isAllSelected: @MainActor () -> Bool = { false }
     @ViewBuilder var rows: () -> Rows
 
     var body: some View {
@@ -19,8 +22,11 @@ struct ListGroupCard<Rows: View>: View {
                 Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
                 if let selectAll {
-                    Button(L("Select the group", "Chọn cả nhóm"), action: selectAll)
-                        .buttonStyle(.plain).font(Theme.font(11, .medium)).foregroundStyle(Theme.primary)
+                    let all = deselectAll != nil && isAllSelected()
+                    Button(all ? L("Deselect the group", "Bỏ chọn nhóm") : L("Select the group", "Chọn cả nhóm")) {
+                        if all { deselectAll?() } else { selectAll() }
+                    }
+                    .buttonStyle(.plain).font(Theme.font(11, .medium)).foregroundStyle(Theme.primary)
                 }
             }
             .padding(.top, 12).padding(.bottom, 8)
@@ -31,19 +37,22 @@ struct ListGroupCard<Rows: View>: View {
     }
 }
 
-/// Checkbox (when it can be cleaned), name, detail, size and one action.
+/// Checkbox, name, short description and size. A selectable row has no buttons: a click anywhere on it
+/// toggles it, and cleaning goes through the selection bar and its review. Report-only rows (no checkbox)
+/// may keep one harmless action such as "Show in Finder".
 struct ListItemRow: View {
     var isSelected: Binding<Bool>?
     let name: String
     let detail: String
     let bytes: Int64?
-    let actionTitle: String
+    /// Report-only rows: one non-destructive action.
+    var actionTitle: String?
     /// Read here, not by the page (`isCleaning` flips at the start and end of every cleanup).
     var isDisabled: @MainActor () -> Bool = { false }
-    /// Part of the running cleanup: shown instead of the action. Read here, not by the page, so a progress
+    /// Part of the running cleanup: shown next to the size. Read here, not by the page, so a progress
     /// update re-renders the rows only (and not at all on a hidden page).
     var cleanupState: @MainActor () -> RowCleanupState? = { nil }
-    let action: () -> Void
+    var action: (() -> Void)?
     @Environment(\.isPageVisible) private var isVisible
 
     var body: some View {
@@ -57,16 +66,17 @@ struct ListItemRow: View {
                         .toggleStyle(.checkbox)
                         .labelsHidden()
                         .accessibilityLabel(name)
+                        .disabled(isDisabled)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
-                    Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(2).truncationMode(.middle)
+                    Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
                 }
+                .help(detail)
                 Spacer(minLength: 8)
+                if let cleanupState { RowCleanupBadge(state: cleanupState) }
                 Text(bytes.map(ByteFormat.string) ?? "—").font(Theme.mono(12, .semibold)).frame(minWidth: 76, alignment: .trailing)
-                if let cleanupState {
-                    RowCleanupBadge(state: cleanupState)
-                } else {
+                if isSelected == nil, let actionTitle, let action {
                     Button(actionTitle, action: action)
                         .controlSize(.small)
                         .secondaryActionStyle()
@@ -74,7 +84,29 @@ struct ListItemRow: View {
                 }
             }
             .padding(.vertical, 9)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard let isSelected, !isDisabled else { return }
+                isSelected.wrappedValue.toggle()
+            }
         }
+    }
+}
+
+/// "Select all" / "Deselect all" at the top of a page with checkboxes.
+struct SelectAllButton: View {
+    let isAll: Bool
+    let select: () -> Void
+    let deselect: () -> Void
+
+    var body: some View {
+        Button {
+            if isAll { deselect() } else { select() }
+        } label: {
+            Label(isAll ? L("Deselect all", "Bỏ chọn tất cả") : L("Select all", "Chọn tất cả"), systemImage: isAll ? "square" : "checkmark.square")
+        }
+        .secondaryActionStyle()
+        .fixedSize()
     }
 }
 
@@ -101,6 +133,8 @@ struct CachesPage: View {
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
             if let report {
+                CachesSelectAll(caches: caches, ids: [SafetyTier.safe, .rebuild].flatMap { tier in entries(tier, report).flatMap { ids($0, tier: tier) } })
+                    .disabled(model.isCleaning)
                 group(.safe, report: report, caches: caches)
                 group(.rebuild, report: report, caches: caches)
                 let reportOnly = entries(.reportOnly, report).filter { $0.id != AppModel.appDataEntryID }
@@ -108,7 +142,7 @@ struct CachesPage: View {
                     ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
                         ForEach(reportOnly) { entry in
                             ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
-                                        actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(entry.paths.first ?? "") }
+                                        actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(entry.paths.first ?? "") })
                         }
                     }
                 }
@@ -144,15 +178,15 @@ struct CachesPage: View {
             ListGroupCard(
                 tier: tier == .safe ? L("Safe", "An toàn") : L("Re-download", "Cần tải lại"), style: tier == .safe ? .ok : .info,
                 note: tier == .safe ? L("re-created when needed", "tự tạo lại khi cần") : L("downloaded again the next time it is used", "tải lại ở lần dùng sau"),
-                selectAll: { caches.selection.formUnion(rows.flatMap { ids($0, tier: tier) }) }
+                selectAll: { caches.selection.formUnion(rows.flatMap { ids($0, tier: tier) }) },
+                deselectAll: { caches.selection.subtract(rows.flatMap { ids($0, tier: tier) }) },
+                isAllSelected: { rows.flatMap { ids($0, tier: tier) }.allSatisfy(caches.selection.contains) }
             ) {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
                     ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
-                                cleanupState: { model.cleanupState(cacheIDs: ids) }) {
-                        model.reviewCaches(ids)
-                    }
+                                bytes: size(entry, tier: tier), isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(cacheIDs: ids) })
                 }
             }
         }
@@ -167,6 +201,19 @@ struct CachesPage: View {
         case .native: return entry.command ?? L("its own cleanup command", "lệnh dọn của công cụ")
         case .deleteContents: return entry.paths.first?.abbreviatingHome ?? ""
         case .reportOnly: return entry.note ?? ""
+        }
+    }
+}
+
+/// Its own view: reading the selection here keeps the Caches page body out of every tick.
+private struct CachesSelectAll: View {
+    let caches: CachesModel
+    let ids: [String]
+
+    var body: some View {
+        if !ids.isEmpty {
+            SelectAllButton(isAll: ids.allSatisfy(caches.selection.contains),
+                            select: { caches.selection.formUnion(ids) }, deselect: { caches.selection.subtract(ids) })
         }
     }
 }
@@ -188,6 +235,8 @@ struct DockerPage: View {
                     ForEach(model.pageHints(.docker), id: \.checkID) { hint in
                         PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
                     }
+                    DockerSelectAll(model: model, all: Self.everything(report))
+                        .disabled(model.isCleaning)
                     groups(report)
                 } else {
                     Card {
@@ -206,10 +255,20 @@ struct DockerPage: View {
         }
     }
 
+    /// What "Select all" ticks: every part the page offers except named volumes, whose data is deleted
+    /// for good. Those are only ever ticked one by one (or with their group's link).
+    static func everything(_ report: DockerReport) -> DockerCleanupSelection {
+        let anonymous = report.unusedVolumeGroups.filter(\.isAnonymous).reduce(Int64(0)) { $0 + $1.bytes }
+        return DockerCleanupSelection(
+            images: report.imagesBytes > 0, buildCache: report.buildCacheBytes > 0, containers: report.imagesBytes > 0,
+            anonymousVolumes: anonymous > 0
+        )
+    }
+
     private func intro(_ report: DockerReport) -> String {
         let engine = (report.socketPath ?? "").lowercased().contains("orbstack") ? "OrbStack" : "Docker"
-        return L("Read from \(engine). Named volumes are backed up to ~/DiskCareBackups before deletion.",
-                 "Đọc từ \(engine). Volume có tên được sao lưu vào ~/DiskCareBackups trước khi xoá.")
+        return L("Read from \(engine). Named volumes are deleted for good, without a backup: tick them one by one.",
+                 "Đọc từ \(engine). Volume có tên bị xoá vĩnh viễn, không sao lưu: hãy chọn từng cái.")
     }
 
     @ViewBuilder
@@ -219,12 +278,11 @@ struct DockerPage: View {
         let named = report.unusedVolumeGroups.filter { !$0.isAnonymous }.flatMap(\.volumes)
         if report.buildCacheBytes > 0 {
             ListGroupCard(tier: L("Safe", "An toàn"), style: .ok, note: L("re-created on the next build", "tạo lại khi build"),
-                          selectAll: { model.dockerBuildCacheSelected = true }) {
+                          selectAll: { model.dockerBuildCacheSelected = true }, deselectAll: { model.dockerBuildCacheSelected = false },
+                          isAllSelected: { model.dockerBuildCacheSelected }) {
                 ListItemRow(isSelected: $model.dockerBuildCacheSelected, name: L("Build cache", "Build cache"),
-                            detail: "docker builder prune", bytes: report.buildCacheBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
-                            cleanupState: { model.cleanupState(dockerPrefix: "pruneBuildCache:") }) {
-                    model.reviewDocker(DockerCleanupSelection(buildCache: true))
-                }
+                            detail: "docker builder prune", bytes: report.buildCacheBytes, isDisabled: { model.isCleaning },
+                            cleanupState: { model.cleanupState(dockerPrefix: "pruneBuildCache:") })
             }
         }
         if report.imagesBytes > 0 || anonymousBytes > 0 {
@@ -232,41 +290,59 @@ struct DockerPage: View {
                           selectAll: {
                               if report.imagesBytes > 0 { model.dockerImagesSelected = true }
                               if anonymousBytes > 0 { model.dockerAnonymousVolumesSelected = true }
+                          },
+                          deselectAll: {
+                              model.dockerImagesSelected = false
+                              model.dockerAnonymousVolumesSelected = false
+                          },
+                          isAllSelected: {
+                              (report.imagesBytes == 0 || model.dockerImagesSelected) && (anonymousBytes == 0 || model.dockerAnonymousVolumesSelected)
                           }) {
                 if report.imagesBytes > 0 {
                     ListItemRow(isSelected: $model.dockerImagesSelected, name: report.imagesTitle,
                                 detail: AppModel.shortList(report.unusedImages.map { $0.tags.first ?? $0.shortID }, limit: 4),
-                                bytes: report.imagesBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning },
-                                cleanupState: { model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:") }) {
-                        model.reviewDocker(DockerCleanupSelection(images: true, containers: true))
-                    }
+                                bytes: report.imagesBytes, isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeImage:") ?? model.cleanupState(dockerPrefix: "removeContainer:") })
                 }
                 if anonymousBytes > 0 {
                     ListItemRow(isSelected: $model.dockerAnonymousVolumesSelected,
                                 name: L("\(anonymous.flatMap(\.volumes).count) anonymous volumes", "\(anonymous.flatMap(\.volumes).count) volume ẩn danh"),
                                 detail: L("scratch data of removed containers", "dữ liệu tạm của container đã xoá"),
-                                bytes: anonymousBytes, actionTitle: L("Clean", "Dọn"), isDisabled: { model.isCleaning }) {
-                        model.reviewDocker(DockerCleanupSelection(anonymousVolumes: true))
-                    }
+                                bytes: anonymousBytes, isDisabled: { model.isCleaning })
                 }
             }
         }
         if !named.isEmpty {
             ListGroupCard(tier: L("Named volumes", "Volume có tên"), style: .stale,
-                          note: L("backed up to ~/DiskCareBackups, then deleted · can be restored", "sao lưu rồi xoá · khôi phục được"),
-                          selectAll: { for volume in named { model[dockerVolume: volume.name] = true } }) {
+                          note: L("deleted for good · no backup", "xoá vĩnh viễn · không sao lưu"),
+                          selectAll: { for volume in named { model[dockerVolume: volume.name] = true } },
+                          deselectAll: { for volume in named { model[dockerVolume: volume.name] = false } },
+                          isAllSelected: { named.allSatisfy { model[dockerVolume: $0.name] } }) {
                 ForEach(named, id: \.name) { volume in
-                    ListItemRow(isSelected: $model[dockerVolume: volume.name], name: L("Volume \(volume.name)", "Volume \(volume.name)"),
-                                detail: L("no container uses it · may hold a database", "không container nào dùng · có thể chứa database"),
-                                bytes: volume.bytes, actionTitle: L("Back up & delete", "Sao lưu & xoá"), isDisabled: { model.isCleaning },
-                                cleanupState: { model.cleanupState(dockerPrefix: "removeVolume:" + volume.name) }) {
-                        model.reviewDocker(DockerCleanupSelection(volumes: [volume.name]))
-                    }
+                    ListItemRow(isSelected: $model[dockerVolume: volume.name], name: volume.name,
+                                detail: L("unused · may hold a database", "không dùng · có thể chứa database"),
+                                bytes: volume.bytes, isDisabled: { model.isCleaning },
+                                cleanupState: { model.cleanupState(dockerPrefix: "removeVolume:" + volume.name) })
                 }
             }
         }
         if report.buildCacheBytes == 0 && report.imagesBytes == 0 && anonymousBytes == 0 && named.isEmpty {
             Card { Label(L("Nothing unused in Docker right now.", "Hiện không có gì thừa trong Docker."), systemImage: "checkmark.seal").foregroundStyle(Theme.mutedForeground) }
+        }
+    }
+}
+
+/// Its own view: reading the selection here keeps the Docker page body out of every tick.
+private struct DockerSelectAll: View {
+    let model: AppModel
+    let all: DockerCleanupSelection
+
+    var body: some View {
+        let current = model.dockerSelection
+        let isAll = (!all.buildCache || current.buildCache) && (!all.images || current.images) && (!all.containers || current.containers)
+            && (!all.anonymousVolumes || current.anonymousVolumes) && Set(all.volumes).isSubset(of: current.volumes)
+        if all.buildCache || all.images || all.anonymousVolumes || !all.volumes.isEmpty {
+            SelectAllButton(isAll: isAll, select: { model.dockerSelection = all }, deselect: { model.dockerSelection = DockerCleanupSelection() })
         }
     }
 }
@@ -302,7 +378,7 @@ struct RestPage: View {
                 ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
                     ForEach(apps, id: \.id) { item in
                         ListItemRow(name: item.name, detail: item.reason ?? item.path.abbreviatingHome, bytes: item.bytes,
-                                    actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(item.path) }
+                                    actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(item.path) })
                     }
                 }
             }
@@ -310,16 +386,16 @@ struct RestPage: View {
                 ForEach(explanation?.unexplained ?? [], id: \.path) { folder in
                     ListItemRow(name: folder.path.abbreviatingHome + (folder.isRemainder ? L(" (other files)", " (các file khác)") : ""),
                                 detail: folder.containsProjects ? L("contains git repositories", "có kho git bên trong") : L("not a project or a known cache", "không phải dự án hay cache đã biết"),
-                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(folder.path) }
+                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(folder.path) })
                 }
                 ForEach((explanation?.outsideHome ?? []).filter { $0.bytes > 0 }, id: \.name) { source in
                     ListItemRow(name: source.name, detail: L("apps and tools outside your home folder", "ứng dụng và công cụ ngoài thư mục nhà"),
-                                bytes: source.bytes, actionTitle: L("Show in Finder", "Mở Finder")) { revealInFinder(source.name) }
+                                bytes: source.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(source.name) })
                 }
                 ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
                             detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
                             bytes: systemBytes, actionTitle: L("Explain", "Giải thích"),
-                            isDisabled: { model.explain.isRunning }) { model.explainTheRest() }
+                            isDisabled: { model.explain.isRunning }, action: { model.explainTheRest() })
             }
         }
     }

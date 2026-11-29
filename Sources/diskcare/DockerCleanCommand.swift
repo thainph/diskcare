@@ -17,14 +17,13 @@ struct DockerCleanCommand: ParsableCommand {
         commandName: "clean",
         abstract: "Remove unused Docker images, build cache, stopped containers and volumes (dry run unless --apply).",
         discussion: """
-        Named volumes are exported to ~/DiskCareBackups/docker-volumes/<name>-<date>.tar.gz before deletion
-        and are kept if the backup fails. Anonymous volumes are scratch space and are not backed up.
+        Volumes are deleted directly, without a backup: the data in a named volume is gone for good.
+        Volumes used by any container (even a stopped one) are refused by Docker and kept.
 
         Examples:
           diskcare docker clean --images --build-cache            # preview
           diskcare docker clean --images --build-cache --containers --apply
-          diskcare docker clean --project shop --apply             # back up, then delete shop's unused volumes
-          diskcare docker restore ~/DiskCareBackups/docker-volumes/shop_pgdata-20260101-120000.tar.gz
+          diskcare docker clean --project shop --apply             # delete shop's unused volumes (permanent)
         """
     )
 
@@ -48,12 +47,6 @@ struct DockerCleanCommand: ParsableCommand {
     @Flag(name: .long, help: "Remove unused anonymous volumes.")
     var anonymousVolumes = false
 
-    @Flag(name: .long, help: "Delete named volumes without backing them up first (data is lost for good).")
-    var noBackup = false
-
-    @Option(name: .long, help: "Backup directory for named volumes.")
-    var backupDir: String?
-
     @Flag(name: .long, help: "Actually clean. Without it, only the plan is printed.")
     var apply = false
 
@@ -66,12 +59,8 @@ struct DockerCleanCommand: ParsableCommand {
     var selection: DockerCleanupSelection {
         DockerCleanupSelection(
             images: images, buildCache: buildCache, containers: containers, volumes: volume,
-            projects: project, anonymousVolumes: anonymousVolumes, skipBackup: noBackup
+            projects: project, anonymousVolumes: anonymousVolumes
         )
-    }
-
-    var backupDirectory: URL {
-        backupDir.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) } ?? DockerVolumeBackup.defaultDirectory
     }
 
     func validate() throws {
@@ -103,13 +92,12 @@ struct DockerCleanCommand: ParsableCommand {
             return
         }
 
-        let cleaner = DockerCleaner(socketPath: socket, backupDirectory: backupDirectory)
+        let cleaner = DockerCleaner(socketPath: socket)
         let quiet = json
         let outcomes = cleaner.execute(plan) { outcome in
             guard !quiet else { return }
             let status = outcome.succeeded ? "ok" : "FAILED"
             var line = "  \(status): \(Self.verb(outcome.item.action)) \(outcome.item.label)"
-            if let path = outcome.backupPath { line += " (backup: \(path.abbreviatingHome))" }
             if let error = outcome.error { line += " – \(error)" }
             print(line)
         }
@@ -134,24 +122,21 @@ struct DockerCleanCommand: ParsableCommand {
         }
         print("Docker cleanup plan: \(plan.items.count) items, ~\(ByteFormat.string(plan.estimatedBytes))")
         table(
-            headers: ["SIZE", "ACTION", "BACKUP", "PROJECT", "TARGET"],
+            headers: ["SIZE", "ACTION", "PROJECT", "TARGET"],
             rows: plan.items.map {
                 [
                     $0.estimatedBytes.map(ByteFormat.string) ?? "?",
                     Self.verb($0.action),
-                    $0.action != .removeVolume ? "-" : ($0.backup ? "yes" : ($0.isAnonymousVolume ? "anon" : "NO")),
                     $0.composeProject ?? "-",
                     $0.label,
                 ]
             },
             rightAligned: [0]
         )
-        if plan.items.contains(where: \.backup) {
-            print("Named volumes are archived to \(backupDirectory.path.abbreviatingHome)/ first and kept if the backup fails.")
-        }
-        let unprotected = plan.items.filter { $0.action == .removeVolume && !$0.backup && !$0.isAnonymousVolume }
-        if !unprotected.isEmpty {
-            print("WARNING: \(unprotected.count) named volume(s) will be deleted WITHOUT backup (--no-backup).")
+        let named = plan.items.filter { $0.action == .removeVolume && !$0.isAnonymousVolume }
+        for item in named {
+            let size = item.estimatedBytes.map { " (\(ByteFormat.string($0)))" } ?? ""
+            print("WARNING: permanently deletes the data in volume \(item.label)\(size). There is no backup and no undo.")
         }
     }
 
@@ -174,7 +159,14 @@ struct DockerCleanCommand: ParsableCommand {
 struct DockerRestoreCommand: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "restore",
-        abstract: "Restore a volume archive written by `diskcare docker clean`."
+        abstract: "Restore an old volume archive from ~/DiskCareBackups.",
+        discussion: """
+        Only for archives that older DiskCare versions wrote to ~/DiskCareBackups/docker-volumes/ before deleting
+        a named volume. Current versions delete volumes directly and no longer write backups.
+
+        Example:
+          diskcare docker restore ~/DiskCareBackups/docker-volumes/shop_pgdata-20260101-120000.tar.gz
+        """
     )
 
     @OptionGroup var docker: DockerArguments

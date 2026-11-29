@@ -91,6 +91,9 @@ private struct QuickSelectBar: View {
     var body: some View {
         let idleBuilds = projects.idleBuildPaths
         HStack(spacing: 10) {
+            if !projects.allSelectable.isEmpty || !projects.visibleBuilds.isEmpty {
+                ProjectsSelectAll(model: model)
+            }
             if !projects.allSelectable.isEmpty {
                 Menu {
                     Button(L("All merged worktrees (\(projects.mergedSelectable.count))", "Tất cả worktree đã merge (\(projects.mergedSelectable.count))")) {
@@ -139,6 +142,16 @@ private struct QuickSelectBar: View {
     }
 }
 
+/// "Select all" (every worktree that may be picked and every build folder) / "Deselect all". Its own view so
+/// only it follows the selection.
+private struct ProjectsSelectAll: View {
+    let model: AppModel
+
+    var body: some View {
+        SelectAllButton(isAll: model.allProjectsSelected, select: { model.selectAllWorktreesOnPage() }, deselect: { model.clearSelection(.projects) })
+    }
+}
+
 /// Space between two cards of the flattened list.
 private struct CardGap: View {
     var body: some View { Color.clear.frame(height: 12) }
@@ -168,10 +181,12 @@ private struct RepositoryHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeaderRow(
-                model: model, key: card.id, isExpanded: isExpanded, name: card.group.name, chips: card.chips, detail: card.detail,
-                total: card.group.totalBytes, growth: model.growth(of: card.group), abnormal: model.isGrowingAbnormally(card.group),
+                model: model, key: card.id, isExpanded: isExpanded, name: card.group.name, chips: card.chips, detail: "",
+                total: card.group.totalBytes,
+                growth: model.isGrowingAbnormally(card.group) ? model.growth(of: card.group) : nil, abnormal: true,
                 selectTitle: nil, leading: { RepositoryCheckbox(model: model, card: card) }
             ) {}
+            .help(card.detail)
             RepositorySelectionBar(model: model, card: card)
             if let duplication = card.duplication {
                 DuplicationHint(model: model, finding: duplication)
@@ -233,8 +248,10 @@ private struct CardHeaderRow<Leading: View>: View {
             .accessibilityLabel(isExpanded ? L("Hide", "Ẩn") : L("Show", "Hiện"))
             Text(name).font(Theme.font(14, .semibold)).lineLimit(1)
             ForEach(chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
-            Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
-                .layoutPriority(-1)
+            if !detail.isEmpty {
+                Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
+                    .layoutPriority(-1)
+            }
             Spacer(minLength: 8)
             if let growth, growth != 0 {
                 Text(L("\(growth > 0 ? "▲" : "▼") \(ByteFormat.string(abs(growth))) / \(model.growth.days) days",
@@ -335,63 +352,37 @@ private struct RepositoryCheckbox: View {
     }
 }
 
-/// Filter chips ("Merged (40)", one click picks exactly that group, again to untick) and the repository's
-/// one-click actions ("Clean builds of the whole repo", "Remove N merged worktrees").
+/// Filter chips ("Merged (40)"): one click picks exactly that group, again to untick. The repository has no
+/// one-click actions: cleaning goes through the selection bar.
 private struct RepositorySelectionBar: View {
     let model: AppModel
     let card: RepositoryCardData
 
     var body: some View {
-        if !card.filterChips.isEmpty || card.allBuildBytes > 0 || !card.mergedRemovals.isEmpty {
+        if !card.filterChips.isEmpty {
             let selection = model.worktreeSelection
             let picked = Set(card.selection.selectable.filter(selection.contains))
-            // One line when it fits, else the actions under the chips: never wider than the card.
+            // Wraps onto a second line rather than growing wider than the card.
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    chips(picked)
-                    Spacer(minLength: 8)
-                    actions
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) { chips(picked) }
-                    HStack(spacing: 6) { actions }
+                HStack(spacing: 6) { chips(picked) }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) { chips(picked, range: 0..<min(3, card.filterChips.count)) }
+                    HStack(spacing: 6) { chips(picked, range: min(3, card.filterChips.count)..<card.filterChips.count) }
                 }
             }
             .disabled(model.isCleaning)
             .padding(.leading, 41).padding(.trailing, 16).padding(.bottom, 12)
         }
     }
-}
 
-extension RepositorySelectionBar {
     @ViewBuilder
-    func chips(_ picked: Set<String>) -> some View {
-        ForEach(card.filterChips) { chip in
+    private func chips(_ picked: Set<String>, range: Range<Int>? = nil) -> some View {
+        ForEach(Array(card.filterChips[range ?? 0..<card.filterChips.count])) { chip in
             let selected = chip.paths.count(where: picked.contains)
             FilterChip(title: chip.title, total: chip.paths.count, selected: selected,
                        isExact: selected == chip.paths.count && picked.count == selected) {
                 model.selectExactly(chip.paths, in: card)
             }
-        }
-    }
-
-    @ViewBuilder
-    var actions: some View {
-        if card.allBuildBytes > 0 {
-            Button(L("Clean builds of the repo (\(ByteFormat.string(card.allBuildBytes)))", "Dọn build cả repo (\(ByteFormat.string(card.allBuildBytes)))")) {
-                model.reviewProjectBuilds(card.allBuilds)
-            }
-            .controlSize(.small)
-            .secondaryActionStyle()
-            .fixedSize()
-        }
-        if !card.mergedRemovals.isEmpty {
-            Button(L("Remove \(card.mergedRemovals.count) merged worktrees", "Xoá \(card.mergedRemovals.count) worktree đã merge")) {
-                model.reviewWorktreeRemovals(card.mergedRemovals)
-            }
-            .controlSize(.small)
-            .buttonStyle(ThemeButtonStyle(kind: .destructive))
-            .fixedSize()
         }
     }
 }
@@ -516,9 +507,8 @@ extension RepositoryCardData {
 
 // MARK: Rows
 
-/// Reads what changes often (selection, cleanup state, busy flags) and hands it to the row as values: a
-/// checkbox re-renders this container for each row on screen, but only the ticked row's content. Row
-/// actions stay enabled during a scan: the review they open cannot be confirmed until it ends.
+/// Reads what changes often (selection, cleanup state, busy flag) and hands it to the row as values: a
+/// checkbox re-renders this container for each row on screen, but only the ticked row's content.
 private struct WorktreeRowContainer: View {
     let model: AppModel
     @Environment(\.isPageVisible) private var isVisible
@@ -528,25 +518,29 @@ private struct WorktreeRowContainer: View {
     var body: some View {
         WorktreeRow(
             model: model, row: row, isSelected: model.worktreeSelection.contains(row.id),
-            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil, actionsDisabled: isVisible && model.isCleaning
+            cleanupState: isVisible ? model.cleanupState(under: row.cleanupPaths) : nil, isDisabled: isVisible && model.isCleaning
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
     }
 }
 
-/// One checkout: checkbox, name and chips, branch and activity, why it cannot be removed, sizes and actions.
+/// One checkout: checkbox, name, at most two status chips, "branch · active …" and one size. No buttons:
+/// a click anywhere on the row toggles it (the main worktree cannot be picked); the full path is in the tooltip.
 private struct WorktreeRow: View, Equatable {
     @Bindable var model: AppModel
     let row: WorktreeRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
-    let actionsDisabled: Bool
+    let isDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
-            && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
+            && lhs.cleanupState == rhs.cleanupState && lhs.isDisabled == rhs.isDisabled
     }
+
+    /// Being deleted, or deleted and about to leave the list, or any cleanup running.
+    private var canToggle: Bool { row.isSelectable && cleanupState == nil && !isDisabled }
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -554,8 +548,7 @@ private struct WorktreeRow: View, Equatable {
                 Toggle(isOn: $model[worktreeSelected: row.id]) { EmptyView() }
                     .toggleStyle(.checkbox)
                     .labelsHidden()
-                    // Being deleted, or deleted and about to leave the list.
-                    .disabled(cleanupState != nil)
+                    .disabled(!canToggle)
                     .accessibilityLabel(L("Select \(row.name)", "Chọn \(row.name)"))
             } else {
                 Color.clear.frame(width: 16, height: 16)
@@ -564,47 +557,23 @@ private struct WorktreeRow: View, Equatable {
                 HStack(spacing: 6) {
                     Text(row.name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(row.isMain ? Theme.mutedForeground : Theme.foreground)
-                    ForEach(row.chips, id: \.text) { Chip(text: $0.text, style: $0.style) }
+                    ForEach(row.chips, id: \.text) { Chip(text: $0.text, style: $0.style).fixedSize() }
                 }
-                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle).help(row.id)
-                if let blocker = row.blockerLine {
-                    Text(blocker).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
-                }
+                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(row.sizeText).font(Theme.mono(12))
-                Text(row.buildText).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).monospacedDigit()
-            }
-            .frame(minWidth: 84, alignment: .trailing)
-            // While it is being cleaned the row says so instead of offering actions.
-            if let cleanupState {
-                RowCleanupBadge(state: cleanupState)
-            } else {
-                HStack(spacing: 2) {
-                    IconAction(systemImage: "paintbrush", label: L("Clean build", "Dọn build")) { model.reviewProjectBuilds(row.artifacts) }
-                        .disabled(row.artifacts.isEmpty)
-                    removeButton
-                }
-                .disabled(actionsDisabled)
-            }
+            if let cleanupState { RowCleanupBadge(state: cleanupState) }
+            Text(row.sizeText).font(Theme.mono(12)).frame(minWidth: 72, alignment: .trailing)
         }
         .padding(.vertical, 9)
         .padding(.leading, 38).padding(.trailing, 16)
         .background(isSelected ? Theme.primarySoft : .clear)
-    }
-
-    @ViewBuilder
-    private var removeButton: some View {
-        if row.isPrunable {
-            IconAction(systemImage: "trash", label: L("Forget missing worktree", "Bỏ worktree đã mất"), tint: Theme.destructive,
-                       hint: row.removeHelp) { model.reviewPrunes(row.prunes) }
-                .disabled(row.prunes.isEmpty)
-        } else {
-            IconAction(systemImage: "trash", label: L("Remove worktree", "Xoá worktree"), tint: Theme.destructive,
-                       hint: row.removeHelp.isEmpty ? nil : row.removeHelp) { if let removal = row.removal { model.reviewWorktreeRemovals([removal]) } }
-                .disabled(row.removal == nil)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            // Through the key path, so shift-click still picks a range.
+            if canToggle { model[worktreeSelected: row.id] = !isSelected }
         }
+        .help(row.help)
     }
 }
 
@@ -618,51 +587,54 @@ private struct BuildFolderRowContainer: View {
     var body: some View {
         BuildFolderRow(
             model: model, row: row, isSelected: model.selectedPlanPaths.contains(row.id),
-            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil, actionsDisabled: isVisible && model.isCleaning
+            cleanupState: isVisible ? model.cleanupState(under: [row.id]) : nil, isDisabled: isVisible && model.isCleaning
         )
         .equatable()
         .cardPiece(top: false, bottom: isLast)
     }
 }
 
+/// Checkbox, name, stale chip, where it is and its size; a click anywhere toggles it.
 private struct BuildFolderRow: View, Equatable {
     @Bindable var model: AppModel
     let row: BuildRowData
     let isSelected: Bool
     let cleanupState: RowCleanupState?
-    let actionsDisabled: Bool
+    let isDisabled: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.isSelected == rhs.isSelected
-            && lhs.cleanupState == rhs.cleanupState && lhs.actionsDisabled == rhs.actionsDisabled
+            && lhs.cleanupState == rhs.cleanupState && lhs.isDisabled == rhs.isDisabled
     }
+
+    private var canToggle: Bool { cleanupState == nil && !isDisabled }
 
     var body: some View {
         HStack(spacing: 12) {
             Toggle(isOn: $model[planSelected: row.id]) { EmptyView() }
                 .toggleStyle(.checkbox)
                 .labelsHidden()
-                .disabled(cleanupState != nil)
+                .disabled(!canToggle)
                 .accessibilityLabel(row.name)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(row.name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
                     if let idle = row.idleChip { Chip(text: idle, style: .stale) }
                 }
-                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1)
+                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            Text(row.sizeText).font(Theme.mono(12))
-            if let cleanupState {
-                RowCleanupBadge(state: cleanupState)
-            } else {
-                IconAction(systemImage: "paintbrush", label: L("Clean", "Dọn")) { model.reviewProjectBuilds([row.build]) }
-                    .disabled(actionsDisabled)
-            }
+            if let cleanupState { RowCleanupBadge(state: cleanupState) }
+            Text(row.sizeText).font(Theme.mono(12)).frame(minWidth: 72, alignment: .trailing)
         }
         .padding(.vertical, 9)
         .padding(.leading, 38).padding(.trailing, 16)
         .background(isSelected ? Theme.primarySoft : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if canToggle { model[planSelected: row.id] = !isSelected }
+        }
+        .help(row.build.path.abbreviatingHome)
     }
 }
 

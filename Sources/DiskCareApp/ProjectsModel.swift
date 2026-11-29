@@ -53,6 +53,15 @@ extension AppModel {
     /// ⌘A on the Projects page: every worktree that may be picked.
     func selectAllWorktreesOnPage() {
         setWorktrees(projects.allSelectable, selected: true)
+        let builds = Set(visibleBuilds.map(\.path))
+        if !builds.isSubset(of: selectedPlanPaths) { selectedPlanPaths.formUnion(builds) }
+    }
+
+    /// Everything the Projects page offers is ticked (worktrees and build folders).
+    var allProjectsSelected: Bool {
+        !projects.allSelectable.isEmpty || !projects.visibleBuilds.isEmpty
+            ? projects.allSelectable.allSatisfy(worktreeSelection.contains) && projects.visibleBuilds.allSatisfy { selectedPlanPaths.contains($0.path) }
+            : false
     }
 
     /// "Select quickly" menu: exactly these worktrees across the page.
@@ -79,16 +88,12 @@ extension AppModel {
         selectedWorktrees.compactMap { worktreeCandidates.manual[$0.path]?.removal }
     }
 
-    /// Picked worktrees whose folder is gone: forgotten with `git worktree prune`, not removed (nor blocked).
-    var selectedMissingWorktrees: [WorktreeInfo] {
-        selectedWorktrees.filter(\.isPrunable)
-    }
-
-    /// `git worktree prune` of the repositories of the picked missing worktrees (one per repository).
-    var selectedPrunes: [CleanupCandidate] {
-        let missing = Set(selectedMissingWorktrees.map(\.path))
-        let repositories = Set(projects.repositories.filter { group in group.worktrees.contains { missing.contains($0.path) } }.map(\.mainPath))
-        return worktreeCandidates.prunes.filter { $0.mainRepositoryPath.map(repositories.contains) == true }
+    /// "Remove worktrees + builds" of these worktrees and build folders (`WorktreeRemovalPlan`).
+    func removalPlan(worktrees: [WorktreeInfo], builds: [CleanupCandidate]) -> WorktreeRemovalPlan {
+        let mainBuilds = Dictionary(projects.repositoryCards.compactMap { card in card.mainRow.map { ($0.id, $0.artifacts) } },
+                                    uniquingKeysWith: { first, _ in first })
+        return WorktreeRemovalPlan(worktrees: worktrees, repositories: projects.repositories, manual: worktreeCandidates.manual,
+                                   mainBuilds: mainBuilds, prunes: worktreeCandidates.prunes, buildFolders: builds)
     }
 
     /// Selects the stale worktrees of one repository (or all) and shows them.
