@@ -270,6 +270,6 @@ public enum CacheCleaner {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         guard (try? process.run()) != nil else { return }
-        process.waitUntilExit()
+        _ = Subprocess.collect(process, pipe: nil, timeout: 300)
     }
 }

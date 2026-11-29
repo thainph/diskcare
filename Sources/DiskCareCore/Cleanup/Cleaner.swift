@@ -88,7 +88,12 @@ public enum Cleaner {
             _ = start(candidate, mode: "git worktree prune")
             results[artifacts.count + worktrees.count + offset] = finish(pruneWorktrees(candidate), mode: "git worktree prune")
         }
-        return results.values.compactMap { $0 }
+        let outcomes = results.values.compactMap { $0 }
+        let removed = outcomes.filter(\.succeeded), bytes = removed.reduce(0) { $0 + $1.candidate.bytes }
+        DiskCareLog.cleanup.notice(
+            "Cleanup (\(mode.rawValue, privacy: .public)): \(removed.count) of \(candidates.count) removed (\(bytes) bytes), \(outcomes.count - removed.count) failed, \(candidates.count - outcomes.count) skipped"
+        )
+        return outcomes
     }
 
     /// Checks that a path is still a real directory strictly inside one of the scan roots

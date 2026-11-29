@@ -208,7 +208,8 @@ enum HTTPResponseParser {
         func mayBeComplete(_ bytes: [UInt8]) -> Bool {
             if hasNoBody { return true }
             if isChunked { return bytes.count >= bodyStart + 5 && bytes.suffix(5).elementsEqual([48, 13, 10, 13, 10]) }
-            if let length = headers["content-length"].flatMap({ Int($0) }) { return bytes.count >= bodyStart + length }
+            // Subtracting, not adding: a hostile or broken length near Int.max must not overflow (trap).
+            if let length = headers["content-length"].flatMap({ Int($0) }) { return bytes.count - bodyStart >= length }
             return false
         }
     }
@@ -285,7 +286,7 @@ enum HTTPResponseParser {
             let dataStart = lineEnd + crlf.count
             // Trailers after the last chunk are ignored.
             if size == 0 { return output }
-            guard bytes.count >= dataStart + size + crlf.count else { return nil }
+            guard bytes.count - dataStart - crlf.count >= size else { return nil }  // no overflow for huge sizes
             output.append(contentsOf: bytes[dataStart..<(dataStart + size)])
             guard bytes[dataStart + size] == 13, bytes[dataStart + size + 1] == 10 else {
                 throw HTTPClientError.malformedResponse("missing CRLF after chunk")

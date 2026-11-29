@@ -332,6 +332,7 @@ final class GrowthModel {
         content.title = alert.localizedTitle
         content.body = alert.localizedMessage
         content.sound = .default
+        DiskCareLog.alerts.notice("Sent growth notification for \(path, privacy: .private)")
         let request = UNNotificationRequest(identifier: "growth:\(alert.measurement.path)", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request)
     }

@@ -27,6 +27,7 @@ public enum DockerScanner {
         do {
             try client.ping(timeout: options.probeTimeout)
         } catch {
+            DiskCareLog.process.info("Docker daemon not reachable: \(String(describing: error), privacy: .public)")
             return .unavailable(socketPath: socketPath, error: "Docker daemon not reachable: \(error)")
         }
         let version = try? client.version(timeout: options.probeTimeout)
@@ -34,6 +35,7 @@ public enum DockerScanner {
         do {
             df = try client.systemDF(timeout: options.diskUsageTimeout)
         } catch {
+            DiskCareLog.process.error("Docker system df failed: \(String(describing: error), privacy: .public)")
             return .unavailable(socketPath: socketPath, error: "system df failed: \(error)")
         }
 

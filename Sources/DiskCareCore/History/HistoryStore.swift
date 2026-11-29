@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 /// One recorded scan (summary row).
 public struct ScanRecord: Sendable, Codable, Identifiable, Equatable {
@@ -94,21 +95,62 @@ public final class HistoryStore: @unchecked Sendable {
         )
         self.path = path
         self.minimumStoredBytes = minimumStoredBytes
-        database = try SQLiteDatabase(path: path)
-        try migrate()
+        database = try Self.openRecovering(path: path)
     }
 
     /// Schema version of the newest migration.
     static var schemaVersion: Int64 { Int64(migrations.count) }
 
-    /// Applies each migration newer than `PRAGMA user_version`, one transaction per step.
-    /// A database written by a newer version (higher user_version) is left untouched.
-    private func migrate() throws {
+    /// Suffix the database (and its `-wal`) is renamed to when it is found corrupt.
+    public static let corruptSuffix = ".corrupt"
+
+    /// History is a convenience: a corrupt or unreadable database (truncated by a crash, not a database at all)
+    /// is set aside as `history.sqlite.corrupt` and a fresh one is started rather than failing for good.
+    /// Busy, permission and I/O errors are thrown as they are: the file may be fine.
+    static func openRecovering(path: String) throws -> SQLiteDatabase {
+        do {
+            return try open(path: path)
+        } catch let error as SQLiteError where error.isCorruption {
+            DiskCareLog.history.fault("History database is corrupt (\(error.description, privacy: .public)); starting a new one")
+            setAside(path)
+            return try open(path: path)
+        }
+    }
+
+    private static func open(path: String) throws -> SQLiteDatabase {
+        let database = try SQLiteDatabase(path: path)
         try database.execute("PRAGMA journal_mode = WAL")
         try database.execute("PRAGMA synchronous = NORMAL")
         try database.execute("PRAGMA foreign_keys = ON")
+        // A checkpoint truncates the WAL back to this size (it otherwise keeps its largest size forever).
+        try database.execute("PRAGMA journal_size_limit = \(walSizeLimit)")
+        let check = try database.query("PRAGMA quick_check(1)") { $0.text(0) }.first ?? ""
+        guard check == "ok" else { throw SQLiteError(code: SQLITE_CORRUPT, message: "quick_check: \(check)") }
+        try migrate(database)
+        return database
+    }
+
+    static let walSizeLimit = 4 << 20
+
+    /// Moves the database and its WAL aside (replacing an older corrupt copy); the shared-memory index is rebuilt.
+    private static func setAside(_ path: String) {
+        for suffix in ["", "-wal"] {
+            let target = path + corruptSuffix + suffix
+            unlink(target)
+            if rename(path + suffix, target) != 0 { unlink(path + suffix) }
+        }
+        unlink(path + "-shm")
+    }
+
+    /// Applies each migration newer than `PRAGMA user_version`, one transaction per step.
+    /// A database written by a newer version (higher user_version) is left untouched: migrations only add
+    /// tables and nullable columns, so this version's statements still work on it.
+    private static func migrate(_ database: SQLiteDatabase) throws {
         let version = try database.query("PRAGMA user_version") { $0.int(0) }.first ?? 0
-        for (index, sql) in Self.migrations.enumerated() where Int64(index + 1) > version {
+        if version > schemaVersion {
+            DiskCareLog.history.notice("History schema v\(version) is newer than this build's v\(schemaVersion); using it as is")
+        }
+        for (index, sql) in migrations.enumerated() where Int64(index + 1) > version {
             try database.transaction {
                 try database.execute(sql)
                 try database.execute("PRAGMA user_version = \(index + 1)")
@@ -245,7 +287,7 @@ public final class HistoryStore: @unchecked Sendable {
         let regenerableBytes = artifacts.reduce(0) { $0 + $1.totals.bytes }
         let projectBytes = report.projectBytes
         let rootsJSON = String(decoding: try JSONEncoder().encode(report.roots), as: UTF8.self)
-        let record = try locked {
+        let record = try logFailure("scan") { try locked {
             try database.transaction { () throws -> ScanRecord in
                 try database.run(
                     "INSERT INTO scans (time, roots, scanned_bytes, regenerable_bytes, artifact_count, free_bytes, docker_bytes, project_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -283,14 +325,14 @@ public final class HistoryStore: @unchecked Sendable {
                     artifactCount: artifacts.count, freeBytes: freeBytes, dockerBytes: dockerBytes, projectBytes: projectBytes
                 )
             }
-        }
-        try prune()
+        } }
+        maintain(checkpoint: true)
         return record
     }
 
     /// Stores one periodic free-space measurement; prunes old samples.
     public func record(sample: FreeSample) throws {
-        try locked {
+        try logFailure("free-space sample") { try locked {
             try database.run(
                 "INSERT INTO free_samples (time, available_bytes, important_bytes, volume_used_bytes) VALUES (?, ?, ?, ?)",
                 [
@@ -298,14 +340,14 @@ public final class HistoryStore: @unchecked Sendable {
                     sample.importantBytes.map(SQLValue.int) ?? .null, sample.volumeUsedBytes.map(SQLValue.int) ?? .null,
                 ]
             )
-        }
-        try prune()
+        } }
+        maintain(checkpoint: false)
     }
 
     /// Stores the size of every entry of a cache scan; returns the cache scan id.
     @discardableResult
     public func record(caches report: CacheReport) throws -> Int64 {
-        let id = try locked {
+        let id = try logFailure("cache scan") { try locked {
             try database.transaction { () throws -> Int64 in
                 try database.run("INSERT INTO cache_scans (time) VALUES (?)", [.double(report.scannedAt.timeIntervalSince1970)])
                 let id = database.lastInsertRowID
@@ -321,8 +363,8 @@ public final class HistoryStore: @unchecked Sendable {
                 }
                 return id
             }
-        }
-        try prune()
+        } }
+        maintain(checkpoint: true)
         return id
     }
 
@@ -492,7 +534,46 @@ public final class HistoryStore: @unchecked Sendable {
             .sorted { $0.delta != $1.delta ? $0.delta > $1.delta : $0.name < $1.name }
     }
 
-    // MARK: Retention
+    // MARK: Retention and maintenance
+
+    /// Logs a failed write (a full disk ends up here as SQLITE_FULL; the transaction is rolled back) and rethrows.
+    private func logFailure<T>(_ what: StaticString, _ body: () throws -> T) rethrows -> T {
+        do {
+            return try body()
+        } catch {
+            DiskCareLog.history.error("Recording \(what) failed: \(String(describing: error), privacy: .public)")
+            throw error
+        }
+    }
+
+    /// After a write that succeeded: prune, and optionally checkpoint. Failures here (a full disk) never
+    /// turn a recorded scan into an error; they are retried after the next one.
+    private func maintain(checkpoint: Bool) {
+        do {
+            try prune()
+            if checkpoint { try self.checkpoint() }
+        } catch {
+            DiskCareLog.history.error("History maintenance failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Copies the WAL into the database and truncates it (a long-lived connection otherwise lets it grow past
+    /// the database itself), then reclaims free pages once pruning has left many behind.
+    public func checkpoint() throws {
+        try locked {
+            let busy = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }.first ?? 0
+            if busy != 0 { DiskCareLog.history.info("WAL checkpoint incomplete: a reader is active") }
+            let freePages = try database.query("PRAGMA freelist_count") { $0.int(0) }.first ?? 0
+            let pages = try database.query("PRAGMA page_count") { $0.int(0) }.first ?? 0
+            guard freePages >= Self.vacuumMinimumFreePages, freePages * 4 >= pages else { return }
+            try database.execute("VACUUM")
+            _ = try database.query("PRAGMA wal_checkpoint(TRUNCATE)") { $0.int(0) }
+            DiskCareLog.history.info("History vacuumed: \(freePages) of \(pages) pages were free")
+        }
+    }
+
+    /// 1 MB at the default 4 KB page size: below that, a VACUUM is not worth rewriting the file.
+    static let vacuumMinimumFreePages: Int64 = 256
 
     /// Deletes history older than `keepDays`. Beyond `fullResolutionDays` keeps only the last scan
     /// (and cache scan) of each local day, and the last free-space sample of each hour.

@@ -199,9 +199,9 @@ public enum WorktreeDiscovery {
             artifacts[parent] -= inner.artifactBytes
             counts[parent] -= inner.artifactCount
         }
-        let mains = worktrees.filter(\.isMain)
+        let mains = worktrees.indices.filter { worktrees[$0].isMain }
         let linked = worktrees.enumerated().filter { !$0.element.isMain }.sorted { $0.element.path < $1.element.path }
-        return (mains.map { worktrees.firstIndex(of: $0)! } + linked.map(\.offset)).map { index in
+        return (mains + linked.map(\.offset)).map { index in
             let w = worktrees[index]
             return WorktreeInfo(
                 path: w.path, isMain: w.isMain, branch: w.branch, head: w.head, isDetached: w.isDetached, locked: w.locked,
