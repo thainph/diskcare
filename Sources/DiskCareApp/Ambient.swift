@@ -1,5 +1,5 @@
+import Accelerate
 import AppKit
-import CoreImage
 import SwiftUI
 
 // Ambient motion (aurora drift, ring sweep, shimmer, breathing dots, pulsing borders) without a busy main
@@ -311,18 +311,53 @@ enum AmbientArt {
         let image = await Task.detached(priority: .utility) { draw(key) }.value
         if let image {
             cache.lock.withLock {
-                // A handful of sizes per kind: when the window is resized a lot, the oldest bitmaps go first.
-                if cache.images[key] == nil { cache.order.append(key) }
+                // Only what is on screen now is needed (window and popover): the oldest bitmaps go first.
+                cache.order.removeAll { $0 == key }
+                cache.order.append(key)
                 cache.images[key] = image
-                while cache.order.count > 48 { cache.images[cache.order.removeFirst()] = nil }
+                while cache.order.count > 8 { cache.images[cache.order.removeFirst()] = nil }
             }
         }
         return image
     }
 
+    /// Forgets one bitmap (a view moved on to another size); views still showing it keep their copy.
+    static func evict(_ key: Key) {
+        cache.lock.withLock {
+            cache.images[key] = nil
+            cache.order.removeAll { $0 == key }
+        }
+    }
+
+    /// Forgets every bitmap: the windows that show them are closed.
+    static func removeAll() {
+        cache.lock.withLock {
+            cache.images.removeAll()
+            cache.order.removeAll()
+        }
+    }
+
     private static func context(_ width: Int, _ height: Int) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
+
+    /// Gaussian blur in place (three box passes), on the CPU: Core Image would load Metal and its shader
+    /// caches into the process for one small bitmap, and keep them for good.
+    private static func blur(_ context: CGContext, sigma: CGFloat) {
+        guard let data = context.data, sigma >= 1 else { return }
+        let rowBytes = context.bytesPerRow, height = context.height
+        guard let scratch = malloc(rowBytes * height) else { return }
+        defer { free(scratch) }
+        var a = vImage_Buffer(data: data, height: vImagePixelCount(height), width: vImagePixelCount(context.width), rowBytes: rowBytes)
+        var b = vImage_Buffer(data: scratch, height: a.height, width: a.width, rowBytes: rowBytes)
+        // Three passes of a box this wide approximate a Gaussian of `sigma`; it must be odd.
+        let side = UInt32(2 * sigma.rounded()) | 1
+        var clear: [UInt8] = [0, 0, 0, 0]
+        vImageBoxConvolve_ARGB8888(&a, &b, nil, 0, 0, side, side, &clear, vImage_Flags(kvImageBackgroundColorFill))
+        vImageBoxConvolve_ARGB8888(&b, &a, nil, 0, 0, side, side, &clear, vImage_Flags(kvImageBackgroundColorFill))
+        vImageBoxConvolve_ARGB8888(&a, &b, nil, 0, 0, side, side, &clear, vImage_Flags(kvImageBackgroundColorFill))
+        memcpy(data, scratch, rowBytes * height)
     }
 
     private static func color(_ rgba: UInt32) -> CGColor {
@@ -365,10 +400,8 @@ enum AmbientArt {
                 context.fillPath()
                 start = end
             }
-            guard let sharp = context.makeImage() else { return nil }
-            let blur = CIFilter(name: "CIGaussianBlur", parameters: [kCIInputImageKey: CIImage(cgImage: sharp), kCIInputRadiusKey: min(size.width, size.height) * 0.08])
-            guard let output = blur?.outputImage else { return sharp }
-            return CIContext(options: [.useSoftwareRenderer: false]).createCGImage(output, from: CGRect(origin: .zero, size: size))
+            blur(context, sigma: min(size.width, size.height) * 0.08)
+            return context.makeImage()
         case .sweep(let innerFraction):
             // A white arc fading in over 52° and cut off sharply: rotated as a whole, it looks like a sweep.
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
@@ -419,6 +452,8 @@ private struct AmbientArtLoader: View {
     let animation: AmbientAnimation
     let stripeFraction: CGFloat
     @State private var image: CGImage?
+    /// The key `image` was drawn for.
+    @State private var shown: AmbientArt.Key?
 
     var body: some View {
         Group {
@@ -430,10 +465,13 @@ private struct AmbientArtLoader: View {
         }
         .task(id: key) {
             guard key.width > 1, key.height > 1 else { return }
-            // Resizes come in bursts: draw once the size settles.
+            // Resizes come in bursts: draw once the size settles (the previous bitmap is stretched meanwhile).
             if AmbientArt.cached(key) == nil { try? await Task.sleep(for: .milliseconds(120)) }
-            guard !Task.isCancelled else { return }
-            image = await AmbientArt.image(key)
+            guard !Task.isCancelled, let drawn = await AmbientArt.image(key) else { return }
+            // Each resize would otherwise leave a bitmap of the size before it in the cache.
+            if let shown, shown != key { AmbientArt.evict(shown) }
+            shown = key
+            image = drawn
         }
     }
 }
