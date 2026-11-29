@@ -37,7 +37,7 @@ private struct StatusCard: View {
                     .help(model.thresholdText ?? "")
                 if let trend = model.shortTrendText {
                     Text(trend).font(.callout.weight(.semibold)).monospacedDigit()
-                        .foregroundStyle((model.forecast?.bytesPerDay ?? 0) < -200_000_000 ? Color.orange : .secondary)
+                        .foregroundStyle(model.isFillingUp ? Color.orange : .secondary)
                         .help(model.trendText ?? "")
                 }
                 Spacer()
@@ -288,7 +288,7 @@ private struct ChangesCard: View {
                 ReconciliationStrip(feed: feed, sensitivity: sensitivity)
                 VStack(spacing: 0) {
                     ForEach(visible.shown) { item in
-                        GrowthFeedRow(item: item, sensitivity: sensitivity, perform: { model.perform(item) },
+                        GrowthFeedRow(item: item, sensitivity: sensitivity, actionTitle: model.actionTitle(for: item), perform: { model.perform(item) },
                                       ignore: { model.growth.acknowledge(item) })
                         Divider()
                     }
@@ -375,8 +375,12 @@ private struct ReconciliationStrip: View {
     let sensitivity: GrowthSensitivity
 
     var body: some View {
+        let reconciled = feed.isReconciled
+        let color: Color = reconciled ? .green : .orange
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).accessibilityHidden(true)
+            Image(systemName: reconciled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(balance).font(.callout.weight(.medium)).monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
@@ -388,23 +392,32 @@ private struct ReconciliationStrip: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 
-    /// `drop = grown − shrunk + unknown`, or why it does not add up exactly.
+    /// `drop = grown − shrunk + unknown` when it adds up; otherwise what is missing or how far off it is.
     private var balance: String {
         let drop = feed.freeSpaceDrop, grown = feed.grownBytes, shrunk = feed.shrunkBytes, unknown = feed.unexplainedBytes
+        let days = feed.days
+        guard feed.freeSpaceCoversBaseline else {
+            return L("Not enough free-space data for \(days) days to reconcile yet. Items grew \(signedBytes(grown)).",
+                     "Chưa đủ dữ liệu dung lượng trống cho \(days) ngày để đối soát. Các mục tăng \(signedBytes(grown)).")
+        }
         let shrank = shrunk > 0 ? L(" − \(ByteFormat.string(shrunk)) shrank or cleaned", " − \(ByteFormat.string(shrunk)) nhỏ đi hoặc đã dọn") : ""
+        guard feed.isReconciled else {
+            let gap = ByteFormat.string(abs(feed.reconciliationGap))
+            return feed.reconciliationGap < 0
+                ? L("Doesn't add up: the items explain \(gap) more than free space fell (\(ByteFormat.string(max(0, drop))); items \(signedBytes(grown))\(shrank)).",
+                    "Chưa khớp: các mục giải thích nhiều hơn mức trống giảm \(gap) (trống giảm \(ByteFormat.string(max(0, drop))); các mục \(signedBytes(grown))\(shrank)).")
+                : L("Doesn't add up: \(gap) of the free-space drop is not accounted for.",
+                    "Chưa khớp: còn \(gap) mức trống giảm chưa được giải thích.")
+        }
         if drop <= 0 {
-            return L("Free space grew \(ByteFormat.string(-drop)): items grew \(signedBytes(grown))\(shrank).",
-                     "Trống tăng \(ByteFormat.string(-drop)): các mục tăng \(signedBytes(grown))\(shrank).")
+            return L("Reconciled: free space grew \(ByteFormat.string(-drop)); items grew \(signedBytes(grown))\(shrank).",
+                     "Đối soát đủ: trống tăng \(ByteFormat.string(-drop)); các mục tăng \(signedBytes(grown))\(shrank).")
         }
-        if grown - shrunk > drop {
-            return L("Items grew \(signedBytes(grown))\(shrank); free space fell only \(ByteFormat.string(drop)) because sources are measured at different times.",
-                     "Các mục tăng \(signedBytes(grown))\(shrank); trống chỉ giảm \(ByteFormat.string(drop)) vì các nguồn được đo vào thời điểm khác nhau.")
-        }
-        return L("Fully reconciled: free space fell \(ByteFormat.string(drop)) = \(ByteFormat.string(grown)) grew\(shrank) + \(ByteFormat.string(unknown)) unknown",
+        return L("Reconciled: free space fell \(ByteFormat.string(drop)) = \(ByteFormat.string(grown)) grew\(shrank) + \(ByteFormat.string(unknown)) unknown",
                  "Đối soát đủ: trống giảm \(ByteFormat.string(drop)) = \(ByteFormat.string(grown)) tăng\(shrank) + \(ByteFormat.string(unknown)) chưa rõ")
     }
 }
@@ -413,6 +426,8 @@ private struct ReconciliationStrip: View {
 struct GrowthFeedRow: View {
     let item: GrowthFeedItem
     let sensitivity: GrowthSensitivity
+    /// Overrides the item's own label when the app routes the action elsewhere.
+    var actionTitle: String?
     let perform: () -> Void
     var ignore: (() -> Void)?
 
@@ -446,7 +461,7 @@ struct GrowthFeedRow: View {
                 .font(.body.weight(.bold)).monospacedDigit()
                 .foregroundStyle(abnormal ? Color.orange : .primary)
                 .frame(minWidth: 76, alignment: .trailing)
-            Button(item.actionTitle, action: perform)
+            Button(actionTitle ?? item.actionTitle, action: perform)
                 .controlSize(.small)
                 .secondaryActionStyle()
                 .accessibilityHint(item.displayTitle)

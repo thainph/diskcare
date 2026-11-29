@@ -27,15 +27,23 @@ final class GrowthModel {
         didSet {
             guard sensitivity != oldValue, let watched else { return }
             stopWatching()
-            startWatching(watched.report, excludedPaths: watched.excludedPaths)
+            // Only new events: replaying the last batch would alert again about growth already reported.
+            startWatching(watched.report, excludedPaths: watched.excludedPaths, replay: false)
         }
     }
 
     @ObservationIgnored private let store: HistoryStore?
     @ObservationIgnored private var watcher: GrowthWatcher?
     @ObservationIgnored private var watched: (report: ScanReport, excludedPaths: Set<String>)?
-    /// Drops results of feed builds overtaken by a newer one.
-    @ObservationIgnored private var feedGeneration = 0
+    /// Holds (a running scan) plus history writes in flight: rebuilds wait until it drops to zero, so a
+    /// scan that records projects, Docker and caches rebuilds the feed once.
+    @ObservationIgnored private var holds = 0
+    @ObservationIgnored private var rebuildWanted = false
+    @ObservationIgnored private var pendingRebuild: Task<Void, Never>?
+    @ObservationIgnored private var lastWrite: Task<Void, Never>?
+    /// Last live notification per folder.
+    @ObservationIgnored private var notifiedAt: [String: Date] = [:]
+    private static let notificationCooldown: TimeInterval = 3600
     /// Acknowledgements from before they moved into the history store (temporary adapter).
     private static let legacyAcknowledgementsKey = "growthAcknowledgements"
 
@@ -71,17 +79,27 @@ final class GrowthModel {
         record(L("exploration", "lần phân tích")) { try $0.record(explanation: explanation) }
     }
 
-    /// Writes to the store off the main thread, then reloads history and the feed.
+    /// Writes to the store off the main thread, then reloads history and the feed (coalesced).
     private func record(_ what: String, _ write: @escaping @Sendable (HistoryStore) throws -> Void) {
         guard let store else { return }
+        hold()
         Task {
             do {
                 try await Task.detached(priority: .utility) { try write(store) }.value
             } catch {
                 errorMessage = L("Could not record \(what): \(error)", "Không ghi được \(what): \(error)")
             }
-            reload()
+            rebuildWanted = true
+            release()
         }
+    }
+
+    /// Defers feed rebuilds (e.g. for the length of a scan) until the matching `release()`.
+    func hold() { holds += 1 }
+
+    func release() {
+        holds = max(0, holds - 1)
+        if holds == 0, rebuildWanted { reload() }
     }
 
     /// Records a periodic free-space sample and returns the updated trend.
@@ -133,15 +151,17 @@ final class GrowthModel {
     }
 
     /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
-    func startWatching(_ report: ScanReport, excludedPaths: Set<String> = []) {
+    func startWatching(_ report: ScanReport, excludedPaths: Set<String> = [], replay: Bool = true) {
         watched = (report, excludedPaths)
         if let watcher, watcher.roots == report.roots {
             watcher.update(report: report)
             return
         }
         stopWatching()
+        var configuration = GrowthWatcher.Configuration(sensitivity: sensitivity)
+        configuration.replayFromLastRun = replay
         let watcher = GrowthWatcher(
-            report: report, configuration: GrowthWatcher.Configuration(sensitivity: sensitivity), excludedPaths: excludedPaths, history: store
+            report: report, configuration: configuration, excludedPaths: excludedPaths, history: store
         ) { [weak self] alert in
             Task { @MainActor in self?.handle(alert) }
         }
@@ -158,12 +178,24 @@ final class GrowthModel {
     /// Hides an item until it grows by the sensitivity's list minimum again.
     func acknowledge(_ item: GrowthFeedItem) {
         acknowledged[item.id] = item.bytesNow
-        try? store?.acknowledge(id: item.id, bytes: item.bytesNow)
+        let id = item.id, bytes = item.bytesNow
+        write { try $0.acknowledge(id: id, bytes: bytes) }
     }
 
     func clearAcknowledgements() {
         acknowledged.removeAll()
-        try? store?.clearAcknowledgements()
+        write { try $0.clearAcknowledgements() }
+    }
+
+    /// A small store write off the main thread that does not change the feed itself. Writes run in
+    /// order (an Ignore right after "Show again" must not be undone).
+    private func write(_ change: @escaping @Sendable (HistoryStore) throws -> Void) {
+        guard let store else { return }
+        let previous = lastWrite
+        lastWrite = Task.detached(priority: .utility) {
+            await previous?.value
+            try? change(store)
+        }
     }
 
     /// Rows to show at a sensitivity, with ignored items left out.
@@ -176,19 +208,27 @@ final class GrowthModel {
         visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0
     }
 
-    /// Rebuilds the feed from history off the main thread (after every recording and live alert).
-    /// The sensitivity only filters it (`visible(at:)`), so changing it needs no rebuild.
+    /// Rebuilds the feed from history off the main thread (after recordings and live alerts), at most once
+    /// per burst: deferred while held, then debounced. The sensitivity only filters it (`visible(at:)`).
     func rebuildFeed() {
         guard let store else { return }
-        feedGeneration += 1
-        let generation = feedGeneration, days = days
-        Task {
+        guard holds == 0 else {
+            rebuildWanted = true
+            return
+        }
+        rebuildWanted = false
+        pendingRebuild?.cancel()
+        let days = days
+        pendingRebuild = Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
             let inputs = await feedInputs()
+            guard !Task.isCancelled else { return }
             do {
                 let feed = try await Task.detached(priority: .utility) {
                     try GrowthFeedBuilder.build(store, days: days, cacheReport: inputs.caches, satisfiedChecks: inputs.satisfiedChecks)
                 }.value
-                if generation == feedGeneration { self.feed = feed }
+                if !Task.isCancelled { self.feed = feed }
             } catch {
                 errorMessage = L("Could not build the growth list: \(error)", "Không dựng được danh sách biến động: \(error)")
             }
@@ -211,6 +251,11 @@ final class GrowthModel {
             try? await Task.detached(priority: .utility) { try store.recordAlert(alert) }.value
             rebuildFeed()
         }
+
+        // One notification per folder within the cooldown, whatever restarts or replays the watcher.
+        let path = alert.measurement.path, now = Date()
+        if let last = notifiedAt[path], now.timeIntervalSince(last) < Self.notificationCooldown { return }
+        notifiedAt[path] = now
 
         let content = UNMutableNotificationContent()
         content.title = alert.localizedTitle

@@ -56,7 +56,7 @@ struct MenuContent: View {
                     StatusPill(status: model.diskStatus)
                     if let trend = model.shortTrendText {
                         Text(trend).font(.caption.weight(.semibold)).monospacedDigit()
-                            .foregroundStyle((model.forecast?.bytesPerDay ?? 0) < -200_000_000 ? Color.orange : .secondary)
+                            .foregroundStyle(model.isFillingUp ? Color.orange : .secondary)
                     }
                 }
                 LastScanLabel(model: model)
