@@ -24,7 +24,7 @@ struct MenuContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
-            Text(model.verdict).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Text(model.verdict).font(Theme.font(13)).fixedSize(horizontal: false, vertical: true)
             MenuScanStatus(model: model)
             CleanupStatusLine(model: model)
             abnormal
@@ -33,19 +33,22 @@ struct MenuContent: View {
                     showMain()
                     model.reviewQuickClean()
                 } label: {
-                    Text(safeCleanLabel).frame(maxWidth: .infinity)
+                    Label(safeCleanLabel, systemImage: "sparkle").font(Theme.font(14, .bold)).frame(maxWidth: .infinity)
                 }
-                .primaryActionStyle()
-                .controlSize(.large)
+                // Static in the popover: no shimmer.
+                .buttonStyle(GlowButtonStyle(shimmers: false))
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.safeCleanBytes == 0 || model.isCleaning)
                 Text(L("Developer caches + Docker build cache · always reviewed first", "Cache lập trình + Docker build cache · có bước xem lại"))
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
             }
             footer
         }
         .padding(18)
         .frame(width: 360)
+        .foregroundStyle(Theme.foreground)
+        // The aurora, still: the popover never animates.
+        .background(AuroraBackground(drifts: false))
     }
 
     private var header: some View {
@@ -57,17 +60,17 @@ struct MenuContent: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(model.freeBytes.map(ByteFormat.string) ?? "–")
-                        .font(.title.weight(.bold)).monospacedDigit()
+                        .font(.system(size: 26, weight: .heavy)).monospacedDigit()
                     if let total = model.totalBytes {
                         Text(L("free / \(ByteFormat.string(total))", "trống / \(ByteFormat.string(total))"))
-                            .font(.callout).foregroundStyle(.secondary)
+                            .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                     }
                 }
                 HStack(spacing: 6) {
                     StatusPill(status: model.diskStatus)
                     if let trend = model.shortTrendText {
-                        Text(trend).font(.caption.weight(.semibold)).monospacedDigit()
-                            .foregroundStyle(model.isFillingUp ? Color.orange : .secondary)
+                        Text(trend).font(Theme.font(11, .semibold)).monospacedDigit()
+                            .foregroundStyle(model.isFillingUp ? Theme.abnormal : .secondary)
                     }
                 }
                 LastScanLabel(model: model)
@@ -89,7 +92,7 @@ struct MenuContent: View {
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("Abnormal · \(model.growth.days) days", "Tăng bất thường · \(model.growth.days) ngày"))
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+                    .font(Theme.font(11, .semibold)).foregroundStyle(Theme.mutedForeground).textCase(.uppercase)
                 ForEach(rows.prefix(3)) { row in
                     Button {
                         model.show(row)
@@ -101,7 +104,7 @@ struct MenuContent: View {
                 }
                 if rows.count > 3 {
                     Button(L("+\(rows.count - 3) more · see all", "+\(rows.count - 3) mục khác · xem tất cả")) { openMain(.overview) }
-                        .buttonStyle(.link).font(.caption)
+                        .buttonStyle(.plain).font(Theme.font(11, .medium)).foregroundStyle(Theme.primary)
                 }
             }
         }

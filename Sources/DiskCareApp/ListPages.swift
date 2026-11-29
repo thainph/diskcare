@@ -16,14 +16,14 @@ struct ListGroupCard<Rows: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Chip(text: tier, style: style)
-                Text(note).font(.caption).foregroundStyle(.secondary)
+                Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
                 if let selectAll {
                     Button(L("Select the group", "Chọn cả nhóm"), action: selectAll)
-                        .buttonStyle(.link).font(.caption)
+                        .buttonStyle(.plain).font(Theme.font(11, .medium)).foregroundStyle(Theme.primary)
                 }
             }
-            .padding(.top, 10).padding(.bottom, 6)
+            .padding(.top, 12).padding(.bottom, 8)
             rows()
         }
         .padding(.horizontal, 16).padding(.bottom, 6)
@@ -50,7 +50,7 @@ struct ListItemRow: View {
         let cleanupState = isVisible ? cleanupState() : nil
         let isDisabled = isVisible && isDisabled()
         VStack(spacing: 0) {
-            Divider()
+            Rectangle().fill(Theme.glassBorder).frame(height: 1)
             HStack(spacing: 12) {
                 if let isSelected {
                     Toggle(isOn: isSelected) { EmptyView() }
@@ -59,11 +59,11 @@ struct ListItemRow: View {
                         .accessibilityLabel(name)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    Text(name).font(Theme.font(13, .medium)).lineLimit(1).truncationMode(.middle)
+                    Text(detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(2).truncationMode(.middle)
                 }
                 Spacer(minLength: 8)
-                Text(bytes.map(ByteFormat.string) ?? "—").fontWeight(.bold).monospacedDigit().frame(minWidth: 76, alignment: .trailing)
+                Text(bytes.map(ByteFormat.string) ?? "—").font(Theme.mono(12, .semibold)).frame(minWidth: 76, alignment: .trailing)
                 if let cleanupState {
                     RowCleanupBadge(state: cleanupState)
                 } else {
@@ -73,7 +73,7 @@ struct ListItemRow: View {
                         .disabled(isDisabled)
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
         }
     }
 }
@@ -116,7 +116,7 @@ struct CachesPage: View {
                 Card {
                     Label(model.isScanning ? L("Measuring caches…", "Đang đo cache…") : L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."),
                           systemImage: "hourglass")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Theme.mutedForeground)
                 }
             }
         }
@@ -266,7 +266,7 @@ struct DockerPage: View {
             }
         }
         if report.buildCacheBytes == 0 && report.imagesBytes == 0 && anonymousBytes == 0 && named.isEmpty {
-            Card { Label(L("Nothing unused in Docker right now.", "Hiện không có gì thừa trong Docker."), systemImage: "checkmark.seal").foregroundStyle(.secondary) }
+            Card { Label(L("Nothing unused in Docker right now.", "Hiện không có gì thừa trong Docker."), systemImage: "checkmark.seal").foregroundStyle(Theme.mutedForeground) }
         }
     }
 }
@@ -340,14 +340,14 @@ private struct ExplainerBar: View {
             if explain.isRunning {
                 PageSpinner()
                 Text(L("Reading your home folder outside projects and caches…", "Đang đọc thư mục nhà, ngoài dự án và cache…"))
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
                 Button(L("Stop", "Dừng")) { explain.cancel() }.secondaryActionStyle()
             } else {
                 Text(explain.explanation.map { L("Read \(relative($0.exploredAt)).", "Đã đọc \(relative($0.exploredAt)).") }
                      ?? L("Find the large folders outside your projects and known caches. Nothing is deleted.",
                           "Tìm các thư mục lớn ngoài dự án và cache đã biết. Không xoá gì cả."))
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
                 Button(explain.explanation == nil ? L("Explain disk usage", "Phân tích dung lượng") : L("Explain again", "Phân tích lại")) {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }

@@ -49,7 +49,7 @@ struct SettingsView: View {
             Section(L("General", "Chung")) {
                 Toggle(L("Launch at login (to keep monitoring)", "Mở cùng máy (để theo dõi liên tục)"), isOn: Bindable(launchAtLogin).isOn)
                 if let loginError = launchAtLogin.lastError {
-                    Text(loginError).font(.caption).foregroundStyle(.red)
+                    Text(loginError).font(Theme.font(11)).foregroundStyle(Theme.destructive)
                 }
                 Picker(L("Language", "Ngôn ngữ"), selection: $settings.language) {
                     ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
@@ -57,7 +57,10 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .tint(Theme.primary)
         .frame(width: 620)
+        .background(AuroraBackground(drifts: false))
         .id(settings.language)
         .onAppear { launchAtLogin.refresh() }
         .onChange(of: settings.lowSpacePercent) {
@@ -88,7 +91,7 @@ private struct SensitivitySection: View {
                 HStack {
                     ForEach(GrowthSensitivity.allCases, id: \.self) { level in
                         Text(level.title)
-                            .font(.caption2)
+                            .font(Theme.font(10))
                             .fontWeight(level == settings.growthSensitivity ? .semibold : .regular)
                             .foregroundStyle(level == settings.growthSensitivity ? .primary : .secondary)
                             .frame(maxWidth: .infinity, alignment: level == .verySensitive ? .leading : level == .largeOnly ? .trailing : .center)
@@ -97,11 +100,11 @@ private struct SensitivitySection: View {
                 .accessibilityHidden(true)
             }
             Text(settings.growthSensitivity.explanation)
-                .font(.callout)
-                .foregroundStyle(Color(red: 0.04, green: 0.29, blue: 0.6))
+                .font(Theme.font(13))
+                .foregroundStyle(Theme.primary)
                 .padding(.horizontal, 10).padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -126,19 +129,19 @@ private struct ScanScopeSection: View {
                     Button(L("Open System Settings", "Mở cài đặt hệ thống")) { NSWorkspace.shared.open(FullDiskAccessHint.settingsURL) }
                         .controlSize(.small)
                 }
-                .foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
+                .foregroundStyle(Theme.abnormalText)
                 .padding(8)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Theme.abnormal.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 let unreadable = settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
                 if !unreadable.isEmpty {
                     Text(L("Not scanned until then: ", "Chưa được quét cho tới khi có quyền: ") + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(Theme.font(11)).foregroundStyle(Theme.abnormal)
                 }
             }
             if !settings.droppedScanRoots.isEmpty {
                 Text(L("No longer scanned (outside your home folder): ", "Không còn được quét (ngoài thư mục nhà): ")
                      + settings.droppedScanRoots.joined(separator: ", "))
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).fixedSize(horizontal: false, vertical: true)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("Excluded folders", "Loại trừ thư mục")).fontWeight(.semibold)
@@ -148,7 +151,7 @@ private struct ScanScopeSection: View {
                         Spacer()
                         Button(L("Remove", "Bỏ")) { settings.excludedFolders.removeAll { $0 == folder } }
                             .buttonStyle(.borderless)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Theme.destructive)
                             .accessibilityLabel(L("Stop excluding \(folder.abbreviatingHome)", "Bỏ loại trừ \(folder.abbreviatingHome)"))
                     }
                 }

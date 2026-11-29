@@ -20,7 +20,9 @@ struct DiskCareApp: App {
         Window("DiskCare", id: MainWindow.windowID) {
             MainWindow(model: model)
         }
-        .defaultSize(width: 980, height: 680)
+        // The aurora runs under the title bar; the traffic lights sit on the sidebar.
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 780)
         .defaultLaunchBehavior(.suppressed)
 
         Window(L("Welcome to DiskCare", "Chào mừng đến với DiskCare"), id: WelcomeView.windowID) {

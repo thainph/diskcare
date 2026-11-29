@@ -2,21 +2,30 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
-/// One status card: how the disk is doing, one quick clean of Safe items, what grew abnormally, and the
-/// breakdown bar that leads to each page.
+/// The Overview: the glowing ring of the disk, one sentence about it, the quick clean of Safe items, and the
+/// map of what can be cleaned (abnormal tiles pulse). Abnormal items without a tile are listed under the hero.
 struct OverviewView: View {
     @Bindable var model: AppModel
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 22) {
                 ScanStatusCard(model: model)
-                ShownValue(read: { OverviewInputs(model) }) { StatusCard(model: model, inputs: $0) }
+                ShownValue(read: { OverviewInputs(model) }) { inputs in
+                    Hero(model: model, inputs: inputs)
+                    if inputs.showsCleanup {
+                        CleanupStatusLine(model: model)
+                            .padding(14)
+                            .contentSurface()
+                    }
+                    SpaceMapSection(model: model, abnormalRows: inputs.abnormalRows)
+                }
             }
-            .padding(Metrics.pagePadding)
-            .frame(maxWidth: 1120, alignment: .leading)
+            .padding(.horizontal, 28).padding(.vertical, 22)
+            .frame(maxWidth: 1180, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollContentBackground(.hidden)
     }
 }
 
@@ -33,9 +42,9 @@ private struct ScanStatusCard: View {
     }
 }
 
-/// Everything the status card shows, read in one place so a hidden Overview stops following it
-/// (`ShownValue`); the card's views only use these values.
-private struct OverviewInputs {
+/// Everything the Overview shows, read in one place so a hidden Overview stops following it
+/// (`ShownValue`); its views only use these values.
+struct OverviewInputs {
     let status: DiskStatus
     let thresholdText: String?
     let shortTrendText: String?
@@ -50,8 +59,9 @@ private struct OverviewInputs {
     let safeCleanBytes: Int64
     let cachesMeasured: Bool
     let isCleaning: Bool
-    /// Breakdown bar parts (a page, or nil for free space); nil while the disk is not measured.
-    let parts: [(MainSection?, Int64)]?
+    /// The ring: projects, caches, Docker, the rest and free space (bytes); nil while the disk is not measured.
+    let ring: [Int64]?
+    let level: SpaceLevel
 
     @MainActor
     init(_ model: AppModel) {
@@ -69,70 +79,169 @@ private struct OverviewInputs {
         safeCleanBytes = model.safeCleanBytes
         cachesMeasured = model.caches.report != nil
         isCleaning = model.isCleaning
+        level = model.spaceLevel
         if let total = model.totalBytes, total > 0, model.spaceBreakdown != nil {
-            parts = [MainSection.projects, .caches, .docker, .rest].map { ($0, model.size(of: $0) ?? 0) } + [(nil, model.freeBytes ?? 0)]
+            ring = [MainSection.projects, .caches, .docker, .rest].map { model.size(of: $0) ?? 0 } + [model.freeBytes ?? 0]
         } else {
-            parts = nil
+            ring = nil
+        }
+    }
+
+    /// First line of the story: the state of the disk.
+    var opening: String {
+        switch level {
+        case .critical: L("The disk is almost out of space.", "Ổ gần hết chỗ.")
+        case .low: L("The disk is low on space.", "Ổ sắp đầy.")
+        case .ok: isFillingUp ? L("The disk is filling up.", "Ổ đang đầy dần.") : L("The disk is fine.", "Ổ đang ổn.")
         }
     }
 }
 
-private struct StatusCard: View {
+// MARK: Hero
+
+private struct Hero: View {
     let model: AppModel
     let inputs: OverviewInputs
-    @ScaledMetric(relativeTo: .largeTitle) private var heroSize: CGFloat = 52
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .center, spacing: 24) {
-                summary.frame(maxWidth: .infinity, alignment: .leading)
-                QuickCleanButton(model: model, bytes: inputs.safeCleanBytes, cachesMeasured: inputs.cachesMeasured, isCleaning: inputs.isCleaning)
-                    .frame(width: 260)
-            }
-            if inputs.showsCleanup {
-                CleanupStatusLine(model: model)
-            }
-            let rows = inputs.abnormalRows
-            if !rows.isEmpty {
-                VStack(spacing: 8) {
-                    ForEach(rows) { AbnormalRowView(model: model, row: $0) }
+        HStack(alignment: .center, spacing: 40) {
+            DiskRing(inputs: inputs)
+                .frame(width: 280, height: 280)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    StatusPill(status: inputs.status).help(inputs.thresholdText ?? "")
+                    if let trend = inputs.shortTrendText {
+                        Text(trend).font(Theme.font(11)).monospacedDigit()
+                            .foregroundStyle(inputs.isFillingUp ? Theme.abnormalText : Theme.mutedForeground)
+                            .help(inputs.trendText ?? "")
+                    }
                 }
+                headline
+                if let detail = subline {
+                    Text(detail).font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
+                        .frame(maxWidth: 460, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 14) {
+                    QuickCleanButton(model: model, bytes: inputs.safeCleanBytes, cachesMeasured: inputs.cachesMeasured, isCleaning: inputs.isCleaning)
+                    Text(inputs.safeCleanBytes > 0
+                         ? L("Safe caches only\nalways reviewed before deleting", "Chỉ cache an toàn\nluôn xem lại trước khi xoá")
+                         : L("Everything safe has been cleaned", "Đã dọn hết phần an toàn"))
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineSpacing(2)
+                }
+                .padding(.top, 4)
             }
-            BreakdownBar(model: model, total: inputs.totalBytes ?? 0, parts: inputs.parts)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentSurface(cornerRadius: Metrics.cardRadius)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L("Disk status", "Trạng thái ổ đĩa"))
     }
 
-    private var summary: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                StatusPill(status: inputs.status).help(inputs.thresholdText ?? "")
-                if let trend = inputs.shortTrendText {
-                    Text(trend).font(.callout).monospacedDigit()
-                        .foregroundStyle(inputs.isFillingUp ? Color.orange : .secondary)
-                        .help(inputs.trendText ?? "")
-                }
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(inputs.freeBytes.map(ByteFormat.string) ?? "–")
-                    .font(.system(size: heroSize, weight: .bold))
-                    .monospacedDigit()
-                if let total = inputs.totalBytes {
-                    Text(L("free / \(ByteFormat.string(total))", "trống / \(ByteFormat.string(total))"))
-                        .font(.title3).foregroundStyle(.secondary)
-                }
-            }
-            .help(inputs.purgeableBytes.map { L("+\(ByteFormat.string($0)) purgeable (not counted as free)", "+\(ByteFormat.string($0)) có thể giải phóng (không tính là trống)") } ?? "")
-            Text(inputs.verdict).font(.title3.weight(.regular)).fixedSize(horizontal: false, vertical: true)
+    /// "The disk is fine. / devdy just grew by 9.7 GB." with the name highlighted.
+    private var headline: some View {
+        let top = inputs.abnormalRows.first
+        var text = AttributedString(inputs.opening)
+        if let top {
+            text += AttributedString("\n")
+            var name = AttributedString(top.item?.name ?? top.title)
+            name.foregroundColor = Theme.abnormalText
+            text += name
+            text += AttributedString(L(" just grew by \(ByteFormat.string(top.delta)).", " vừa phình thêm \(ByteFormat.string(top.delta))."))
+        } else if inputs.isFillingUp, let trend = inputs.trendText {
+            text += AttributedString("\n" + trend + ".")
         }
+        return Text(text)
+            .font(Theme.font(30, .heavy)).tracking(-0.4)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(inputs.verdict)
+    }
+
+    private var subline: String? {
+        if let top = inputs.abnormalRows.first {
+            return top.detail + (inputs.abnormalRows.count > 1
+                ? L(" · \(inputs.abnormalRows.count) abnormal items in all, marked in orange below.", " · tổng cộng \(inputs.abnormalRows.count) mục bất thường, đánh dấu cam bên dưới.")
+                : L(". It is marked in orange below.", ". Mục này được đánh dấu cam bên dưới."))
+        }
+        return inputs.verdict
     }
 }
 
-/// "Quick clean X GB": only Safe items (safe caches and the Docker build cache), always reviewed first.
+/// Free space as a segmented ring of the category colors, on a soft blurred halo, with a light that sweeps
+/// around it. Halo and sweep are bitmaps drawn once (`AmbientArt`); only the sweep's rotation animates.
+private struct DiskRing: View {
+    let inputs: OverviewInputs
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let values = inputs.ring ?? [0, 0, 0, 0, 1]
+        let total = max(1, Double(values.reduce(0, +)))
+        let colors: [Color] = [Theme.projects, Theme.caches, Theme.docker, Theme.rest, Theme.free]
+        ZStack {
+            AmbientArtLayer(kind: .halo(segments: haloSegments(values, total: total)))
+                .padding(-10)
+                .opacity(0.75)
+            // The ring: one arc per category, clockwise from 12 o'clock.
+            ForEach(Array(values.enumerated()), id: \.offset) { index, value in
+                let start = values.prefix(index).reduce(0, +)
+                Circle()
+                    .trim(from: Double(start) / total, to: Double(start + value) / total)
+                    .stroke(colors[index], style: StrokeStyle(lineWidth: 35, lineCap: .butt))
+                    .rotationEffect(.degrees(-90))
+                    .padding(27.5)
+            }
+            AmbientArtLayer(kind: .sweep(innerFraction: 95.0 / 130.0), animation: .rotate(period: 6))
+                .padding(10)
+            // Center disk with the free space.
+            Circle()
+                .fill(RadialGradient(colors: [Theme.primary.opacity(colorScheme == .dark ? 0.22 : 0.12), Theme.background.opacity(0.95)],
+                                     center: UnitPoint(x: 0.5, y: 0.35), startRadius: 0, endRadius: 100))
+                .overlay(Circle().strokeBorder(Theme.glassBorder, lineWidth: 1))
+                .padding(40)
+            VStack(spacing: 0) {
+                Text(inputs.freeBytes.map { Self.number($0) } ?? "–")
+                    .font(.system(size: 54, weight: .heavy)).tracking(-2)
+                    .foregroundStyle(LinearGradient(colors: colorScheme == .dark ? [.white, Color(nsColor: NSColor(hex: 0xB9B4FF))]
+                                                                                 : [Theme.foreground, Theme.primary],
+                                                    startPoint: .top, endPoint: .bottom))
+                    .monospacedDigit()
+                Text(caption).font(Theme.font(13)).foregroundStyle(Theme.mutedForeground).padding(.top, -4)
+            }
+        }
+        .help(inputs.purgeableBytes.map { L("+\(ByteFormat.string($0)) purgeable (not counted as free)", "+\(ByteFormat.string($0)) có thể giải phóng (không tính là trống)") } ?? "")
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityText)
+    }
+
+    /// "179" of "179 GB": the unit goes under the number.
+    private static func number(_ bytes: Int64) -> String {
+        String(ByteFormat.string(bytes).split(separator: " ").first ?? "")
+    }
+
+    private var caption: String {
+        let unit = inputs.freeBytes.map { ByteFormat.string($0).split(separator: " ").last.map(String.init) ?? "" } ?? ""
+        let total = inputs.totalBytes.map(ByteFormat.string) ?? "–"
+        return L("\(unit) free / \(total)", "\(unit) trống / \(total)")
+    }
+
+    private var accessibilityText: String {
+        let free = inputs.freeBytes.map(ByteFormat.string) ?? "–", total = inputs.totalBytes.map(ByteFormat.string) ?? "–"
+        let parts = zip([MainSection.projects, .caches, .docker, .rest], inputs.ring ?? []).map { "\($0.title) \(ByteFormat.string($1))" }
+        return L("\(free) free of \(total). ", "Còn trống \(free) trên \(total). ") + parts.joined(separator: ", ")
+    }
+
+    /// Halo colors (RGBA, the dark palette is brighter) and their share of the turn.
+    private func haloSegments(_ values: [Int64], total: Double) -> [AmbientArt.Key.Segment] {
+        let dark = colorScheme == .dark
+        let rgba: [UInt32] = dark
+            ? [0x818CF8FF, 0x2DD4BFFF, 0xC084FCFF, 0x475077FF, 0xFFFFFF10]
+            : [0x6366F1B0, 0x14B8A6B0, 0xA855F7B0, 0xA3A8BF80, 0x10132A08]
+        return zip(rgba, values).map { AmbientArt.Key.Segment(rgba: $0, fraction: (Double($1) / total * 1000).rounded() / 1000) }
+    }
+}
+
+/// "Quick clean X GB": only Safe items (safe caches and the Docker build cache), always reviewed first. A
+/// gradient button with a light stripe crossing it every few seconds.
 struct QuickCleanButton: View {
     let model: AppModel
     let bytes: Int64
@@ -140,22 +249,104 @@ struct QuickCleanButton: View {
     let isCleaning: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
-            Button {
-                model.reviewQuickClean()
-            } label: {
-                Text(bytes > 0 ? L("Quick clean \(ByteFormat.string(bytes))", "Dọn nhanh \(ByteFormat.string(bytes))")
-                               : (!cachesMeasured ? L("Measuring caches…", "Đang đo cache…") : L("Nothing to clean", "Không có gì cần dọn")))
-                    .font(.title3.weight(.bold))
-                    .frame(maxWidth: .infinity, minHeight: 40)
-            }
-            .primaryActionStyle()
-            .controlSize(.large)
-            .disabled(bytes == 0 || isCleaning)
-            Text(bytes > 0 ? L("Safe caches only · always reviewed before deleting", "Chỉ cache an toàn · luôn xem lại trước khi xoá")
-                           : L("Everything safe has been cleaned", "Đã dọn hết phần an toàn"))
-                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        Button {
+            model.reviewQuickClean()
+        } label: {
+            Label(bytes > 0 ? L("Quick clean \(ByteFormat.string(bytes))", "Dọn nhanh \(ByteFormat.string(bytes))")
+                            : (!cachesMeasured ? L("Measuring caches…", "Đang đo cache…") : L("Nothing to clean", "Không có gì cần dọn")),
+                  systemImage: "sparkle")
+                .font(Theme.font(15, .bold))
+                .labelStyle(.titleAndIcon)
+                .lineLimit(1)
+                .fixedSize()
         }
+        .buttonStyle(GlowButtonStyle(shimmers: bytes > 0))
+        .disabled(bytes == 0 || isCleaning)
+    }
+}
+
+/// The hero button: indigo → violet → cyan gradient, glow and a shimmer while enabled.
+struct GlowButtonStyle: ButtonStyle {
+    var shimmers = true
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        configuration.label
+            .foregroundStyle(.white)
+            .padding(.horizontal, 22)
+            .frame(height: 46)
+            .background {
+                shape.fill(LinearGradient(stops: [.init(color: Color(nsColor: NSColor(hex: 0x6D5DFC)), location: 0),
+                                                  .init(color: Color(nsColor: NSColor(hex: 0x8B5CF6)), location: 0.5),
+                                                  .init(color: Color(nsColor: NSColor(hex: 0x22D3EE)), location: 1.4)],
+                                          startPoint: .topLeading, endPoint: .bottomTrailing))
+            }
+            .overlay {
+                if shimmers, isEnabled {
+                    AmbientArtLayer(kind: .stripe, animation: .shimmer(period: 3.2), stripeFraction: 0.4)
+                        .clipShape(shape)
+                }
+            }
+            .overlay(shape.strokeBorder(.white.opacity(0.25), lineWidth: 1).blendMode(.plusLighter))
+            .shadow(color: Color(nsColor: NSColor(hex: 0x6D5DFC, alpha: isEnabled ? 0.45 : 0)), radius: 15, y: 10)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.5)
+            .contentShape(shape)
+    }
+}
+
+// MARK: Space map
+
+/// The map, built off the main thread whenever what it shows changes, and the abnormal items it has no
+/// tile for.
+private struct SpaceMapSection: View {
+    let model: AppModel
+    let abnormalRows: [AppModel.AbnormalRow]
+    @State private var map: SpaceMap?
+
+    var body: some View {
+        ShownValue(read: { SpaceMapKey(model) }) { content(key: $0) }
+    }
+
+    private func content(key: SpaceMapKey) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            let uncovered = abnormalRows.filter { map?.uncoveredAbnormalIDs.contains($0.id) ?? true }
+            if !uncovered.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("Abnormal · \(uncovered.count)", "Tăng bất thường · \(uncovered.count)"))
+                        .font(Theme.font(11, .bold)).tracking(0.7).textCase(.uppercase).foregroundStyle(Theme.mutedForeground)
+                    ForEach(uncovered) { AbnormalRowView(model: model, row: $0) }
+                }
+            }
+            if let map, !map.tiles.isEmpty {
+                SpaceMapView(model: model, map: map)
+            }
+        }
+        .task(id: key) {
+            let inputs = SpaceMap.inputs(model)
+            let built = await Task.detached(priority: .userInitiated) { SpaceMap.build(inputs) }.value
+            if built != map { map = built }
+        }
+    }
+}
+
+/// Changes when the map would: a new report, cache or Docker scan, abnormal rows, settings or language.
+private struct SpaceMapKey: Hashable {
+    let revision: Int
+    let caches: Date?
+    let cacheBytes: Int64
+    let docker: Date?
+    let abnormal: [String: Int64]
+    let language: AppLanguage
+
+    @MainActor
+    init(_ model: AppModel) {
+        revision = model.projects.key.revision
+        caches = model.caches.report?.scannedAt
+        cacheBytes = model.caches.report?.totalBytes ?? 0
+        docker = model.dockerReport?.scannedAt
+        abnormal = Dictionary(model.abnormalRows.map { ($0.id, $0.delta) }, uniquingKeysWith: { a, _ in a })
+        language = AppLanguage.resolved
     }
 }
 
@@ -167,76 +358,32 @@ struct AbnormalRowView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: compact ? 12 : 14, weight: .semibold))
+                .foregroundStyle(Theme.abnormal)
+                .frame(width: compact ? 24 : 32, height: compact ? 24 : 32)
+                .background(Theme.abnormalSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .accessibilityLabel(L("Abnormal", "Bất thường"))
             VStack(alignment: .leading, spacing: 2) {
-                Text(row.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                Text(row.detail).font(.caption).foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
+                Text(row.title).font(Theme.font(13, .semibold)).lineLimit(1).truncationMode(.middle)
+                Text(row.detail).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                     .lineLimit(compact ? 1 : 2).truncationMode(.tail)
             }
             Spacer(minLength: 8)
-            Text(signedBytes(row.delta)).fontWeight(.bold).monospacedDigit()
-                .foregroundStyle(Color(red: 0.6, green: 0.27, blue: 0.03))
+            Text(signedBytes(row.delta)).font(Theme.mono(13, .semibold)).foregroundStyle(Theme.abnormalText)
             if !compact {
                 Button(L("Show", "Xem")) { model.show(row) }
+                    .controlSize(.small)
                     .secondaryActionStyle()
                 Button(L("Ignore", "Bỏ qua")) { model.ignore(row) }
-                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .buttonStyle(ThemeButtonStyle(kind: .ghost))
                     .help(L("Hide until it grows further", "Ẩn cho tới khi tăng thêm"))
             }
         }
         .padding(.vertical, compact ? 8 : 12)
         .padding(.horizontal, compact ? 10 : 14)
-        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .contentSurface(cornerRadius: compact ? 10 : 14)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// The disk as one bar: projects, caches, Docker, everything else (striped) and free space. A part
-/// opens its page.
-private struct BreakdownBar: View {
-    let model: AppModel
-    let total: Int64
-    let parts: [(MainSection?, Int64)]?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let parts {
-                GeometryReader { geometry in
-                    let visible = parts.filter { $0.1 > 0 }
-                    let width = geometry.size.width - CGFloat(max(0, visible.count - 1)) * 2
-                    HStack(spacing: 2) {
-                        ForEach(Array(visible.enumerated()), id: \.offset) { _, part in
-                            segment(part.0, bytes: part.1)
-                                .frame(width: max(2, width * CGFloat(part.1) / CGFloat(total)))
-                        }
-                    }
-                }
-                .frame(height: 22)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                Text(L("Click a color, or an item in the sidebar, to see that group", "Bấm một màu, hoặc mục ở sidebar, để xem chi tiết nhóm đó"))
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Text(L("Measuring the disk…", "Đang đo ổ đĩa…")).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func segment(_ section: MainSection?, bytes: Int64) -> some View {
-        if let section {
-            Button {
-                model.selectedSection = section
-            } label: {
-                Rectangle().fill(section == .rest ? Color.secondary.opacity(0.3) : section.color)
-                    .overlay { if section == .rest { Hatch() } }
-            }
-            .buttonStyle(.plain)
-            .help("\(section.title) · \(ByteFormat.string(bytes))")
-            .accessibilityLabel("\(section.title) \(ByteFormat.string(bytes))")
-        } else {
-            Rectangle().fill(Color.secondary.opacity(0.12))
-                .help(L("Free · \(ByteFormat.string(bytes))", "Trống · \(ByteFormat.string(bytes))"))
-        }
     }
 }

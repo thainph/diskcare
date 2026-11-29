@@ -21,11 +21,11 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// Same color as the section's part of the breakdown bar.
     var color: Color {
         switch self {
-        case .overview: .primary
-        case .projects: SpaceSource.projects.color
-        case .caches: SpaceSource.caches.color
-        case .docker: SpaceSource.docker.color
-        case .rest: Color.secondary.opacity(0.5)
+        case .overview: Theme.primary
+        case .projects: Theme.projects
+        case .caches: Theme.caches
+        case .docker: Theme.docker
+        case .rest: Theme.rest
         }
     }
 
@@ -59,49 +59,130 @@ struct MainWindow: View {
     static let windowID = "main"
 
     @Bindable var model: AppModel
-    @Environment(\.openWindow) private var openWindow
+    /// The window is on screen and the app active: ambient motion may run.
+    @State private var isActive = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $model.selectedSection) {
-                ForEach(MainSection.allCases) { section in
-                    SidebarRow(model: model, section: section).tag(section)
+        let section = model.selectedSection ?? .overview
+        ZStack {
+            AuroraBackground()
+            HStack(spacing: 0) {
+                Sidebar(model: model, section: section)
+                VStack(spacing: 0) {
+                    PageHeader(model: model, section: section)
+                    PageStack(model: model, section: section)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        // Always visible without scrolling: pinned to the bottom of the window. Its own view, so a
+                        // checkbox or a progress update re-renders the bar, not the window.
+                        .safeAreaInset(edge: .bottom, spacing: 0) { BottomBar(model: model, section: section) }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 250, ideal: 260)
-            .safeAreaInset(edge: .bottom) { MonitoringStatus().padding(10) }
-        } detail: {
-            let section = model.selectedSection ?? .overview
-            PageStack(model: model, section: section)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(Palette.pageBackground.ignoresSafeArea())
-                // Always visible without scrolling: pinned to the bottom of the window. Its own view, so a
-                // checkbox or a progress update re-renders the bar, not the window.
-                .safeAreaInset(edge: .bottom, spacing: 0) { BottomBar(model: model, section: section) }
-                .navigationTitle(section.title)
-                // Each page has its own header: no second title in the toolbar.
-                .toolbar(removing: .title)
-                .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-                .toolbar {
-                    if #available(macOS 26.0, *) {
-                        ToolbarSpacer(.flexible)
-                    }
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        ScanToolbarStatus(model: model)
-                        ScanNowButton(model: model)
-                        Button {
-                            openWindow(id: SettingsView.windowID)
-                        } label: {
-                            Label(L("Settings", "Cài đặt"), systemImage: "gearshape")
-                        }
-                        .help(L("Settings", "Cài đặt"))
-                    }
-                }
         }
-        .frame(minWidth: 900, minHeight: 620)
+        .ignoresSafeArea(.container, edges: .top)
+        .foregroundStyle(Theme.foreground)
+        .background(WindowActivityReader { isActive = $0 })
+        .environment(\.ambientMotion, isActive && !reduceMotion)
+        .frame(minWidth: 960, minHeight: 640)
         .sheet(item: $model.reviewRequest) { ReviewSheet(model: model, request: $0) }
         .doctorDialogs(model.doctor) { [model] in model.report }
         .id(model.settings.language)
+    }
+}
+
+/// The window background: the theme color and the aurora, drawn once per size and appearance and drifting
+/// very slowly (18 s each way) only while ambient motion is on.
+struct AuroraBackground: View {
+    var drifts = true
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack {
+            Theme.background
+            GeometryReader { geometry in
+                // 15% larger on every side so the drift never shows an edge.
+                AmbientArtLayer(kind: .aurora(dark: colorScheme == .dark),
+                                animation: drifts ? .drift(dx: -0.04, dy: 0.03, scale: 1.08, period: 18) : .none,
+                                resolution: 0.25)
+                    .frame(width: geometry.size.width * 1.3, height: geometry.size.height * 1.3)
+                    .offset(x: -geometry.size.width * 0.15, y: -geometry.size.height * 0.15)
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Glass sidebar: logo, the five sections with their glowing color dots and sizes, and the monitoring pill.
+private struct Sidebar: View {
+    let model: AppModel
+    let section: MainSection
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Room for the traffic lights.
+            Color.clear.frame(height: 38)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(nsColor: NSColor(hex: 0x6D5DFC)), Color(nsColor: NSColor(hex: 0x22D3EE))],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .shadow(color: Color(nsColor: NSColor(hex: 0x6D5DFC, alpha: 0.55)), radius: 9)
+                    Image(systemName: "cylinder.split.1x2").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                }
+                .frame(width: 32, height: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("DiskCare").font(Theme.font(14, .bold))
+                    Text("Disk care for developers").font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                }
+            }
+            .padding(.horizontal, 16).padding(.bottom, 18)
+            .accessibilityElement(children: .combine)
+            VStack(spacing: 3) {
+                ForEach(Array(MainSection.allCases.enumerated()), id: \.element) { index, item in
+                    SidebarRow(model: model, section: item, isSelected: item == section)
+                        .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                }
+            }
+            .padding(.horizontal, 8)
+            Spacer(minLength: 12)
+            MonitoringStatus(model: model)
+                .padding(.horizontal, 10).padding(.bottom, 14)
+        }
+        .frame(width: 220)
+        .frame(maxHeight: .infinity)
+        .background(Theme.sidebar)
+        .overlay(alignment: .trailing) { Rectangle().fill(Theme.glassBorder).frame(width: 1) }
+    }
+}
+
+/// Fixed header of the shown page: title, its size, the scan status, Scan now and Settings.
+private struct PageHeader: View {
+    let model: AppModel
+    let section: MainSection
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(section.title).font(Theme.font(14, .semibold)).lineLimit(1).fixedSize().accessibilityAddTraits(.isHeader)
+            SectionSize(model: model, section: section).layoutPriority(-1)
+            Spacer(minLength: 8)
+            ScanHeaderStatus(model: model)
+            ScanNowButton(model: model)
+            Button {
+                openWindow(id: SettingsView.windowID)
+            } label: {
+                Image(systemName: "gearshape").font(.system(size: 13, weight: .medium)).frame(width: 14)
+            }
+            .secondaryActionStyle()
+            .help(L("Settings", "Cài đặt"))
+            .accessibilityLabel(L("Settings", "Cài đặt"))
+        }
+        .padding(.horizontal, 24)
+        .frame(height: 52)
+        .padding(.top, 6)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
     }
 }
 
@@ -184,19 +265,18 @@ private struct BottomBar: View {
     }
 }
 
-/// The running scan's step, or when the last one finished. Only this view follows the scan progress. Its
-/// size never changes (fixed text width, spinner slot kept): a toolbar item that resizes makes the whole
-/// toolbar lay out again, 15-25 ms at each scan step.
-private struct ScanToolbarStatus: View {
+/// The running scan's step, or when the last one finished. Only this view follows the scan progress; its
+/// width is fixed so the header never lays out again at each step.
+private struct ScanHeaderStatus: View {
     let model: AppModel
 
     var body: some View {
         let status = model.scanStatus
         HStack(spacing: 8) {
             Text(status.map { "\($0.title) (\($0.step)/\($0.totalSteps))" } ?? model.lastScanText)
-                .font(.caption).foregroundStyle(.secondary)
+                .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                 .lineLimit(1).truncationMode(.middle)
-                .frame(width: 280, alignment: .trailing)
+                .frame(width: 200, alignment: .trailing)
             ZStack {
                 if status != nil { ProgressView().controlSize(.small) }
             }
@@ -210,121 +290,169 @@ private struct ScanNowButton: View {
     let model: AppModel
 
     var body: some View {
-        Button(L("Scan now", "Quét ngay")) { model.scan() }
-            .help(L("Scan your home folder, caches and Docker again", "Quét lại thư mục nhà, cache và Docker"))
-            .disabled(model.isScanning || model.isCleaning)
+        Button {
+            model.scan()
+        } label: {
+            Label(L("Scan now", "Quét ngay"), systemImage: "arrow.clockwise").labelStyle(.titleAndIcon)
+        }
+        .secondaryActionStyle()
+        .help(L("Scan your home folder, caches and Docker again", "Quét lại thư mục nhà, cache và Docker"))
+        .disabled(model.isScanning || model.isCleaning)
     }
 }
 
-/// Swatch, name, abnormal badge (Overview) and size, like a legend of the breakdown bar.
+/// A section: glowing color dot (a gauge for the Overview), name, abnormal badge or size. The shown one
+/// has a soft gradient and a glowing bar on its left.
 private struct SidebarRow: View {
     let model: AppModel
     let section: MainSection
+    let isSelected: Bool
 
     var body: some View {
-        HStack(spacing: 10) {
-            swatch
-            Text(section.title).lineLimit(1)
-            Spacer(minLength: 4)
-            if section == .overview {
-                let abnormal = model.abnormalRows.count
-                if abnormal > 0 {
-                    Text("\(abnormal)")
-                        .font(.caption2.weight(.bold)).monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(Color.orange, in: Capsule())
-                        .accessibilityLabel(L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường"))
-                }
-            } else if let bytes = model.size(of: section) {
-                Text(ByteFormat.string(bytes)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        Button {
+            model.selectedSection = section
+        } label: {
+            HStack(spacing: 10) {
+                marker
+                Text(section.title).lineLimit(1)
+                    .font(Theme.font(14, isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.foreground : Theme.foreground.opacity(0.82))
+                Spacer(minLength: 4)
+                trailing
             }
+            .padding(.horizontal, 10)
+            .frame(height: 38)
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(colors: [Theme.primary.opacity(0.28), Theme.primary.opacity(0.06)], startPoint: .leading, endPoint: .trailing))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.primary.opacity(0.22), lineWidth: 1))
+                }
+            }
+            .overlay(alignment: .leading) {
+                if isSelected {
+                    UnevenRoundedRectangle(bottomTrailingRadius: 3, topTrailingRadius: 3)
+                        .fill(Theme.primary)
+                        .frame(width: 3, height: 20)
+                        .shadow(color: Theme.primary, radius: 5)
+                        .offset(x: -8)
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 3)
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     @ViewBuilder
-    private var swatch: some View {
-        switch section {
-        case .overview:
-            Circle().strokeBorder(Color.primary, lineWidth: 2).frame(width: 10, height: 10)
-        case .rest:
-            RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.25))
-                .overlay { Hatch() }
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-                .frame(width: 10, height: 10)
-        default:
-            RoundedRectangle(cornerRadius: 3).fill(section.color).frame(width: 10, height: 10)
+    private var marker: some View {
+        if section == .overview {
+            Image(systemName: "gauge.with.dots.needle.33percent").font(.system(size: 14, weight: .medium)).frame(width: 15)
+        } else {
+            let color = section.color
+            Circle().fill(color).frame(width: 8, height: 8)
+                .shadow(color: section == .rest ? .clear : color, radius: 4)
+                .frame(width: 15)
+        }
+    }
+
+    @ViewBuilder
+    private var trailing: some View {
+        if section == .overview {
+            let abnormal = model.abnormalRows.count
+            if abnormal > 0 {
+                Text("\(abnormal)")
+                    .font(Theme.font(10, .heavy)).monospacedDigit()
+                    .foregroundStyle(Color(nsColor: NSColor(hex: 0x1F0E00)))
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 18, minHeight: 18)
+                    .background(Theme.abnormal, in: Capsule())
+                    .shadow(color: Theme.abnormal.opacity(0.7), radius: 5)
+                    .accessibilityLabel(L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường"))
+            }
+        } else if let bytes = model.size(of: section) {
+            Text(ByteFormat.compact(bytes)).font(Theme.mono(11)).foregroundStyle(Theme.mutedForeground)
+                .fixedSize()
         }
     }
 }
 
-/// Sidebar footer: is DiskCare actually watching the disk?
+/// Sidebar footer: is DiskCare actually watching the disk? A breathing green dot and when it last scanned.
 struct MonitoringStatus: View {
+    let model: AppModel
     private let launchAtLogin = LaunchAtLogin.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Circle().fill(isOn ? Color.green : Color.orange).frame(width: 8, height: 8)
-                Text(isOn ? L("Monitoring continuously", "Đang theo dõi liên tục") : L("Monitoring paused", "Chưa theo dõi liên tục"))
-                    .font(.caption)
+                BreathingDot(color: isOn ? Theme.success : Theme.abnormal)
+                Text(isOn ? L("Monitoring", "Đang theo dõi") : L("Monitoring paused", "Chưa theo dõi liên tục"))
+                    .font(Theme.font(11)).lineLimit(1)
+                Spacer(minLength: 4)
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    Text(model.lastScanShortText).font(Theme.mono(10)).foregroundStyle(Theme.mutedForeground)
+                }
             }
             if !isOn {
                 Button(launchAtLogin.requiresApproval ? L("Open Login Items", "Mở Mục đăng nhập") : L("Turn on", "Bật"), action: launchAtLogin.fix)
                     .controlSize(.small)
+                    .secondaryActionStyle()
                 if let error = launchAtLogin.lastError {
-                    Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    Text(error).font(Theme.font(11)).foregroundStyle(Theme.destructive).fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .onAppear { launchAtLogin.refresh() }
-        .padding(10)
+        .padding(.horizontal, 12).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentSurface(cornerRadius: 10)
+        .contentSurface(cornerRadius: 12)
     }
 
     private var isOn: Bool { !launchAtLogin.needsAttention }
 }
 
-/// Shared page scaffold: the section's title and size, then scrolling content with consistent padding.
+/// Shared page scaffold: scrolling content with consistent padding (the title is in the window header).
 struct Page<Content: View>: View {
     let model: AppModel
     let section: MainSection
-    /// After the size: "6 repos with worktrees · 166 worktrees, 29 stale".
-    var detail: String?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(section.title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
-                    SectionSize(model: model, section: section, detail: detail)
-                }
                 content()
             }
             .padding(Metrics.pagePadding)
-            .frame(maxWidth: 1120, alignment: .leading)
+            .frame(maxWidth: 1180, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .scrollContentBackground(.hidden)
     }
 }
 
-/// The section's size as in the breakdown bar. Its own view: the size follows every report and free
-/// space, and the page body should not.
+/// The section's size as in the breakdown bar (and, for projects, its worktrees), as a header chip.
 private struct SectionSize: View {
     let model: AppModel
     let section: MainSection
-    let detail: String?
 
     var body: some View {
-        ShownValue(read: { model.size(of: section) }) { bytes in
-            let text = ([bytes.map(ByteFormat.string)] + [detail]).compactMap { $0 }.joined(separator: " · ")
-            if !text.isEmpty {
-                Text(text).foregroundStyle(.secondary).monospacedDigit()
-            }
+        let parts = [model.size(of: section).map(ByteFormat.string), section == .projects ? worktrees : nil].compactMap { $0 }
+        if !parts.isEmpty {
+            Text(parts.joined(separator: " · "))
+                .font(Theme.font(11, .semibold)).monospacedDigit()
+                .lineLimit(1).truncationMode(.tail)
+                .foregroundStyle(Theme.mutedForeground)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .background(Theme.muted, in: Capsule())
         }
+    }
+
+    private var worktrees: String? {
+        let projects = model.projects
+        guard !projects.repositories.isEmpty else { return nil }
+        return L("\(projects.linkedWorktrees.count) worktrees, \(projects.staleWorktreeCount) stale",
+                 "\(projects.linkedWorktrees.count) worktree, \(projects.staleWorktreeCount) cũ")
     }
 }
 
