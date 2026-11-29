@@ -57,8 +57,9 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
     /// Why DiskCare leaves this checkout alone (not measured, never cleaned): in a folder the user excluded,
     /// or gone from a volume that may just be unmounted. Nil for normal checkouts.
     public let unavailableReason: String?
-    /// Ignored files `git worktree remove` would delete and no tool rebuilds (`.env.local`, a dev database),
-    /// read for finished, clean worktrees only; nil when not read. Any of them blocks whole-worktree removal.
+    /// Ignored files `git worktree remove` deletes with the worktree beyond build folders (`.env.local`,
+    /// `.claude/`, plans): listed in the review so the user sees them, never a reason to refuse (anything
+    /// inside the worktree folder may go). Read for clean worktrees only; nil when not read.
     public let ignoredUserFiles: [String]?
 
     public init(
@@ -116,19 +117,49 @@ public struct WorktreeInfo: Sendable, Codable, Identifiable, Equatable {
         branchState.mergedInto != nil || branchState.squashMergedInto != nil || branchState.upstreamGone != nil
     }
 
-    /// `git worktree remove` without `--force` loses nothing: the branch is finished (an idle-only worktree
-    /// gets its build folders cleaned, never removed), the worktree is clean and unlocked, it holds no ignored
-    /// file a tool cannot rebuild (git deletes those, bypassing the Trash), and it is on a branch (a detached
-    /// HEAD's commits would only be reachable from the removed worktree).
-    public var isRemovable: Bool {
-        !isMain && !isPrunable && !isLocked && unavailableReason == nil && uncommittedChanges == 0 && isFinished
-            && ignoredUserFiles?.isEmpty == true
-            && (!isDetached || branchState.mergedInto != nil || branchState.squashMergedInto != nil)
+    /// Why `git worktree remove` (never `--force`) of this checkout is refused; nil when a removal picked by
+    /// hand is allowed: a linked worktree, not locked, no uncommitted tracked or untracked changes (git refuses
+    /// those), on a branch or merged. Ignored files inside it go with it. The branch and its commits are kept,
+    /// so an unmerged branch is allowed by hand; automatic suggestions also need `isFinished` (`isRemovable`).
+    public var manualRemovalBlocker: WorktreeRemovalBlocker? {
+        if isMain { return .mainCheckout }
+        if let reason = unavailableReason { return .unavailable(reason) }
+        if isPrunable { return .missing }
+        if isLocked { return .locked }
+        guard let changes = uncommittedChanges else { return .unknownState }
+        if changes > 0 { return .uncommittedChanges(changes) }
+        // A detached HEAD's commits would only be reachable from the removed worktree.
+        if isDetached, branchState.mergedInto == nil, branchState.squashMergedInto == nil { return .detachedUnmerged }
+        return nil
     }
 
-    /// Finished and clean, but holding ignored files nobody can rebuild: shown with them, not offered for removal.
-    public var isBlockedByIgnoredFiles: Bool {
-        !isMain && isFinished && uncommittedChanges == 0 && !(ignoredUserFiles?.isEmpty ?? true)
+    /// Offered automatically: safe to remove (`manualRemovalBlocker` is nil) and the branch is finished
+    /// (merged, squash-merged, upstream gone). Idle-only worktrees get build cleanup suggested instead.
+    public var isRemovable: Bool { manualRemovalBlocker == nil && isFinished }
+
+}
+
+/// Why a worktree cannot be removed (`WorktreeInfo.manualRemovalBlocker`).
+public enum WorktreeRemovalBlocker: Sendable, Equatable {
+    case mainCheckout
+    case unavailable(String)
+    case missing
+    case locked
+    /// `git status` could not be read (or ignored files were not listed).
+    case unknownState
+    case uncommittedChanges(Int)
+    case detachedUnmerged
+
+    public var text: String {
+        switch self {
+        case .mainCheckout: "main checkout"
+        case .unavailable(let reason): reason
+        case .missing: "folder missing (prune instead)"
+        case .locked: "locked"
+        case .unknownState: "git state unknown"
+        case .uncommittedChanges(let count): "\(count) uncommitted changes"
+        case .detachedUnmerged: "detached HEAD with unmerged commits"
+        }
     }
 }
 

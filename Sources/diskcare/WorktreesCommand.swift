@@ -61,9 +61,6 @@ struct Worktrees: ParsableCommand {
                     if worktree.isDirty { state.append("dirty") }
                     if worktree.isLocked { state.append("locked") }
                     if let reason = worktree.unavailableReason { state.append(reason) }
-                    if worktree.isBlockedByIgnoredFiles, let files = worktree.ignoredUserFiles {
-                        state.append("keeps ignored " + files.prefix(2).joined(separator: " ") + (files.count > 2 ? "…" : ""))
-                    }
                     if staleness.isStale, worktree.isRemovable { state.append("removable") }
                     if staleness.isStale { state.insert("STALE", at: 0) }
                     return [

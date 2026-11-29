@@ -2,98 +2,21 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
-/// Where reclaimable space comes from. One color per source, used consistently in bars, legends and sidebar.
-enum SpaceSource: String, CaseIterable, Identifiable {
+/// One color per source, used consistently in the sidebar and the breakdown bar.
+enum SpaceSource {
     case projects, caches, docker
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .projects: L("Project build files", "File build của dự án")
-        case .caches: L("Developer caches", "Cache cho lập trình")
-        case .docker: "Docker"
-        }
-    }
-
-    /// Plain-language explanation shown under the title.
-    var explanation: String {
-        switch self {
-        case .projects: L("node_modules, .terraform, build output of projects you haven't touched recently",
-                          "node_modules, .terraform, output build của dự án lâu không đụng tới")
-        case .caches: L("Package manager, browser and Xcode caches that tools re-download when needed",
-                        "Cache của trình quản lý gói, trình duyệt và Xcode, công cụ tự tải lại khi cần")
-        case .docker: L("Unused images, build cache and stopped containers (volumes with data are listed separately)",
-                        "Image không dùng, build cache và container đã dừng (volume có dữ liệu được liệt kê riêng)")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .projects: "folder"
-        case .caches: "archivebox"
-        case .docker: "shippingbox"
-        }
-    }
 
     var color: Color {
         switch self {
-        case .projects: .blue
-        case .caches: .purple
-        case .docker: .teal
-        }
-    }
-
-    var filter: CleanupFilter {
-        switch self {
-        case .projects: .projects
-        case .caches: .caches
-        case .docker: .docker
+        case .projects: Color(red: 0.04, green: 0.39, blue: 0.81)
+        case .caches: Color(red: 0.05, green: 0.58, blue: 0.53)
+        case .docker: Color(red: 0.49, green: 0.23, blue: 0.93)
         }
     }
 }
 
-/// Consistent page header: title, one-line purpose, headline number and the page's primary action.
-struct PageHeader<Actions: View>: View {
-    let title: String
-    let subtitle: String
-    var value: String?
-    var valueCaption: String?
-    @ViewBuilder var actions: () -> Actions
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.title2.weight(.semibold))
-                // Bounded height: the header is pinned outside the scroll view, so text that wraps
-                // freely would make the window's minimum size depend on its width.
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .help(subtitle)
-            }
-            Spacer(minLength: 12)
-            if let value {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(value).font(.system(size: 24, weight: .semibold, design: .rounded)).monospacedDigit()
-                    if let valueCaption {
-                        Text(valueCaption).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            actions()
-        }
-    }
-}
-
-extension PageHeader where Actions == EmptyView {
-    init(title: String, subtitle: String, value: String? = nil, valueCaption: String? = nil) {
-        self.init(title: title, subtitle: subtitle, value: value, valueCaption: valueCaption) { EmptyView() }
-    }
-}
-
-/// Card container with an optional title, used for every content block in the main window.
-/// Content sits on a mostly opaque layer so text keeps its contrast over the translucent window;
-/// controls that float above content (sidebar, toolbar, action bar) use real Liquid Glass.
+/// Card container with an optional title, used for content blocks in the main window. Content sits on
+/// an opaque layer so text keeps its contrast whatever is behind the window.
 struct Card<Content: View>: View {
     var title: String?
     var systemImage: String?
@@ -143,18 +66,6 @@ extension View {
             .shadow(color: .black.opacity(0.04), radius: 2, y: 1)
     }
 
-    /// Liquid Glass on macOS 26, a thin material before it: for controls floating above content.
-    @ViewBuilder
-    func glassSurface(cornerRadius: CGFloat = 22, interactive: Bool = false) -> some View {
-        if #available(macOS 26.0, *) {
-            glassEffect(interactive ? .regular.interactive() : .regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        } else {
-            background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(.white.opacity(0.35), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.12), radius: 14, y: 6)
-        }
-    }
-
     /// The page's main action: the system's accent-colored button. (`.glassProminent` turns
     /// near-black when disabled and loses the accent color on content backgrounds.)
     func primaryActionStyle() -> some View {
@@ -166,40 +77,14 @@ extension View {
     }
 }
 
-/// How safe it is to clean something; drives grouping, preselection and confirmation everywhere.
-enum SafetyTier: Int, CaseIterable, Identifiable {
+/// How safe it is to clean a cache; drives grouping and preselection on the Caches page.
+enum SafetyTier {
     /// Re-created automatically (pure caches): preselected.
     case safe
-    /// Needs a re-download or rebuild: picked by hand, confirmed once.
+    /// Needs a re-download or rebuild: picked by hand.
     case rebuild
     /// Never cleaned by DiskCare.
     case reportOnly
-
-    var id: Int { rawValue }
-
-    var title: String {
-        switch self {
-        case .safe: L("Safe", "An toàn")
-        case .rebuild: L("Needs re-download or rebuild", "Cần tải lại hoặc build lại")
-        case .reportOnly: L("Report only", "Chỉ xem")
-        }
-    }
-
-    var badge: String {
-        switch self {
-        case .safe: L("Re-created automatically", "Tự tạo lại")
-        case .rebuild: L("Pick by hand", "Chọn thủ công")
-        case .reportOnly: L("Never cleaned by DiskCare", "DiskCare không bao giờ xoá")
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .safe: .green
-        case .rebuild: .orange
-        case .reportOnly: .secondary
-        }
-    }
 }
 
 /// Disk state in words and color (color never alone).
@@ -258,25 +143,6 @@ struct RingGauge: View {
     }
 }
 
-/// Small text badge; color is always paired with a label (never color alone).
-struct Badge: View {
-    let text: String
-    var color: Color = .secondary
-    var systemImage: String?
-
-    var body: some View {
-        HStack(spacing: 3) {
-            if let systemImage { Image(systemName: systemImage) }
-            Text(text)
-        }
-        .font(.caption2.weight(.medium))
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .foregroundStyle(color)
-        .background(color.opacity(0.12), in: Capsule())
-    }
-}
-
 /// Result feedback after an action (success or failure), dismissible.
 struct StatusBanner: View {
     let message: String
@@ -297,74 +163,6 @@ struct StatusBanner: View {
         }
         .padding(10)
         .background((isError ? Color.orange : Color.green).opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-/// Horizontal stacked bar of the startup disk: used (other), reclaimable per source, free.
-/// A stacked bar is easier to read than a pie for part-to-whole with a legend.
-struct DiskUsageBar: View {
-    let totalBytes: Int64
-    let freeBytes: Int64
-    let reclaimable: [(SpaceSource, Int64)]
-    var height: CGFloat = 14
-    var showsLegend = true
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            GeometryReader { geometry in
-                HStack(spacing: 1) {
-                    segment(Color.secondary.opacity(0.45), otherUsed, width: geometry.size.width)
-                    ForEach(reclaimable, id: \.0) { source, bytes in
-                        segment(source.color, bytes, width: geometry.size.width)
-                    }
-                    segment(Color.secondary.opacity(0.12), freeBytes, width: geometry.size.width)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: height / 3))
-            }
-            .frame(height: height)
-            .accessibilityElement()
-            .accessibilityLabel(L("Disk: \(ByteFormat.string(freeBytes)) free of \(ByteFormat.string(totalBytes))",
-                                  "Ổ đĩa: trống \(ByteFormat.string(freeBytes)) trên \(ByteFormat.string(totalBytes))"))
-
-            if showsLegend {
-                HStack(spacing: 14) {
-                    legend(Color.secondary.opacity(0.45), L("Other used", "Đã dùng khác"), otherUsed)
-                    ForEach(reclaimable, id: \.0) { source, bytes in
-                        legend(source.color, source.title, bytes)
-                    }
-                    legend(Color.secondary.opacity(0.2), L("Free", "Trống"), freeBytes)
-                }
-                .font(.caption)
-            }
-        }
-    }
-
-    private var otherUsed: Int64 {
-        max(0, totalBytes - freeBytes - reclaimable.reduce(0) { $0 + $1.1 })
-    }
-
-    private func segment(_ color: Color, _ bytes: Int64, width: CGFloat) -> some View {
-        let fraction = totalBytes > 0 ? CGFloat(bytes) / CGFloat(totalBytes) : 0
-        return Rectangle().fill(color).frame(width: max(0, fraction * width - 1))
-    }
-
-    private func legend(_ color: Color, _ title: String, _ bytes: Int64) -> some View {
-        HStack(spacing: 4) {
-            RoundedRectangle(cornerRadius: 2).fill(color).frame(width: 9, height: 9)
-            Text(title).foregroundStyle(.secondary)
-            Text(ByteFormat.string(bytes)).monospacedDigit()
-        }
-    }
-}
-
-/// Human wording for "days since last activity".
-func idleText(_ days: Int?) -> String {
-    guard let days else { return L("never used", "chưa dùng") }
-    switch days {
-    case 0: return L("active today", "dùng hôm nay")
-    case 1: return L("unused 1 day", "1 ngày không dùng")
-    case 2..<60: return L("unused \(days) days", "\(days) ngày không dùng")
-    default: return L("unused \(days / 30) months", "\(days / 30) tháng không dùng")
     }
 }
 

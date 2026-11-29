@@ -22,7 +22,10 @@ final class AppModel {
 
     private(set) var report: ScanReport? {
         // Worktree discovery replaces the report without changing `scannedAt`: drop memoized derivations.
-        didSet { planCache = nil; manualCache = nil; worktreeCache = nil }
+        didSet {
+            planCache = nil; manualCache = nil; worktreeCache = nil
+            pruneSelections()
+        }
     }
     /// What the last project scan of this session covered (exclusions for the explorer and the watcher).
     @ObservationIgnored private(set) var scanScope: HomeScanScope?
@@ -34,27 +37,23 @@ final class AppModel {
     private(set) var isScanning = false
     private(set) var isCleaning = false
     private(set) var lastCleanupMessage: String?
-    /// Project plan items the user ticked; kept across rescans by path. Rebuilding is never
-    /// preselected: the user picks projects by hand.
+    /// Build folders ticked on the Projects page (artifact paths), kept across rescans by path.
     var selectedPlanPaths: Set<String> = []
-    /// The review sheet (one confirmation for everything selected) is open.
-    var isReviewing = false
-    /// Part of the All items tab shown (All, Projects, Caches, Docker).
-    var cleanupFilter: CleanupFilter = .all
-    /// Search text of the All items tab; set when a row elsewhere jumps to one item.
-    var cleanupSearch = ""
-    /// All items tab: only items that grew over the growth period.
-    var growingOnly = false
-    /// Tab shown in Details.
-    var detailsTab: DetailsTab = .all
-    /// Prevention check to scroll to and highlight (from a growth row's "Prevent").
-    var preventionHighlight: String?
-    /// Docker parts picked for the review sheet: build cache (safe) and unused images, stopped
-    /// containers and anonymous volumes (re-downloaded when needed).
-    var selectedDockerBuildCache = false
-    var selectedDockerImages = false
-    /// Overview "Clean up" checkboxes the user changed (row id → checked); others keep their default.
-    var overviewPicks: [String: Bool] = [:]
+    /// Worktrees ticked on the Projects page (paths).
+    var worktreeSelection: Set<String> = []
+    /// Repository cards expanded on the Projects page (main checkout or repository paths).
+    var expandedRepositories: Set<String> = []
+    /// Repository card to scroll to once (an abnormal row's "Show").
+    var worktreeFocus: String?
+    /// Docker parts ticked on the Docker page; the build cache is preselected.
+    var dockerSelection = DockerCleanupSelection()
+    /// Safe cache ids already offered once (ticked or not), so a rescan does not tick them again.
+    @ObservationIgnored var seenSafeCacheIDs: Set<String> = []
+    @ObservationIgnored var sawDockerBuildCache = false
+    /// The review sheet: exactly what one confirmation cleans.
+    var reviewRequest: ReviewRequest?
+    /// Prevention checks, shown inline where they help (repository cards, Caches, Docker).
+    let doctor = DoctorModel()
 
     // Selection state exposed as key paths (`$model[planSelected: path]`). Closure-based
     // `Binding(get:set:)` of Bool crashes the Swift 6.3 optimizer with the macOS 26 SDK.
@@ -64,28 +63,9 @@ final class AppModel {
         set { if newValue { selectedPlanPaths.insert(path) } else { selectedPlanPaths.remove(path) } }
     }
 
-    /// Several caches and projects ticked together (a tier's select-all checkbox).
-    struct SelectionGroup: Hashable {
-        var cacheIDs: [String]
-        var projectPaths: [String]
+    var selectedSection: MainSection? = .overview {
+        didSet { if selectedSection == nil { selectedSection = oldValue } }
     }
-
-    subscript(allSelected group: SelectionGroup) -> Bool {
-        get {
-            !(group.cacheIDs.isEmpty && group.projectPaths.isEmpty)
-                && group.cacheIDs.allSatisfy(caches.selection.contains) && group.projectPaths.allSatisfy(selectedPlanPaths.contains)
-        }
-        set {
-            if newValue {
-                caches.selection.formUnion(group.cacheIDs)
-                selectedPlanPaths.formUnion(group.projectPaths)
-            } else {
-                caches.selection.subtract(group.cacheIDs)
-                selectedPlanPaths.subtract(group.projectPaths)
-            }
-        }
-    }
-    var selectedSection: MainSection? = .overview
 
     private var scheduler: NSBackgroundActivityScheduler?
     @ObservationIgnored private var spaceMonitor: Task<Void, Never>?
@@ -107,6 +87,8 @@ final class AppModel {
             return (caches.report, await satisfiedChecks())
         }
         settings.didChangeGrowthSensitivity = { [weak self] in self?.growth.sensitivity = $0 }
+        growth.notificationsEnabled = settings.notifyGrowth
+        settings.didChangeNotifyGrowth = { [weak self] in self?.growth.notificationsEnabled = $0 }
         // Persist the FSEvents position so changes made while the app is closed are replayed next launch.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.growth.stopWatching() }
@@ -161,6 +143,7 @@ final class AppModel {
     }
 
     @ObservationIgnored var worktreeCache: (key: WorktreeKey, value: WorktreeCandidates)?
+    @ObservationIgnored var duplicationCache: (scannedAt: Date, findings: [WorktreeDuplicationCheck.Finding])?
 
     // MARK: Snapshot
 
@@ -193,6 +176,8 @@ final class AppModel {
         report = snapshot.report
         dockerReport = snapshot.docker
         if let caches = snapshot.caches { self.caches.restore(caches) }
+        preselectSafe()
+        doctor.refreshIfNeeded(report: report, caches: self.caches.report)
         lastScanAt = snapshot.report?.scannedAt
         if let report { growth.startWatching(report, excludedPaths: settings.scanScope().excludedPaths) }
         // Cache titles for feed rows are known now.
@@ -200,149 +185,25 @@ final class AppModel {
         return lastScanAt.map { Date().timeIntervalSince($0) }
     }
 
-    var selectedPlan: [CleanupCandidate] {
-        selectableCandidates.filter { selectedPlanPaths.contains($0.path) }
-    }
-
-    var planBytes: Int64 { plan.reduce(0) { $0 + $1.bytes } }
-
-    /// Reclaimable space per source, in display order.
-    var reclaimable: [(SpaceSource, Int64)] {
-        [
-            (.projects, planBytes),
-            (.caches, caches.report?.safeReclaimableBytes ?? 0),
-            (.docker, dockerReport?.safeReclaimableBytes ?? 0),
-        ]
-    }
-
-    var reclaimableTotal: Int64 { reclaimable.reduce(0) { $0 + $1.1 } }
-
-    /// Size label for a source, or why there is no number yet.
-    func valueText(for source: SpaceSource, bytes: Int64, empty: String = "—") -> String {
-        if bytes > 0 { return ByteFormat.string(bytes) }
-        switch source {
-        case .projects where report == nil, .caches where caches.report == nil:
-            return isScanning ? L("pending", "đang chờ") : L("not scanned", "chưa quét")
-        case .docker where dockerReport == nil:
-            return isScanning ? L("pending", "đang chờ") : L("not scanned", "chưa quét")
-        case .docker where dockerReport?.available == false:
-            return L("not running", "chưa chạy")
-        default:
-            return empty
-        }
-    }
-
-    func selectAllPlan() { selectedPlanPaths = Set(plan.map(\.path)) }
-
-    func selectNoPlan() { selectedPlanPaths.removeAll() }
-
-    /// Quick clean from the project list: pick exactly these project items, then review.
-    func reviewProjects(_ paths: [String]) {
-        guard !paths.isEmpty else { return }
-        review(cacheIDs: [], projectPaths: paths)
-    }
-
-    /// Picks exactly these items, nothing else, then opens the review sheet.
-    func review(cacheIDs: [String], projectPaths: [String], dockerBuildCache: Bool = false, dockerImages: Bool = false) {
-        caches.selection = Set(cacheIDs)
-        selectedPlanPaths = Set(projectPaths)
-        selectedDockerBuildCache = dockerBuildCache
-        selectedDockerImages = dockerImages
-        guard selectionCount > 0 else { return }
-        isReviewing = true
-    }
-
-    /// Opens Details on a tab, optionally searching All items for one thing.
-    func showDetails(_ tab: DetailsTab, search: String? = nil) {
-        if tab != .prevention { preventionHighlight = nil }
-        detailsTab = tab
-        if let search {
-            cleanupFilter = .all
-            cleanupSearch = search
-        }
-        selectedSection = .details
-    }
-
-    /// Details › Prevention, scrolled to the check that stops this growth.
-    func showPrevention(_ checkID: String?) {
-        preventionHighlight = checkID
-        showDetails(.prevention)
-    }
-
-    /// Details › The rest, exploring the home folder right away.
-    func explainTheRest() {
-        showDetails(.rest)
-        guard !explain.isRunning else { return }
-        Task { await explainDiskUsage(priority: .userInitiated) }
-    }
-
-    /// From Prevention: review every build folder of these kinds in projects idle long enough.
-    /// Returns how many were selected (0 = nothing to review).
-    @discardableResult
-    func reviewArtifacts(kinds: Set<ArtifactKind>, minimumIdleDays: Int) -> Int {
-        let paths = Set(selectableCandidates.filter { candidate in
-            candidate.action == .deleteArtifact && candidate.kind.map(kinds.contains) == true
-                && (candidate.idleDays ?? 0) >= minimumIdleDays
-                && !settings.ignoredProjects.contains(candidate.workspacePath ?? "")
-        }.map(\.path))
-        reviewProjects(Array(paths))
-        return paths.count
-    }
-
-    /// Never suggest this project again (or undo it).
-    func setIgnored(_ path: String, _ ignored: Bool) {
-        if ignored {
-            settings.ignoredProjects.insert(path)
-            let inside = Set((manualCandidates[path] ?? []).map(\.path))
-            selectedPlanPaths.subtract(inside)
-        } else {
-            settings.ignoredProjects.remove(path)
-        }
-    }
-
     /// Docker build cache: rebuilt on the next build, so it counts as safe.
     var dockerBuildCacheBytes: Int64 { dockerReport.map { $0.available ? $0.buildCache.reclaimableBytes : 0 } ?? 0 }
 
-    /// Unused images and stopped containers: pulled or recreated when needed. Anonymous volumes are left
-    /// to the Docker tab: they can hold a database's data.
+    /// Unused images and stopped containers: pulled or recreated when needed.
     var dockerImagesBytes: Int64 {
         guard let report = dockerReport, report.available else { return 0 }
         return report.unusedImages.reduce(0) { $0 + $1.uniqueBytes } + report.stoppedContainers.reduce(0) { $0 + $1.bytes }
     }
 
-    /// "3 unused Docker images + 2 stopped containers": the same words on the Overview row and in the review.
+    /// "3 unused Docker images + 2 stopped containers": the same words on the Docker page and in the review.
     var dockerImagesTitle: String {
         let images = dockerReport?.unusedImages.count ?? 0, containers = dockerReport?.stoppedContainers.count ?? 0
-        let imageText = L("\(images) unused Docker images", "\(images) image Docker không dùng")
+        let imageText = L("\(images) unused images", "\(images) image không dùng")
         guard containers > 0 else { return imageText }
         return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
     }
 
-    /// What the selected Docker parts remove, for the review sheet to snapshot.
-    var selectedDockerSelection: DockerCleanupSelection {
-        DockerCleanupSelection(images: selectedDockerImages, buildCache: selectedDockerBuildCache, containers: selectedDockerImages)
-    }
-
-    /// What "Clean safely" cleans: caches re-created automatically and the Docker build cache.
+    /// What "Quick clean" cleans: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
-
-    /// One-click path from the menu: pick only safe caches and the Docker build cache, then review.
-    func reviewSafeClean() {
-        review(cacheIDs: caches.report?.allSafeIDs ?? [], projectPaths: [], dockerBuildCache: dockerBuildCacheBytes > 0)
-    }
-
-    var selectedDockerBytes: Int64 {
-        (selectedDockerBuildCache ? dockerBuildCacheBytes : 0) + (selectedDockerImages ? dockerImagesBytes : 0)
-    }
-
-    /// Selected projects, caches and Docker parts: one review, one confirmation, one run.
-    var selectionBytes: Int64 {
-        selectedPlan.reduce(0) { $0 + $1.bytes } + caches.selectedBytes + selectedDockerBytes
-    }
-
-    var selectionCount: Int {
-        selectedPlan.count + caches.selectedTargets.count + (selectedDockerBuildCache ? 1 : 0) + (selectedDockerImages ? 1 : 0)
-    }
 
     func dismissCleanupMessage() { lastCleanupMessage = nil }
 
@@ -362,20 +223,6 @@ final class AppModel {
     /// The effective low-space threshold for this disk (max of the GB and percentage settings).
     var lowSpaceThresholdBytes: Int64? {
         space.map { settings.spaceThresholds.lowBytes(total: $0.totalBytes) }
-    }
-
-    /// Banner text when free space is below a threshold.
-    var lowSpaceMessage: String? {
-        guard let space, let threshold = lowSpaceThresholdBytes else { return nil }
-        switch spaceLevel {
-        case .ok: return nil
-        case .low: return L("Free space is below your \(ByteFormat.string(threshold)) warning level.",
-                            "Dung lượng trống đã dưới ngưỡng cảnh báo \(ByteFormat.string(threshold)).")
-        case .critical:
-            let critical = settings.spaceThresholds.criticalBytes(total: space.totalBytes)
-            return L("Free space is critically low (below \(ByteFormat.string(critical))).",
-                     "Dung lượng trống rất thấp (dưới \(ByteFormat.string(critical))).")
-        }
     }
 
     /// "Full in ~9 days" when the trend predicts a full disk within two weeks.
@@ -473,7 +320,20 @@ final class AppModel {
         scanStatus = ScanStatus(step: 3, totalSteps: totalSteps, title: L("Measuring developer caches", "Đang đo cache"))
         progress.reset()
         await caches.refresh(priority: priority, progress: progress)
+        preselectSafe()
+        doctor.refreshIfNeeded(report: report, caches: caches.report)
         saveSnapshot()
+    }
+
+    /// Safe items start ticked on the Caches and Docker pages (re-created automatically).
+    /// Only what newly appeared: a safe item the user unticked stays unticked after the next scan.
+    func preselectSafe() {
+        let safe = Set(caches.report?.allSafeIDs ?? [])
+        caches.selection.formUnion(safe.subtracting(seenSafeCacheIDs))
+        seenSafeCacheIDs.formUnion(safe)
+        let hasBuildCache = dockerBuildCacheBytes > 0
+        if hasBuildCache, !sawDockerBuildCache { dockerSelection.buildCache = true }
+        sawDockerBuildCache = hasBuildCache
     }
 
     private func refreshStatusDetail(_ progress: ScanProgress) {
@@ -580,15 +440,16 @@ final class AppModel {
             return
         }
         guard baseline.shouldExplore(availableBytes: space.availableBytes, knownBytes: knownBytes, totalBytes: space.totalBytes),
-              let result = await explainDiskUsage(priority: .background), !result.cancelled else { return }
+              let result = await explainDiskUsage(priority: .background), !result.cancelled, settings.notifyGrowth else { return }
         let content = UNMutableNotificationContent()
         let lost = ByteFormat.string(baseline.availableBytes - space.availableBytes)
         content.title = L("\(lost) of free space went somewhere new", "\(lost) dung lượng trống đã đi đâu đó mới")
         let top = result.unexplained.prefix(3).map { "\($0.path.abbreviatingHome) \(ByteFormat.string($0.bytes))" }
         content.body = top.isEmpty
-            ? L("Your projects and caches do not explain it. Open DiskCare › Details › The rest.",
-                "Dự án và cache không giải thích được. Mở DiskCare › Chi tiết › Phần còn lại.")
-            : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ") + "."
+            ? L("Your projects and caches do not explain it. Open DiskCare › Everything else.",
+                "Dự án và cache không giải thích được. Mở DiskCare › Còn lại.")
+            : L("Largest folders outside your projects and caches: ", "Thư mục lớn nhất ngoài dự án và cache: ") + top.joined(separator: ", ")
+                + L(". See DiskCare › Everything else.", ". Xem DiskCare › Còn lại.")
         try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "explain", content: content, trigger: nil))
     }
 
@@ -656,11 +517,18 @@ final class AppModel {
             if let first = failures.first { message += L(". Failed: \(first.0) – \(first.1)", ". Lỗi: \(first.0) – \(first.1)") }
             lastCleanupMessage = message
             isCleaning = false
-            selectedPlanPaths.removeAll()
-            caches.selection.removeAll()
-            selectedDockerBuildCache = false
-            selectedDockerImages = false
-            overviewPicks.removeAll()
+            // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
+            if !projects.isEmpty {
+                selectedPlanPaths.removeAll()
+                worktreeSelection.removeAll()
+            }
+            let cleanedCaches = Set(targets.map(\.id))
+            caches.selection.subtract(cleanedCaches)
+            seenSafeCacheIDs.subtract(cleanedCaches)
+            if !dockerItems.isEmpty {
+                dockerSelection = DockerCleanupSelection()
+                sawDockerBuildCache = false
+            }
             scan(priority: .background)
         }
     }
@@ -680,7 +548,7 @@ final class AppModel {
         let policy = SpaceAlertPolicy(thresholds: settings.spaceThresholds)
         let alert = policy.evaluate(space, forecast: forecast, state: &state, now: now)
         if let data = try? JSONEncoder().encode(state) { defaults.set(data, forKey: Self.spaceAlertState) }
-        guard let alert else { return }
+        guard let alert, settings.notifyLowSpace else { return }
         Task { postSpaceAlert(alert, space: space, sources: await growth.fastestGrowing(limit: 3)) }
     }
 
@@ -705,10 +573,10 @@ final class AppModel {
         if !sources.isEmpty {
             lines.append(L("Growing fastest: ", "Tăng nhanh nhất: ") + sources.map { "\(label(for: $0)) +\(ByteFormat.string($0.delta))" }.joined(separator: ", ") + ".")
         }
-        let reclaimable = reclaimableTotal
+        let reclaimable = safeCleanBytes
         lines.append(reclaimable > 0
-            ? L("DiskCare found \(ByteFormat.string(reclaimable)) you can reclaim. Open DiskCare from the menu bar.",
-                "DiskCare tìm thấy \(ByteFormat.string(reclaimable)) có thể giải phóng. Mở DiskCare từ thanh menu.")
+            ? L("Quick clean frees \(ByteFormat.string(reclaimable)). Open DiskCare from the menu bar.",
+                "Dọn nhanh giải phóng được \(ByteFormat.string(reclaimable)). Mở DiskCare từ thanh menu.")
             : L("Open DiskCare from the menu bar to see what is using space.",
                 "Mở DiskCare từ thanh menu để xem cái gì đang chiếm chỗ."))
         content.body = lines.joined(separator: " ")

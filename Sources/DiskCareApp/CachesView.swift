@@ -80,11 +80,28 @@ final class CachesModel {
         set { setSelected(id, newValue) }
     }
 
+    /// Several ids ticked together (a row standing for its recommended parts, a group's "Select all").
+    subscript(allSelected ids: [String]) -> Bool {
+        get { !ids.isEmpty && ids.allSatisfy(selection.contains) }
+        set { if newValue { selection.formUnion(ids) } else { selection.subtract(ids) } }
+    }
+
     func setSelected(_ id: String, _ selected: Bool) {
         if selected { selection.insert(id) } else { selection.remove(id) }
     }
 
     func selectAllSafe() {
         selection = Set(report?.allSafeIDs ?? [])
+    }
+}
+
+extension CacheEntry {
+    /// Safe caches are re-created automatically; regenerable ones need a download or rebuild;
+    /// user data and caches DiskCare cannot clean are only reported.
+    var tier: SafetyTier {
+        if safety == .userData { return .reportOnly }
+        if safety == .safe && isCleanable { return .safe }
+        if items.contains(where: \.isCleanable) || isCleanable { return safety == .safe ? .safe : .rebuild }
+        return .reportOnly
     }
 }

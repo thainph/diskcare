@@ -9,12 +9,9 @@ import UserNotifications
 @Observable
 final class GrowthModel {
     let days: Int
-    /// Days of periodic free-space samples kept for the History chart.
-    let historyDays: Int
-    private(set) var report: GrowthReport?
-    /// Periodic free-space samples of the last `historyDays`, oldest first.
-    private(set) var freeHistory: [FreeSample] = []
     private(set) var errorMessage: String?
+    /// Growth notifications (abnormal growth, new worktrees); the feed and alerts are recorded either way.
+    var notificationsEnabled = true
     /// Everything that changed over `days`, reconciled with free space; nil until history has been read.
     private(set) var feed: GrowthFeed?
     /// Feed item id → its size when the user chose "Ignore" (kept in the history store).
@@ -49,10 +46,9 @@ final class GrowthModel {
     /// Acknowledgements from before they moved into the history store (temporary adapter).
     private static let legacyAcknowledgementsKey = "growthAcknowledgements"
 
-    init(store: HistoryStore? = try? HistoryStore(), days: Int = 7, historyDays: Int = 30) {
+    init(store: HistoryStore? = try? HistoryStore(), days: Int = 7) {
         self.store = store
         self.days = days
-        self.historyDays = historyDays
         if store == nil { errorMessage = L("History database unavailable", "Không mở được cơ sở dữ liệu lịch sử") }
         migrateAcknowledgements()
         acknowledged = (try? store?.acknowledgements()) ?? [:]
@@ -116,8 +112,6 @@ final class GrowthModel {
                 try store.record(sample: sample)
                 return SpaceForecast.make(samples: try store.freeSamples(since: sample.date.addingTimeInterval(-14 * 86_400)), now: sample.date)
             }.value
-            let start = sample.date.addingTimeInterval(-Double(historyDays) * 86_400)
-            freeHistory = freeHistory.filter { $0.date >= start } + [sample]
             rebuildFeed()
             return forecast
         } catch {
@@ -136,24 +130,7 @@ final class GrowthModel {
     }
 
     func reload() {
-        guard let store else { return }
-        let days = days, historyDays = historyDays
-        Task {
-            do {
-                let loaded = try await Task.detached(priority: .utility) {
-                    let now = Date()
-                    return (
-                        report: try GrowthAnalyzer.analyze(store, days: days, now: now),
-                        history: try store.freeSamples(since: now.addingTimeInterval(-Double(historyDays) * 86_400))
-                    )
-                }.value
-                report = loaded.report
-                freeHistory = loaded.history
-            } catch {
-                errorMessage = L("Could not read history: \(error)", "Không đọc được lịch sử: \(error)")
-            }
-            rebuildFeed()
-        }
+        rebuildFeed()
     }
 
     /// Starts FSEvents watching, or refreshes baselines when the roots did not change.
@@ -231,9 +208,27 @@ final class GrowthModel {
         feed?.visible(at: sensitivity, acknowledged: acknowledged)
     }
 
-    /// Shown rows marked abnormal: the Overview badge and the menu bar warning.
+    /// Shown rows marked abnormal, plus a large unknown source: the Overview badge and the menu bar warning.
     func abnormalCount(at sensitivity: GrowthSensitivity) -> Int {
-        visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0
+        (visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0)
+            + (unknownSourceBytes(at: sensitivity) == nil ? 0 : 1)
+    }
+
+    /// Acknowledgement id of the unknown source ("Ignore" on its abnormal row).
+    static let unknownSourceID = "unknown-source"
+
+    /// Lost free space no item explains, when it is as large as a new abnormal item and not ignored.
+    func unknownSourceBytes(at sensitivity: GrowthSensitivity) -> Int64? {
+        guard let feed, feed.freeSpaceCoversBaseline, feed.unexplainedBytes >= sensitivity.newItemBytes else { return nil }
+        if let ignored = acknowledged[Self.unknownSourceID], feed.unexplainedBytes - ignored < sensitivity.listMinimumBytes { return nil }
+        return feed.unexplainedBytes
+    }
+
+    /// Hides the unknown source until it grows by the sensitivity's list minimum again.
+    func acknowledgeUnknownSource(_ bytes: Int64) {
+        acknowledged[Self.unknownSourceID] = bytes
+        let id = Self.unknownSourceID
+        write { try $0.acknowledge(id: id, bytes: bytes) }
     }
 
     /// Rebuilds the feed from history off the main thread (after recordings and live alerts), at most once
@@ -280,6 +275,7 @@ final class GrowthModel {
             rebuildFeed()
         }
 
+        guard notificationsEnabled else { return }
         // One notification per folder within the cooldown, whatever restarts or replays the watcher.
         let path = alert.measurement.path, now = Date()
         if let last = notifiedAt[path], now.timeIntervalSince(last) < Self.notificationCooldown { return }

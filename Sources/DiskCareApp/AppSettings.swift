@@ -64,6 +64,18 @@ final class AppSettings {
     var dailyGrowthSummary: Bool {
         didSet { defaults.set(dailyGrowthSummary, forKey: Keys.dailyGrowthSummary) }
     }
+    /// Notify about abnormal growth and new worktrees (at the sensitivity).
+    var notifyGrowth: Bool {
+        didSet {
+            defaults.set(notifyGrowth, forKey: Keys.notifyGrowth)
+            didChangeNotifyGrowth?(notifyGrowth)
+        }
+    }
+    @ObservationIgnored var didChangeNotifyGrowth: ((Bool) -> Void)?
+    /// Notify when free space falls below `lowSpacePercent` (or the critical level).
+    var notifyLowSpace: Bool {
+        didSet { defaults.set(notifyLowSpace, forKey: Keys.notifyLowSpace) }
+    }
     /// The first-run welcome screen was completed (shown once).
     var hasCompletedWelcome: Bool {
         didSet { defaults.set(hasCompletedWelcome, forKey: Keys.hasCompletedWelcome) }
@@ -82,6 +94,8 @@ final class AppSettings {
             Keys.hasCompletedWelcome: false,
             Keys.growthSensitivity: GrowthSensitivity.default.rawValue,
             Keys.dailyGrowthSummary: true,
+            Keys.notifyGrowth: true,
+            Keys.notifyLowSpace: true,
         ])
         excludedFolders = defaults.stringArray(forKey: Keys.excludedFolders) ?? []
         droppedScanRoots = defaults.stringArray(forKey: Keys.droppedScanRoots) ?? []
@@ -97,6 +111,8 @@ final class AppSettings {
         hasCompletedWelcome = defaults.bool(forKey: Keys.hasCompletedWelcome)
         growthSensitivity = GrowthSensitivity(rawValue: defaults.integer(forKey: Keys.growthSensitivity)) ?? .default
         dailyGrowthSummary = defaults.bool(forKey: Keys.dailyGrowthSummary)
+        notifyGrowth = defaults.bool(forKey: Keys.notifyGrowth)
+        notifyLowSpace = defaults.bool(forKey: Keys.notifyLowSpace)
         ignoredProjects = Set(defaults.stringArray(forKey: Keys.ignoredProjects) ?? [])
         language = defaults.string(forKey: AppLanguage.defaultsKey).flatMap(AppLanguage.init(rawValue:)) ?? .system
         // The old "folders to scan" list: everything in home is scanned now, so only folders outside it are noted.
@@ -137,6 +153,8 @@ final class AppSettings {
         static let excludedFolders = "excludedFolders"
         static let droppedScanRoots = "droppedScanRoots"
         static let privacyScanRoots = "privacyScanRoots"
+        static let notifyGrowth = "notifyGrowth"
+        static let notifyLowSpace = "notifyLowSpace"
         static let idleDays = "idleDays"
         static let minimumArtifactMB = "minimumArtifactMB"
         static let removeMergedWorktrees = "removeMergedWorktrees"

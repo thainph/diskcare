@@ -28,20 +28,20 @@ enum SnapshotDebug {
         openMain()
         try? await Task.sleep(for: .seconds(1))
         let window = { NSApp.windows.first { $0.identifier?.rawValue.contains(MainWindow.windowID) == true } }
-        model.selectedSection = .overview
-        try? await Task.sleep(for: .seconds(3))
-        save(window: window(), to: "\(directory)/overview.png")
-        // Overview scrolled to the bottom: the "Clean up" card.
-        if let scroll = window()?.contentView.flatMap(largestScrollView) {
-            scroll.documentView?.scroll(NSPoint(x: 0, y: scroll.documentView?.isFlipped == true ? (scroll.documentView?.bounds.height ?? 0) : 0))
-            try? await Task.sleep(for: .seconds(1))
-            save(window: window(), to: "\(directory)/overview-bottom.png")
-        }
-        model.selectedSection = .details
-        for tab in DetailsTab.allCases {
-            model.detailsTab = tab
+        // Every sidebar page.
+        for section in MainSection.allCases {
+            model.selectedSection = section
             try? await Task.sleep(for: .seconds(3))
-            save(window: window(), to: "\(directory)/details-\(tab.rawValue).png")
+            save(window: window(), to: "\(directory)/\(section.rawValue).png")
+        }
+        // Projects with one repository expanded and its stale worktrees ticked (selection bar shown).
+        if let group = model.repositories.first(where: { !$0.staleWorktrees(idleDays: model.settings.idleDays).isEmpty }) {
+            model.selectStaleWorktrees(in: group)
+            model.showProjects(focus: group.id)
+            try? await Task.sleep(for: .seconds(3))
+            save(window: window(), to: "\(directory)/projects-selected.png")
+            model.worktreeSelection.removeAll()
+            model.expandedRepositories.removeAll()
         }
         let settings = NSHostingView(rootView: SettingsView(settings: model.settings, onChange: {}))
         settings.frame = NSRect(origin: .zero, size: settings.fittingSize)

@@ -2,56 +2,56 @@ import AppKit
 import DiskCareCore
 import SwiftUI
 
+/// The one navigation level: the Overview, then each part of the space breakdown.
 enum MainSection: String, CaseIterable, Identifiable {
-    case overview, details
+    case overview, projects, caches, docker, rest
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .overview: L("Overview", "Tổng quan")
-        case .details: L("Details", "Chi tiết")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .overview: "gauge.with.dots.needle.33percent"
-        case .details: "list.bullet.rectangle"
-        }
-    }
-}
-
-/// Tabs of the Details section.
-enum DetailsTab: String, CaseIterable, Identifiable {
-    case all, worktrees, history, rest, prevention
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .all: L("All items", "Tất cả mục")
-        case .worktrees: L("Worktrees", "Worktree")
-        case .history: L("History", "Lịch sử")
-        case .rest: L("The rest", "Phần còn lại")
-        case .prevention: L("Prevention", "Phòng ngừa")
-        }
-    }
-}
-
-/// Which part of the All items tab is shown.
-enum CleanupFilter: String, CaseIterable, Identifiable {
-    case all, projects, caches, docker
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .all: L("All", "Tất cả")
-        case .projects: L("Projects", "Dự án")
-        case .caches: L("Caches", "Cache")
+        case .projects: L("Projects & worktrees", "Dự án & worktree")
+        case .caches: L("Developer caches", "Cache lập trình")
         case .docker: "Docker"
+        case .rest: L("Everything else", "Còn lại")
         }
+    }
+
+    /// Same color as the section's part of the breakdown bar.
+    var color: Color {
+        switch self {
+        case .overview: .primary
+        case .projects: SpaceSource.projects.color
+        case .caches: SpaceSource.caches.color
+        case .docker: SpaceSource.docker.color
+        case .rest: Color.secondary.opacity(0.5)
+        }
+    }
+
+    /// Breakdown segments this section stands for.
+    var segments: Set<SpaceSegment.Kind> {
+        switch self {
+        case .overview: []
+        case .projects: [.projects]
+        case .caches: [.caches]
+        case .docker: [.docker]
+        case .rest: [.applications, .appData, .otherInHome, .system]
+        }
+    }
+
+    /// The section a breakdown segment opens.
+    init?(segment: SpaceSegment.Kind) {
+        guard let section = Self.allCases.first(where: { $0.segments.contains(segment) }) else { return nil }
+        self = section
+    }
+}
+
+extension AppModel {
+    /// Size of a section: the same numbers as the breakdown bar.
+    func size(of section: MainSection) -> Int64? {
+        guard section != .overview, let segments = spaceBreakdown else { return nil }
+        return segments.filter { section.segments.contains($0.kind) }.reduce(0) { $0 + $1.bytes }
     }
 }
 
@@ -65,22 +65,27 @@ struct MainWindow: View {
         NavigationSplitView {
             List(selection: $model.selectedSection) {
                 ForEach(MainSection.allCases) { section in
-                    sidebarRow(section).tag(section)
+                    SidebarRow(model: model, section: section).tag(section)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220)
-            .safeAreaInset(edge: .bottom) { MonitoringStatus(model: model).padding(10) }
+            .navigationSplitViewColumnWidth(min: 250, ideal: 260)
+            .safeAreaInset(edge: .bottom) { MonitoringStatus().padding(10) }
         } detail: {
-            detail(model.selectedSection ?? .overview)
+            let section = model.selectedSection ?? .overview
+            detail(section)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Palette.pageBackground.ignoresSafeArea())
-                .navigationTitle((model.selectedSection ?? .overview).title)
-                // Each page has its own header: no second title in the toolbar, and a toolbar that
-                // floats over the page (glass on macOS 26) instead of a separate strip.
+                // Always visible without scrolling: pinned to the bottom of the window.
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if model.reviewRequest == nil, let selection = model.pageSelection(section) {
+                        SelectionBar(model: model, section: section, selection: selection)
+                    }
+                }
+                .navigationTitle(section.title)
+                // Each page has its own header: no second title in the toolbar.
                 .toolbar(removing: .title)
                 .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
                 .toolbar {
-                    // Without a title the toolbar packs items at the leading edge: push them right.
                     if #available(macOS 26.0, *) {
                         ToolbarSpacer(.flexible)
                     }
@@ -92,13 +97,9 @@ struct MainWindow: View {
                         } else {
                             Text(model.lastScanText).font(.caption).foregroundStyle(.secondary)
                         }
-                        Button {
-                            model.scan()
-                        } label: {
-                            Label(L("Scan now", "Quét ngay"), systemImage: "arrow.clockwise")
-                        }
-                        .help(L("Scan projects, caches and Docker again", "Quét lại dự án, cache và Docker"))
-                        .disabled(model.isScanning || model.isCleaning)
+                        Button(L("Scan now", "Quét ngay")) { model.scan() }
+                            .help(L("Scan your home folder, caches and Docker again", "Quét lại thư mục nhà, cache và Docker"))
+                            .disabled(model.isScanning || model.isCleaning)
                         Button {
                             openWindow(id: SettingsView.windowID)
                         } label: {
@@ -109,50 +110,77 @@ struct MainWindow: View {
                 }
         }
         .frame(minWidth: 900, minHeight: 620)
-        .sheet(isPresented: $model.isReviewing) { ReviewSheet(model: model) }
+        .sheet(item: $model.reviewRequest) { ReviewSheet(model: model, request: $0) }
+        .doctorDialogs(model.doctor, report: model.report)
         .id(model.settings.language)
-    }
-
-    @ViewBuilder
-    private func sidebarRow(_ section: MainSection) -> some View {
-        let label = Label(section.title, systemImage: section.systemImage)
-        switch section {
-        case .overview:
-            // Abnormal growth not yet ignored: never color alone, the count is the badge.
-            let abnormal = model.growth.abnormalCount(at: model.settings.growthSensitivity)
-            label.badge(abnormal)
-                .accessibilityValue(abnormal > 0 ? L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường") : "")
-        case .details:
-            label.badge(Text(L("\(model.detailsItemCount) items", "\(model.detailsItemCount) mục")).monospacedDigit())
-        }
     }
 
     @ViewBuilder
     private func detail(_ section: MainSection) -> some View {
         switch section {
         case .overview: OverviewView(model: model)
-        case .details: DetailsPage(model: model)
+        case .projects: ProjectsPage(model: model)
+        case .caches: CachesPage(model: model)
+        case .docker: DockerPage(model: model)
+        case .rest: RestPage(model: model)
+        }
+    }
+}
+
+/// Swatch, name, abnormal badge (Overview) and size, like a legend of the breakdown bar.
+private struct SidebarRow: View {
+    let model: AppModel
+    let section: MainSection
+
+    var body: some View {
+        HStack(spacing: 10) {
+            swatch
+            Text(section.title).lineLimit(1)
+            Spacer(minLength: 4)
+            if section == .overview {
+                let abnormal = model.abnormalRows.count
+                if abnormal > 0 {
+                    Text("\(abnormal)")
+                        .font(.caption2.weight(.bold)).monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Color.orange, in: Capsule())
+                        .accessibilityLabel(L("\(abnormal) abnormal changes", "\(abnormal) biến động bất thường"))
+                }
+            } else if let bytes = model.size(of: section) {
+                Text(ByteFormat.string(bytes)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private var swatch: some View {
+        switch section {
+        case .overview:
+            Circle().strokeBorder(Color.primary, lineWidth: 2).frame(width: 10, height: 10)
+        case .rest:
+            RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.25))
+                .overlay { Hatch() }
+                .clipShape(RoundedRectangle(cornerRadius: 3))
+                .frame(width: 10, height: 10)
+        default:
+            RoundedRectangle(cornerRadius: 3).fill(section.color).frame(width: 10, height: 10)
         }
     }
 }
 
 /// Sidebar footer: is DiskCare actually watching the disk?
 struct MonitoringStatus: View {
-    let model: AppModel
     private let launchAtLogin = LaunchAtLogin.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
                 Circle().fill(isOn ? Color.green : Color.orange).frame(width: 8, height: 8)
-                Text(isOn ? L("Monitoring on", "Đang theo dõi") : L("Monitoring paused", "Chưa theo dõi liên tục"))
-                    .font(.callout.weight(.semibold))
+                Text(isOn ? L("Monitoring continuously", "Đang theo dõi liên tục") : L("Monitoring paused", "Chưa theo dõi liên tục"))
+                    .font(.caption)
             }
-            Text(isOn
-                 ? L("Checks free space every 15 min. Launch at login is on.", "Kiểm tra dung lượng mỗi 15 phút. Đã bật mở cùng máy.")
-                 : L("Turn on Launch at login so DiskCare keeps watching.", "Bật mở cùng máy để DiskCare theo dõi liên tục."))
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
             if !isOn {
                 Button(launchAtLogin.requiresApproval ? L("Open Login Items", "Mở Mục đăng nhập") : L("Turn on", "Bật"), action: launchAtLogin.fix)
                     .controlSize(.small)
@@ -162,52 +190,50 @@ struct MonitoringStatus: View {
             }
         }
         .onAppear { launchAtLogin.refresh() }
-        .padding(12)
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentSurface(cornerRadius: 14)
+        .contentSurface(cornerRadius: 10)
     }
 
     private var isOn: Bool { !launchAtLogin.needsAttention }
 }
 
-/// Shared page scaffold: an optional header pinned above the scrolling content, consistent padding
-/// and spacing. Content uses the full width of the window, aligned with the header.
-struct Page<Header: View, Content: View>: View {
-    @ViewBuilder var header: () -> Header
+/// Shared page scaffold: a title row, then scrolling content with consistent padding.
+struct Page<Content: View>: View {
+    let title: String
+    var subtitle: String?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(spacing: 0) {
-            if Header.self != EmptyView.self {
-                PinnedHeader(content: header)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(title).font(.title2.weight(.bold)).accessibilityAddTraits(.isHeader)
+                    if let subtitle {
+                        Text(subtitle).foregroundStyle(.secondary).monospacedDigit()
+                    }
+                }
+                content()
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18, content: content)
-                    .padding(Metrics.pagePadding)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .padding(Metrics.pagePadding)
+            .frame(maxWidth: 1120, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
 
-extension Page where Header == EmptyView {
-    init(@ViewBuilder content: @escaping () -> Content) {
-        self.init(header: { EmptyView() }, content: content)
-    }
-}
-
-/// Page header that stays put while the content below it scrolls.
-struct PinnedHeader<Content: View>: View {
-    @ViewBuilder var content: () -> Content
-
+/// Diagonal stripes marking unmeasured space.
+struct Hatch: View {
     var body: some View {
-        VStack(spacing: 0) {
-            content()
-                .padding(.horizontal, Metrics.pagePadding)
-                .padding(.top, 12)
-                .padding(.bottom, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Divider()
+        Canvas { context, size in
+            var path = Path()
+            var x = -size.height
+            while x < size.width {
+                path.move(to: CGPoint(x: x, y: size.height))
+                path.addLine(to: CGPoint(x: x + size.height, y: 0))
+                x += 6
+            }
+            context.stroke(path, with: .color(Color.primary.opacity(0.14)), lineWidth: 2)
         }
     }
 }

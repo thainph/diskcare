@@ -39,6 +39,21 @@ import Testing
         #expect(workspace("/w/b", idle: 40, dirty: 2).idleDays(now: now) == 0)
     }
 
+    @Test func buildFoldersOutsideRepositoriesCanBePickedByHand() {
+        let report = report(
+            workspaces: [workspace("/w/app", idle: 60)],
+            artifacts: [
+                artifact(_path: "/w/app/node_modules", kind: .nodeModules, workspace: "/w/app"),
+                artifact(_path: "/w/loose/node_modules", kind: .nodeModules, workspace: nil, bytes: 700_000_000),
+                artifact(_path: "/w/tool/target", kind: .cargoTarget, workspace: nil, bytes: 0),
+            ]
+        )
+        let loose = CleanupPlanner.looseCandidates(report, now: now)
+        #expect(loose.map(\.path) == ["/w/loose/node_modules"], "only build folders without a repository, never empty ones")
+        #expect(loose.first?.idleDays == 90, "idle days from the owning folder")
+        #expect(CleanupPlanner.manualCandidates(report, now: now).values.joined().allSatisfy { $0.workspacePath != nil })
+    }
+
     @Test func repositoryWithUnknownGitStateIsTreatedLikeADirtyOne() {
         var unknown = workspace("/w/big", idle: 60, sourceChange: 60)
         unknown.git = nil  // git status timed out
