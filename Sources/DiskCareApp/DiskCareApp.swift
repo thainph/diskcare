@@ -19,7 +19,7 @@ struct DiskCareApp: App {
         // Anything else that is not one of the app's own flags or a system launch argument (`-NS…`, `-Apple…`,
         // `-psn_…`) was meant for the CLI (`diskcare scan …`).
         let systemPrefixes = ["-NS", "-Apple", "-psn"]
-        if let first = arguments.first, !["--show", "--snapshot"].contains(first), !systemPrefixes.contains(where: first.hasPrefix) {
+        if let first = arguments.first, !["--show", "--snapshot", "--measure"].contains(first), !systemPrefixes.contains(where: first.hasPrefix) {
             FileHandle.standardError.write(Data("This is the DiskCare app. The command-line tool is \(Bundle.main.bundlePath)/Contents/Resources/diskcare\n".utf8))
             exit(64)
         }
