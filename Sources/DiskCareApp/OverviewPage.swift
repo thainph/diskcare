@@ -106,6 +106,12 @@ private struct WeekSparkline: View {
         }
     }
 
+    /// "7 days ago", or the first sample's day when measuring started later.
+    private func startLabel(_ points: [FreeSpaceHistory.Point]) -> String {
+        guard let first = points.first?.date, first > Date().addingTimeInterval(-6 * 86_400) else { return L("7 days ago", "7 ngày trước") }
+        return L("since \(FreeSpaceHistory.day(first))", "từ \(FreeSpaceHistory.day(first))")
+    }
+
     private func chart(_ points: [FreeSpaceHistory.Point]) -> some View {
         let warning = model.totalBytes.map { model.settings.spaceThresholds.lowBytes(total: $0) }
         let highest = max(points.map(\.freeBytes).max() ?? 0, warning ?? 0)
@@ -130,7 +136,7 @@ private struct WeekSparkline: View {
             .chartYAxis(.hidden)
             .frame(height: 56)
             HStack {
-                Text(L("7 days ago", "7 ngày trước"))
+                Text(startLabel(points))
                 Spacer()
                 if let warning {
                     Text(L("- - warn at \(ByteFormat.string(warning))", "- - cảnh báo ở \(ByteFormat.string(warning))")).foregroundStyle(.orange)
@@ -407,11 +413,10 @@ private struct ReconciliationStrip: View {
         let shrank = shrunk > 0 ? L(" − \(ByteFormat.string(shrunk)) shrank or cleaned", " − \(ByteFormat.string(shrunk)) nhỏ đi hoặc đã dọn") : ""
         guard feed.isReconciled else {
             let gap = ByteFormat.string(abs(feed.reconciliationGap))
-            return feed.reconciliationGap < 0
-                ? L("Doesn't add up: the items explain \(gap) more than free space fell (\(ByteFormat.string(max(0, drop))); items \(signedBytes(grown))\(shrank)).",
-                    "Chưa khớp: các mục giải thích nhiều hơn mức trống giảm \(gap) (trống giảm \(ByteFormat.string(max(0, drop))); các mục \(signedBytes(grown))\(shrank)).")
-                : L("Doesn't add up: \(gap) of the free-space drop is not accounted for.",
-                    "Chưa khớp: còn \(gap) mức trống giảm chưa được giải thích.")
+            let change = drop >= 0 ? L("fell \(ByteFormat.string(drop))", "giảm \(ByteFormat.string(drop))")
+                                   : L("grew \(ByteFormat.string(-drop))", "tăng \(ByteFormat.string(-drop))")
+            return L("Doesn't add up: free space \(change) but items changed \(signedBytes(grown))\(shrank); \(gap) apart.",
+                     "Chưa khớp: trống \(change) nhưng các mục thay đổi \(signedBytes(grown))\(shrank); lệch \(gap).")
         }
         if drop <= 0 {
             return L("Reconciled: free space grew \(ByteFormat.string(-drop)); items grew \(signedBytes(grown))\(shrank).",

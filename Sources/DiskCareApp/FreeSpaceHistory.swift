@@ -197,9 +197,10 @@ private struct FreeSpaceChart: View {
         }
         .chartYScale(domain: 0...yMaximum)
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+            // One mark per day (or every few days): automatic marks repeat a day label for each 12 hours.
+            AxisMarks(values: .stride(by: .day, count: dayStride)) { value in
                 AxisGridLine()
-                AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                AxisValueLabel { if let date = value.as(Date.self) { Text(FreeSpaceHistory.day(date)) } }
             }
         }
         .chartYAxis {
@@ -212,6 +213,11 @@ private struct FreeSpaceChart: View {
         .frame(height: 190)
         .accessibilityLabel(L("Free space chart", "Biểu đồ dung lượng trống"))
         .accessibilityValue(summary(lowest: lowest))
+    }
+
+    private var dayStride: Int {
+        guard let first = points.first?.date, let last = points.last?.date else { return 1 }
+        return max(1, Int((last.timeIntervalSince(first) / 86_400 / 5).rounded(.up)))
     }
 
     private var yMaximum: Double {

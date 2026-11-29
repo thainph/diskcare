@@ -370,6 +370,13 @@ extension AppModel {
                 if case .unknown = spaceTrend {
                     return L("The disk is fine. Not enough free-space data yet to tell the trend.", "Ổ đang ổn. Chưa đủ dữ liệu dung lượng trống để biết xu hướng.")
                 }
+                if case .measured(let drop, let days) = spaceTrend, drop <= -1_000_000_000 {
+                    return L("The disk is fine; free space grew \(ByteFormat.string(-drop)) over \(days) days.",
+                             "Ổ đang ổn, dung lượng trống tăng \(ByteFormat.string(-drop)) trong \(days) ngày.")
+                }
+                if case .forecast(let perDay, _) = spaceTrend, perDay >= 200_000_000 {
+                    return L("The disk is fine and free space is growing.", "Ổ đang ổn, dung lượng trống đang tăng.")
+                }
                 return L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
             }
             opening = L("The disk is filling up.", "Ổ đang đầy dần.")
