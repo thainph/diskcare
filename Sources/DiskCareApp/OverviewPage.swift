@@ -292,7 +292,7 @@ private struct ChangesCard: View {
                                       ignore: { model.growth.acknowledge(item) })
                         Divider()
                     }
-                    UnexplainedRow(bytes: feed.unexplainedBytes) { model.explainTheRest() }
+                    UnexplainedRow(bytes: feed.freeSpaceCoversBaseline ? feed.unexplainedBytes : nil) { model.explainTheRest() }
                 }
                 footer(visible)
             } else {
@@ -481,7 +481,8 @@ struct GrowthFeedRow: View {
 
 /// Always present: lost free space no item explains, and the way to find it.
 private struct UnexplainedRow: View {
-    let bytes: Int64
+    /// nil when free space is not known over the whole window: the remainder cannot be computed.
+    let bytes: Int64?
     let explain: () -> Void
 
     var body: some View {
@@ -496,7 +497,7 @@ private struct UnexplainedRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Text(bytes > 0 ? signedBytes(bytes) : ByteFormat.string(0))
+            Text(bytes.map { $0 > 0 ? signedBytes($0) : ByteFormat.string(0) } ?? "—")
                 .font(.body.weight(.bold)).monospacedDigit()
                 .frame(minWidth: 76, alignment: .trailing)
             Button(L("Find the source", "Tìm nguồn"), action: explain)

@@ -82,7 +82,7 @@ struct MenuContent: View {
                         .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         .textCase(.uppercase)
                     Spacer()
-                    if let unexplained = model.growth.feed?.unexplainedBytes, unexplained >= 1_000_000_000 {
+                    if let feed = model.growth.feed, feed.freeSpaceCoversBaseline, case let unexplained = feed.unexplainedBytes, unexplained >= 1_000_000_000 {
                         Text(L("\(ByteFormat.string(unexplained)) unknown", "\(ByteFormat.string(unexplained)) chưa rõ"))
                             .font(.caption).foregroundStyle(.secondary)
                     }

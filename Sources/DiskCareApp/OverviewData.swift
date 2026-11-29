@@ -130,29 +130,37 @@ extension GrowthFeedItem {
     /// The rest of a source's change that no single object accounts for ("other:docker").
     var isRemainder: Bool { id.hasPrefix("other:") }
 
-    // TODO(core merge): localize core-built titles/details from GrowthFeedItem's structured fields here, the
-    // only place they enter the UI. Shown through `displayTitle`/`displayDetail` in: GrowthFeedRow (Overview
-    // What changed, Details › History), ChangeRow (menu popover), `verdict` (Overview, menu) and the daily
-    // summary notification (DailySummary.swift). English today: Docker objects ("Docker build cache",
-    // "Volume x", "Image abc"), explanation folders ("Other files in X"), app-data and cache fallbacks.
-    /// Title in the interface language; remainder rows are named by the app, other titles come from disk.
+    /// Title in the interface language, worded from `kind` + `name` (the core's `title` is the English
+    /// fallback). Used by every growth row, the menu, the verdict and the daily summary.
     var displayTitle: String {
-        switch id {
-        case "other:projects": L("Other files in project folders", "File khác trong thư mục dự án")
-        case "other:docker": L("Other Docker data", "Dữ liệu Docker khác")
-        case "other:app-data": L("Other app data", "Dữ liệu ứng dụng khác")
-        case "other:home": L("Elsewhere in your home folder", "Nơi khác trong thư mục nhà")
-        case let id where id.hasPrefix("other:"): L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác")
-        default: title
+        let name = name ?? title
+        switch kind {
+        case .artifact, .cache, .dockerImage, .app, .homeFolder: return name
+        case .otherProjectFiles: return L("Other files in project folders", "File khác trong thư mục dự án")
+        case .dockerVolume: return L("Volume \(name)", "Volume \(name)")
+        case .dockerBuildCache: return L("Docker build cache", "Docker build cache")
+        case .dockerContainers: return L("Docker containers", "Container Docker")
+        case .dockerImages: return L("Docker images", "Image Docker")
+        case .otherDocker: return L("Other Docker data", "Dữ liệu Docker khác")
+        case .otherAppData: return L("Other app data", "Dữ liệu ứng dụng khác")
+        case .homeFolderRest: return L("Other files in \(name)", "File khác trong \(name)")
+        case .otherHome: return L("Elsewhere in your home folder", "Nơi khác trong thư mục nhà")
+        case nil:
+            return isRemainder ? L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác") : title
         }
     }
 
+    /// Path when there is one, otherwise a short description in the interface language.
     var displayDetail: String {
-        switch id {
-        case "other:docker": L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
-        case "other:app-data": L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
-        case "other:home": L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
-        default: detail
+        switch kind {
+        case .dockerImage: return L("Docker image", "Image Docker")
+        case .dockerVolume: return L("Docker volume", "Volume Docker")
+        case .dockerBuildCache, .dockerContainers, .dockerImages: return "Docker"
+        case .otherDocker: return L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
+        case .otherAppData: return L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
+        case .otherHome: return L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
+        case .cache where path == nil: return L("Cache", "Cache")
+        default: return detail
         }
     }
 
