@@ -209,26 +209,15 @@ public enum Cleaner {
         return dlsym(defaultHandle, "removefile").map { unsafeBitCast($0, to: RemovefileFunction.self) }
     }()
 
+    /// `git worktree remove`, never `--force`, after checking again what a removal picked by hand needs
+    /// (`WorktreeInfo.manualRemovalBlocker`): a linked worktree, not locked, clean, no ignored file beyond
+    /// build folders (git deletes those, bypassing the Trash), on a branch or merged. An unmerged branch is
+    /// fine: the branch and its commits stay.
     private static func removeWorktree(_ candidate: CleanupCandidate, guardrail: DeletionGuard) -> CleanupOutcome {
         func fail(_ error: String) -> CleanupOutcome { CleanupOutcome(candidate: candidate, succeeded: false, error: error) }
         if let problem = guardrail.approveRemoval(candidate.path).problem { return fail(problem) }
         guard let repository = candidate.mainRepositoryPath else { return fail("main repository unknown") }
-        // Re-check right before removal: no --force, so git itself refuses dirty, untracked or locked content.
-        guard let git = GitInspector.inspect(candidate.path), git.uncommittedChanges == 0 else { return fail("worktree changed since scan") }
-        // Only finished branches: the branch keeps its commits, an idle one may still be wanted as a checkout.
-        let state = WorktreeGit.branchState(candidate.path, branch: git.branch == "HEAD" ? nil : git.branch)
-        guard state.mergedInto != nil || state.squashMergedInto != nil || state.upstreamGone != nil else {
-            return fail("branch is not merged and its upstream still exists")
-        }
-        if git.branch == "HEAD", state.mergedInto == nil, state.squashMergedInto == nil {
-            return fail("detached HEAD with unmerged commits")
-        }
-        // git deletes ignored files with the worktree, bypassing the Trash: only build folders may go.
-        guard let ignored = WorktreeGit.ignoredUserFiles(candidate.path) else { return fail("could not list ignored files") }
-        if !ignored.isEmpty {
-            let shown = ignored.prefix(3).joined(separator: ", ") + (ignored.count > 3 ? " and \(ignored.count - 3) more" : "")
-            return fail("holds ignored files git would delete: \(shown)")
-        }
+        if let problem = WorktreeGit.removalProblem(candidate.path, repository: repository) { return fail(problem) }
         if let error = WorktreeGit.remove(candidate.path, repository: repository) { return fail(error) }
         return CleanupOutcome(candidate: candidate, succeeded: true, error: nil)
     }

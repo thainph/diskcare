@@ -43,6 +43,16 @@ enum SnapshotDebug {
             try? await Task.sleep(for: .seconds(3))
             save(window: window(), to: "\(directory)/details-\(tab.rawValue).png")
         }
+        // Worktrees with one repository expanded and its stale worktrees ticked (selection bar shown).
+        if let group = model.repositories.first(where: { !$0.staleWorktrees(idleDays: model.settings.idleDays).isEmpty }) {
+            model.detailsTab = .worktrees
+            model.selectStaleWorktrees(in: group)
+            model.worktreeFocus = group.id
+            try? await Task.sleep(for: .seconds(3))
+            save(window: window(), to: "\(directory)/details-worktrees-selected.png")
+            model.worktreeSelection.removeAll()
+            model.expandedRepositories.removeAll()
+        }
         let settings = NSHostingView(rootView: SettingsView(settings: model.settings, onChange: {}))
         settings.frame = NSRect(origin: .zero, size: settings.fittingSize)
         settings.layoutSubtreeIfNeeded()

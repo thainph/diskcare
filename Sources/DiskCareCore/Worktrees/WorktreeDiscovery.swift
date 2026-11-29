@@ -151,14 +151,13 @@ public enum WorktreeDiscovery {
             for (index, (_, isMain, entry)) in entries.enumerated() where !isMain && entry.prunable == nil {
                 let path = workspaces[entry.path]?.path ?? ScanOptions.normalize(entry.path)
                 guard unavailable(path, entry) == nil else { continue }
-                let clean = workspaces[entry.path]?.git?.uncommittedChanges == 0
+                let clean = workspaces[entry.path]?.git?.uncommittedChanges == 0 && entry.locked == nil
                 queue.addOperation {
                     priority.applyToCurrentThread()
                     let state = WorktreeGit.branchState(entry.path, branch: entry.branch, squashCache: squashCache)
                     states[index] = state
-                    // Only a finished, clean worktree can be offered for removal: read what removal would lose.
-                    let finished = state.mergedInto != nil || state.squashMergedInto != nil || state.upstreamGone != nil
-                    if finished, clean { ignored[index] = WorktreeGit.ignoredUserFiles(entry.path) }
+                    // Any clean worktree can be removed by hand: read what removal would lose.
+                    if clean { ignored[index] = WorktreeGit.ignoredUserFiles(entry.path) }
                 }
             }
             queue.waitUntilAllOperationsAreFinished()

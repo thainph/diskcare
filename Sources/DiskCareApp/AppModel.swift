@@ -47,6 +47,12 @@ final class AppModel {
     var growingOnly = false
     /// Tab shown in Details.
     var detailsTab: DetailsTab = .all
+    /// Worktrees ticked in Details › Worktrees (paths).
+    var worktreeSelection: Set<String> = []
+    /// Repository cards expanded in Details › Worktrees (main checkout paths).
+    var expandedRepositories: Set<String> = []
+    /// Repository card to scroll to once (a growth row's "Worktrees").
+    var worktreeFocus: String?
     /// Prevention check to scroll to and highlight (from a growth row's "Prevent").
     var preventionHighlight: String?
     /// Docker parts picked for the review sheet: build cache (safe) and unused images, stopped
@@ -657,6 +663,7 @@ final class AppModel {
             lastCleanupMessage = message
             isCleaning = false
             selectedPlanPaths.removeAll()
+            worktreeSelection.removeAll()
             caches.selection.removeAll()
             selectedDockerBuildCache = false
             selectedDockerImages = false

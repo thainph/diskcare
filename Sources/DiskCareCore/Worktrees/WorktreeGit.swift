@@ -181,6 +181,29 @@ public enum WorktreeGit {
         runReportingError(repository, ["worktree", "remove", worktree])
     }
 
+    /// Re-checks right before `git worktree remove`: why removing `worktree` would lose something, or nil.
+    /// Same rules as `WorktreeInfo.manualRemovalBlocker`, read fresh from git.
+    public static func removalProblem(_ worktree: String, repository: String) -> String? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: worktree + "/.git", isDirectory: &isDirectory) else { return "not a git worktree" }
+        if isDirectory.boolValue { return "main checkout" }
+        let normalized = ScanOptions.normalize(worktree), real = WorktreeDiscovery.resolve(worktree)
+        guard let entry = list(repository)?.dropFirst().first(where: { ScanOptions.normalize($0.path) == normalized || $0.path == real })
+        else { return "not a worktree of \(repository.abbreviatingHome)" }
+        if entry.locked != nil { return "locked" }
+        guard let git = GitInspector.inspect(worktree) else { return "git state unknown" }
+        if git.uncommittedChanges > 0 { return "\(git.uncommittedChanges) uncommitted changes" }
+        guard let ignored = ignoredUserFiles(worktree) else { return "could not list ignored files" }
+        if !ignored.isEmpty {
+            return "holds ignored files git would delete: " + ignored.prefix(3).joined(separator: ", ") + (ignored.count > 3 ? " and \(ignored.count - 3) more" : "")
+        }
+        if git.branch == "HEAD" {
+            let state = branchState(worktree, branch: nil)
+            if state.mergedInto == nil, state.squashMergedInto == nil { return "detached HEAD with unmerged commits" }
+        }
+        return nil
+    }
+
     // MARK: Ignored files
 
     /// Ignored files `git worktree remove` would delete although nobody can rebuild them (`.env.local`, a dev

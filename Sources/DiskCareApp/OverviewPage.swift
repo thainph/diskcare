@@ -607,7 +607,8 @@ private struct CleanUpCard: View {
                     ForEach(rows) { row in
                         if row.id != rows.first?.id { Divider() }
                         CleanupSuggestionRow(row: row, isPicked: $model[overviewPick: row.pick],
-                                             grewAbnormally: !row.growthIDs.isDisjoint(with: abnormal))
+                                             grewAbnormally: !row.growthIDs.isDisjoint(with: abnormal),
+                                             review: row.opensReview ? { model.review([row]) } : nil)
                     }
                 }
             }
@@ -630,6 +631,7 @@ private struct CleanupSuggestionRow: View {
     let row: CleanupSuggestion
     @Binding var isPicked: Bool
     let grewAbnormally: Bool
+    var review: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
@@ -649,6 +651,11 @@ private struct CleanupSuggestionRow: View {
                     .help(row.detail)
             }
             Spacer(minLength: 8)
+            if let review {
+                Button(L("Review…", "Xem lại…"), action: review)
+                    .controlSize(.small)
+                    .secondaryActionStyle()
+            }
             Text(ByteFormat.string(row.bytes)).font(.body.weight(.semibold)).monospacedDigit()
         }
         .padding(.vertical, 9)

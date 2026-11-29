@@ -242,6 +242,8 @@ struct CleanupSuggestion: Identifiable {
     var dockerImages = false
     /// Feed item ids this row cleans, to flag it when one of them just grew abnormally.
     var growthIDs: Set<String> = []
+    /// Offers a "Review…" button that opens the review sheet with just this row.
+    var opensReview = false
 
     var isPreselected: Bool { tier == .safe }
 
@@ -581,7 +583,7 @@ extension AppModel {
         case .reveal: reveal(item)
         case .prevent(let checkID): showPrevention(checkID)
         case .explain: explainTheRest()
-        case .worktrees: showDetails(.worktrees)
+        case .worktrees: showWorktrees(of: item.repository?.mainPath ?? (item.kind == .repository ? item.path : nil))
         }
     }
 

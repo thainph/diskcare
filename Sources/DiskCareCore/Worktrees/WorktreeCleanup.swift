@@ -49,6 +49,46 @@ public enum WorktreeCleanup {
         .sorted { $0.bytes > $1.bytes }
     }
 
+    /// What can be done to one linked worktree by hand.
+    public struct ManualActions: Sendable {
+        /// Its build folders (regenerable, whatever the git state).
+        public var artifacts: [CleanupCandidate] = []
+        /// `git worktree remove` when nothing would be lost (`WorktreeInfo.manualRemovalBlocker`), even unmerged.
+        public var removal: CleanupCandidate?
+
+        public var artifactBytes: Int64 { artifacts.reduce(0) { $0 + $1.bytes } }
+    }
+
+    /// Every linked worktree's build folders and, where safe, its removal, keyed by worktree path. Nothing
+    /// is suggested from here: the user picks worktrees, the review sheet confirms.
+    public static func manualActions(_ report: ScanReport, now: Date = Date()) -> [String: ManualActions] {
+        var result: [String: ManualActions] = [:]
+        for group in report.repositories ?? [] {
+            for worktree in group.linkedWorktrees where worktree.unavailableReason == nil {
+                var actions = ManualActions()
+                if worktree.manualRemovalBlocker == nil {
+                    let finished = worktree.isFinished ? "branch finished" : "branch \(worktree.branch ?? "?") not merged, kept"
+                    actions.removal = CleanupCandidate(
+                        action: .removeWorktree, path: worktree.path, kind: nil, bytes: worktree.totalBytes, hardlinkedBytes: 0,
+                        idleDays: worktree.idleDays(now: now), workspacePath: worktree.path, mainRepositoryPath: group.mainPath,
+                        reason: "picked by hand, clean, " + finished
+                    )
+                }
+                result[worktree.path] = actions
+            }
+            for artifact in report.artifacts where artifact.kind.isRegenerable && artifact.totals.bytes > 0 {
+                guard let worktree = group.worktree(containing: artifact.path), !worktree.isMain, result[worktree.path] != nil else { continue }
+                result[worktree.path]?.artifacts.append(CleanupCandidate(
+                    action: .deleteArtifact, path: artifact.path, kind: artifact.kind,
+                    bytes: artifact.totals.bytes, hardlinkedBytes: artifact.totals.hardlinkedBytes,
+                    idleDays: worktree.idleDays(now: now), workspacePath: worktree.path, mainRepositoryPath: group.mainPath,
+                    reason: "worktree build folder, picked by hand"
+                ))
+            }
+        }
+        return result
+    }
+
     /// Forgetting worktree entries whose directory is gone, per repository. Each entry is checked again and
     /// removed on its own (`WorktreeGit.prunableEntries`); entries on unmounted drives are never included.
     /// Frees no space; picked by hand like everything else.

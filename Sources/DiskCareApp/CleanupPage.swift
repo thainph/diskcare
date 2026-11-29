@@ -533,6 +533,18 @@ struct ReviewSheet: View {
             .padding(.vertical, 4)
             .contentSurface(cornerRadius: 14)
 
+            if !unmergedRemovals.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(unmergedRemovals) { worktree in
+                        Label(L("\((worktree.path as NSString).lastPathComponent): branch not merged — its commits stay on branch \(worktree.branch ?? "?")",
+                                "\((worktree.path as NSString).lastPathComponent): nhánh chưa merge — commit vẫn còn trên nhánh \(worktree.branch ?? "?")"),
+                              systemImage: "arrow.triangle.branch")
+                    }
+                }
+                .font(.callout).foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 12) {
                 Text(L("How", "Cách xoá")).font(.callout).foregroundStyle(.secondary)
                 Picker(L("How", "Cách xoá"), selection: $settings.moveToTrash) {
@@ -606,6 +618,12 @@ struct ReviewSheet: View {
         }
         .font(.callout)
         .padding(.vertical, 9)
+    }
+
+    /// Worktrees to remove whose branch is not finished: removal keeps the branch, said here in orange.
+    private var unmergedRemovals: [WorktreeInfo] {
+        let paths = Set(projects.filter { $0.action == .removeWorktree }.map(\.path))
+        return model.repositories.flatMap(\.linkedWorktrees).filter { paths.contains($0.path) && !$0.isFinished }
     }
 
     private var safeIDs: Set<String> { Set(model.caches.report?.allSafeIDs ?? []) }
