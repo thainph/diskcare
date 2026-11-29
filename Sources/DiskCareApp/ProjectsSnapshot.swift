@@ -175,11 +175,6 @@ struct RepositoryCardData: Identifiable, Sendable {
     let sections: [WorktreeSectionData]
     /// Filter chips with something to pick, in order.
     let filterChips: [WorktreeFilterData]
-    /// "Clean builds of the whole repository": every checkout's build folders (the main one's own ones too).
-    let allBuilds: [CleanupCandidate]
-    let allBuildBytes: Int64
-    /// "Remove N merged worktrees": the merged ones `git worktree remove` accepts now.
-    let mergedRemovals: [CleanupCandidate]
 
     /// Pickable worktrees in the order the list shows them (sections in order): shift-click ranges.
     var displayOrder: [String] { sections.flatMap(\.selectable) }
@@ -189,8 +184,8 @@ struct RepositoryCardData: Identifiable, Sendable {
         let stale = group.staleWorktrees(idleDays: idleDays, now: now)
         id = group.id
         self.group = group
+        // The header stays short: name, worktree count, size. The path and build share are in its tooltip.
         chips = [ChipData(text: L("\(group.linkedCount) worktrees", "\(group.linkedCount) worktree"), style: .info)]
-            + (stale.isEmpty ? [] : [ChipData(text: L("\(stale.count) stale", "\(stale.count) cũ"), style: .stale)])
         detail = L("\(group.mainPath.abbreviatingHome) · build folders \(ByteFormat.string(group.artifactBytes))",
                    "\(group.mainPath.abbreviatingHome) · thư mục build \(ByteFormat.string(group.artifactBytes))")
         staleSelectable = stale.filter { $0.unavailableReason == nil }.map(\.path)
@@ -223,11 +218,6 @@ struct RepositoryCardData: Identifiable, Sendable {
             guard let paths = groups.filters[filter], !paths.isEmpty else { return nil }
             return WorktreeFilterData(filter: filter, idleDays: idleDays, paths: paths)
         }
-        let builds = allRows.flatMap(\.artifacts)
-        allBuilds = builds
-        allBuildBytes = builds.reduce(0) { $0 + $1.bytes }
-        let merged = Set(groups.filters[.merged] ?? [])
-        mergedRemovals = allRows.filter { merged.contains($0.id) }.compactMap(\.removal)
     }
 }
 
@@ -284,15 +274,14 @@ struct WorktreeRowData: Identifiable, Sendable, Equatable {
     /// Identity in the Projects list, distinct from the card's (a main checkout's path is its repository's id).
     var listID: String { "worktree:" + id }
     let name: String
+    /// "branch · active 3 days ago".
     let detail: String
-    /// "Cannot remove the worktree: …" (linked, reachable worktrees that cannot be removed).
-    let blockerLine: String?
-    let removeHelp: String
+    /// Tooltip: full path, build share, and why it cannot be removed.
+    let help: String
+    /// At most two, by priority.
     let chips: [ChipData]
     let sizeText: String
-    let buildText: String
     let isMain: Bool
-    let isPrunable: Bool
     let isStale: Bool
     /// Has a checkbox (a linked worktree DiskCare can act on).
     let isSelectable: Bool
@@ -308,7 +297,6 @@ struct WorktreeRowData: Identifiable, Sendable, Equatable {
         id = worktree.path
         name = (worktree.path as NSString).lastPathComponent
         isMain = worktree.isMain
-        isPrunable = worktree.isPrunable
         self.isStale = isStale
         let actions: WorktreeCleanup.ManualActions?
         if worktree.isMain {
@@ -328,7 +316,6 @@ struct WorktreeRowData: Identifiable, Sendable, Equatable {
         self.prunes = worktree.isPrunable ? prunes : []
         cleanupPaths = worktree.isMain ? artifacts.map(\.path) : [worktree.path]
         sizeText = worktree.isPrunable ? "—" : ByteFormat.string(worktree.totalBytes)
-        buildText = L("build \(ByteFormat.string(worktree.artifactBytes))", "build \(ByteFormat.string(worktree.artifactBytes))")
 
         if worktree.isPrunable {
             detail = L("folder is gone · git still keeps its entry", "thư mục không còn · git vẫn giữ bản ghi")
@@ -337,15 +324,16 @@ struct WorktreeRowData: Identifiable, Sendable, Equatable {
             let last = worktree.lastActivityAt.map { Formatters.relative($0, to: now) } ?? "—"
             detail = "\(branch) · " + L("active \(last)", "hoạt động \(last)")
         }
-        let blocker = Self.blockerText(worktree)
-        blockerLine = blocker.flatMap { reason in
-            worktree.isMain || worktree.isPrunable ? nil
-                : L("Cannot remove the worktree: \(reason) · its builds can still be cleaned", "Không xoá được worktree: \(reason) · vẫn dọn build được")
+        var help = [worktree.path.abbreviatingHome]
+        if !worktree.isPrunable {
+            help.append(L("build folders \(ByteFormat.string(worktree.artifactBytes))", "thư mục build \(ByteFormat.string(worktree.artifactBytes))"))
         }
-        removeHelp = worktree.isPrunable
-            ? L("git worktree prune: forgets the missing folder", "git worktree prune: bỏ bản ghi của thư mục đã mất")
-            : (removal == nil ? (blocker ?? "") : L("git worktree remove: the branch is kept", "git worktree remove: nhánh được giữ"))
-        chips = Self.chips(worktree, isStale: isStale, group: group)
+        if let blocker = Self.blockerText(worktree), !worktree.isMain, !worktree.isPrunable {
+            help.append(L("Cannot remove the worktree: \(blocker) · its builds can still be cleaned", "Không xoá được worktree: \(blocker) · vẫn dọn build được"))
+        }
+        if worktree.isMain { help.append(L("The main worktree is never removed", "Worktree chính không bao giờ bị xoá")) }
+        self.help = help.joined(separator: "\n")
+        chips = Self.chips(worktree, isStale: isStale)
     }
 
     /// Why removal is not allowed, in the interface language.
@@ -361,38 +349,22 @@ struct WorktreeRowData: Identifiable, Sendable, Equatable {
         }
     }
 
-    private static func chips(_ worktree: WorktreeInfo, isStale: Bool, group: RepositoryGroup) -> [ChipData] {
+    /// At most two status chips, by priority: folder missing → uncommitted changes → merged / remote branch
+    /// deleted → stale. Everything else (locked, excluded, outside the repo…) is in the tooltip.
+    static func chips(_ worktree: WorktreeInfo, isStale: Bool) -> [ChipData] {
+        if worktree.isMain { return [ChipData(text: L("main worktree", "worktree chính"), style: .muted)] }
         var chips: [ChipData] = []
         func add(_ text: String, _ style: ChipStyle) { chips.append(ChipData(text: text, style: style)) }
-        if worktree.isMain { add(L("main worktree", "worktree chính"), .muted) }
-        if isStale { add(L("stale", "cũ"), .stale) }
         let state = worktree.branchState
-        if worktree.isPrunable {
-            add(L("folder missing", "mất thư mục"), .warn)
-        } else if state.mergedInto != nil {
+        if worktree.isPrunable { add(L("folder missing", "mất thư mục"), .warn) }
+        if let changes = worktree.uncommittedChanges, changes > 0 { add(L("uncommitted changes", "có thay đổi chưa commit"), .warn) }
+        if state.mergedInto != nil || state.squashMergedInto != nil {
             add(L("merged", "đã merge"), .ok)
-        } else if state.squashMergedInto != nil {
-            add(L("squash-merged", "squash-merge"), .ok)
-        } else if !worktree.isMain, worktree.unavailableReason == nil {
-            add(L("not merged", "chưa merge"), .info)
+        } else if state.upstreamGone != nil {
+            add(L("remote branch deleted", "nhánh remote đã xoá"), .ok)
         }
-        if state.upstreamGone != nil { add(L("remote branch deleted", "nhánh remote đã xoá"), .ok) }
-        if let changes = worktree.uncommittedChanges, changes > 0 {
-            add(L("\(changes) uncommitted changes", "\(changes) thay đổi chưa commit"), .warn)
-        }
-        if worktree.isLocked { add(L("locked", "đã khoá"), .muted) }
-        switch worktree.unavailableReason {
-        case "excluded": add(L("excluded by you", "bạn đã loại trừ"), .muted)
-        case "unreachable": add(L("missing: drive unplugged?", "không thấy: ổ ngoài chưa cắm?"), .muted)
-        case "unreadable": add(L("needs Full Disk Access", "cần Full Disk Access"), .muted)
-        default: break
-        }
-        // Outside the repository's folder (agents' worktree folders, another volume).
-        let repositoryFolder = (group.mainPath as NSString).deletingLastPathComponent
-        if !worktree.isMain, !worktree.path.hasPrefix(repositoryFolder + "/") {
-            add(L("outside the repo: ", "ngoài repo: ") + (worktree.path as NSString).deletingLastPathComponent.abbreviatingHome, .muted)
-        }
-        return chips
+        if isStale { add(L("stale", "cũ"), .stale) }
+        return Array(chips.prefix(2))
     }
 }
 

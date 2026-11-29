@@ -93,6 +93,20 @@ enum SnapshotDebug {
             try? await Task.sleep(for: .seconds(1.5))
             save(window: window(), to: "\(prefix)-caches-select-all.png")
             model.caches.selection = previous
+            // Docker with one named volume picked, and its review (red permanent-deletion warning).
+            if let report = model.dockerReport, report.available,
+               let volume = report.unusedVolumeGroups.filter({ !$0.isAnonymous }).flatMap(\.volumes).max(by: { $0.bytes < $1.bytes }) {
+                let previousDocker = model.dockerSelection
+                model.selectedSection = .docker
+                model[dockerVolume: volume.name] = true
+                try? await Task.sleep(for: .seconds(1.5))
+                save(window: window(), to: "\(prefix)-docker-volume-selected.png")
+                model.reviewDocker()
+                try? await Task.sleep(for: .seconds(1.5))
+                if let sheet = window()?.attachedSheet { save(window: sheet, to: "\(prefix)-review-docker.png") }
+                model.reviewRequest = nil
+                model.dockerSelection = previousDocker
+            }
             model.selectedSection = .projects
         }
         model.selectStaleWorktrees(in: group)
