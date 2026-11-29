@@ -18,6 +18,10 @@ struct ProjectsSnapshot: Sendable {
 
     var key = Key()
     var hasReport = false
+    /// `ScanReport.projectBytes` (walks every workspace path, too slow for the breakdown on every render).
+    var projectBytes: Int64 = 0
+    /// `stats.bytes` of the same report, so the breakdown never mixes two reports.
+    var scannedBytes: Int64 = 0
     /// Suggested cleanup (idle repositories, leftovers).
     var plan: [CleanupCandidate] = []
     /// What can be cleaned by hand in each workspace.
@@ -48,6 +52,8 @@ struct ProjectsSnapshot: Sendable {
         var snapshot = ProjectsSnapshot(key: key)
         guard let report else { return snapshot }
         snapshot.hasReport = true
+        snapshot.projectBytes = report.projectBytes
+        snapshot.scannedBytes = report.stats.bytes
         let criteria = CleanupCriteria(
             minimumIdleDays: key.idleDays, minimumBytes: Int64(key.minimumMB) * 1_000_000,
             removeMergedWorktrees: key.removeMergedWorktrees, excludedWorkspaces: key.ignored
@@ -174,7 +180,7 @@ struct RepositoryCardData: Identifiable, Sendable {
 }
 
 /// One checkout row, with its wording and cleanup actions.
-struct WorktreeRowData: Identifiable, Sendable {
+struct WorktreeRowData: Identifiable, Sendable, Equatable {
     let id: String
     let name: String
     let detail: String
@@ -317,7 +323,7 @@ struct BuildCardData: Identifiable, Sendable {
     }
 }
 
-struct BuildRowData: Identifiable, Sendable {
+struct BuildRowData: Identifiable, Sendable, Equatable {
     var id: String { build.path }
     let build: CleanupCandidate
     let name: String
