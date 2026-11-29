@@ -19,6 +19,7 @@ struct DiskCareApp: App {
 
         Window("DiskCare", id: MainWindow.windowID) {
             MainWindow(model: model)
+                .releasedWhenClosed(MainWindow.windowID)
         }
         // The aurora runs under the title bar; the traffic lights sit on the sidebar.
         .windowStyle(.hiddenTitleBar)
@@ -29,12 +30,14 @@ struct DiskCareApp: App {
 
         Window(L("Welcome to DiskCare", "Chào mừng đến với DiskCare"), id: WelcomeView.windowID) {
             WelcomeView(model: model)
+                .releasedWhenClosed(WelcomeView.windowID)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
 
         Window(L("DiskCare Settings", "Cài đặt DiskCare"), id: SettingsView.windowID) {
             SettingsView(settings: model.settings, onChange: { model.startSchedule() })
+                .releasedWhenClosed(SettingsView.windowID)
         }
         .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
@@ -64,23 +67,23 @@ private struct MenuBarLabel: View {
             .task {
                 model.startOnce()
                 if !model.settings.hasCompletedWelcome {
-                    openWindow(id: WelcomeView.windowID)
+                    openWindow.show(WelcomeView.windowID)
                     NSApp.activate()
                 }
-                await SnapshotDebug.run(model: model) { openWindow(id: MainWindow.windowID) }
+                await SnapshotDebug.run(model: model) { openWindow.show(MainWindow.windowID) }
             }
             .onReceive(NotificationCenter.default.publisher(for: .showMainWindow)) { _ in
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
             .onReceive(NotificationCenter.default.publisher(for: .showOverview)) { _ in
                 model.selectedSection = .overview
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
             .onReceive(NotificationCenter.default.publisher(for: .showRest)) { _ in
                 model.selectedSection = .rest
-                openWindow(id: MainWindow.windowID)
+                openWindow.show(MainWindow.windowID)
                 NSApp.activate()
             }
     }

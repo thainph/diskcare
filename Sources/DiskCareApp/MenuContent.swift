@@ -126,7 +126,7 @@ struct MenuContent: View {
             .help(L("Scan now", "Quét ngay"))
             .accessibilityLabel(L("Scan now", "Quét ngay"))
             Button {
-                openWindow(id: SettingsView.windowID)
+                openWindow.show(SettingsView.windowID)
                 NSApp.activate()
                 dismiss()
             } label: {
@@ -151,7 +151,7 @@ struct MenuContent: View {
     }
 
     private func showMain() {
-        openWindow(id: MainWindow.windowID)
+        openWindow.show(MainWindow.windowID)
         NSApp.activate()
         dismiss()
     }
