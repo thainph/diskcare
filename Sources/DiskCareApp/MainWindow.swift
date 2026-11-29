@@ -105,8 +105,8 @@ struct MainWindow: View {
     }
 }
 
-/// The pages stay alive, hidden: switching only shows another one (no rebuild, and each page keeps its
-/// scroll position). The shown page is built first, the others right after in the background.
+/// Pages already visited stay alive, hidden: switching back only shows them again (no rebuild, and each
+/// page keeps its scroll position). A page is built the first time it is shown.
 private struct PageStack: View {
     let model: AppModel
     let section: MainSection
@@ -125,15 +125,6 @@ private struct PageStack: View {
             }
         }
         .onChange(of: section, initial: true) { opened.insert(section) }
-        // Builds the other pages one by one shortly after the window opens, so the first visit of each
-        // is as fast as a return to it (each costs one layout pass, done while the user reads).
-        .task {
-            for page in MainSection.allCases where !opened.contains(page) {
-                try? await Task.sleep(for: .milliseconds(600))
-                guard !Task.isCancelled else { return }
-                opened.insert(page)
-            }
-        }
     }
 
     @ViewBuilder
