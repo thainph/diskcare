@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// Small state files (`last-scan.json`, `squash-merge-cache.json`) that must survive a crash, a kill or a
 /// full disk — the moment DiskCare matters most. Writes go to a temporary file next to the target, are
@@ -12,6 +13,7 @@ public enum DurableFile {
     static let staleTemporaryAge: TimeInterval = 600
 
     public static func write(_ data: Data, to path: String) throws {
+        guard !protectedPaths.withLock({ $0.contains(path) }) else { throw POSIXError(.EPERM) }
         let directory = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         removeStaleTemporaries(of: path)
@@ -69,12 +71,16 @@ public enum DurableFile {
         load(path) { try decoder.decode(type, from: $0) }
     }
 
-    /// Renames `path` to `path.corrupt`, replacing an older copy.
+    /// Renames `path` to `path.corrupt` (atomically replacing an older copy). Never deletes it: when it cannot be
+    /// moved, it stays in place and writes to it are refused for the rest of this run, so it is not overwritten.
     static func quarantine(_ path: String) {
-        let target = path + corruptSuffix
-        unlink(target)
-        if rename(path, target) != 0 { unlink(path) }
+        guard rename(path, path + corruptSuffix) != 0 else { return }
+        DiskCareLog.storage.fault("Cannot set aside unreadable \(path, privacy: .private) (\(String(cString: strerror(errno)), privacy: .public)); left in place")
+        protectedPaths.withLock { _ = $0.insert(path) }
     }
+
+    /// Unreadable files that could not be moved aside: kept untouched until the next launch.
+    private static let protectedPaths = Mutex<Set<String>>([])
 
     static func temporaryPrefix(of path: String) -> String {
         let directory = (path as NSString).deletingLastPathComponent
