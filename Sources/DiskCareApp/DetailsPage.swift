@@ -68,7 +68,7 @@ private struct HistoryTab: View {
                         VStack(spacing: 0) {
                             ForEach(feed.items) { item in
                                 if item.id != feed.items.first?.id { Divider() }
-                                GrowthFeedRow(item: item, sensitivity: model.settings.growthSensitivity) { model.perform(item) }
+                                GrowthFeedRow(item: item, sensitivity: model.settings.growthSensitivity, actionTitle: model.actionTitle(for: item)) { model.perform(item) }
                             }
                         }
                     }

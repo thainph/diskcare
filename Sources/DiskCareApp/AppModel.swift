@@ -294,8 +294,25 @@ final class AppModel {
     /// Docker build cache: rebuilt on the next build, so it counts as safe.
     var dockerBuildCacheBytes: Int64 { dockerReport.map { $0.available ? $0.buildCache.reclaimableBytes : 0 } ?? 0 }
 
-    /// Unused images, stopped containers and anonymous volumes: pulled or recreated when needed.
-    var dockerImagesBytes: Int64 { max(0, (dockerReport?.safeReclaimableBytes ?? 0) - dockerBuildCacheBytes) }
+    /// Unused images and stopped containers: pulled or recreated when needed. Anonymous volumes are left
+    /// to the Docker tab: they can hold a database's data.
+    var dockerImagesBytes: Int64 {
+        guard let report = dockerReport, report.available else { return 0 }
+        return report.unusedImages.reduce(0) { $0 + $1.uniqueBytes } + report.stoppedContainers.reduce(0) { $0 + $1.bytes }
+    }
+
+    /// "3 unused Docker images + 2 stopped containers": the same words on the Overview row and in the review.
+    var dockerImagesTitle: String {
+        let images = dockerReport?.unusedImages.count ?? 0, containers = dockerReport?.stoppedContainers.count ?? 0
+        let imageText = L("\(images) unused Docker images", "\(images) image Docker không dùng")
+        guard containers > 0 else { return imageText }
+        return imageText + L(" + \(containers) stopped containers", " + \(containers) container đã dừng")
+    }
+
+    /// What the selected Docker parts remove, for the review sheet to snapshot.
+    var selectedDockerSelection: DockerCleanupSelection {
+        DockerCleanupSelection(images: selectedDockerImages, buildCache: selectedDockerBuildCache, containers: selectedDockerImages)
+    }
 
     /// What "Clean safely" cleans: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
@@ -403,6 +420,8 @@ final class AppModel {
     func performScan(priority: ScanPriority) async {
         guard !isScanning, !isCleaning else { return }
         isScanning = true
+        // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
+        growth.hold()
         let roots = settings.roots.map(ScanOptions.normalize).filter { FileManager.default.fileExists(atPath: $0) }
         let totalSteps = roots.count + 2
         let progress = ScanProgress()
@@ -416,6 +435,7 @@ final class AppModel {
             ticker.cancel()
             scanStatus = nil
             isScanning = false
+            growth.release()
         }
 
         var fresh: [ScanReport] = []
@@ -486,19 +506,19 @@ final class AppModel {
 
     // MARK: Growth feed
 
-    @ObservationIgnored private var satisfiedChecksCache: (key: [Date?], ids: Set<String>)?
+    @ObservationIgnored private var satisfiedChecksRun: (key: [Date?], task: Task<Set<String>, Never>)?
 
-    /// Prevention checks already passing, so their growth rows offer Clean instead. Re-evaluated
-    /// once per scan (some checks shell out).
+    /// Prevention checks already passing, so their growth rows offer Clean instead. Evaluated once per
+    /// scan (some checks shell out); concurrent callers share the same run.
     private func satisfiedChecks() async -> Set<String> {
         let key = [report?.scannedAt, caches.report?.scannedAt]
-        if let cached = satisfiedChecksCache, cached.key == key { return cached.ids }
+        if let run = satisfiedChecksRun, run.key == key { return await run.task.value }
         let report = report, cacheReport = caches.report
-        let ids = await Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .utility) {
             Set(Doctor.run(DoctorContext(report: report, cacheReport: cacheReport)).filter { $0.status == .ok }.map(\.id))
-        }.value
-        satisfiedChecksCache = (key, ids)
-        return ids
+        }
+        satisfiedChecksRun = (key, task)
+        return await task.value
     }
 
     // MARK: Explain
@@ -583,8 +603,8 @@ final class AppModel {
 
     /// Cleans the reviewed projects, caches and Docker parts, then rescans. They run one after the
     /// other so the free-space delta and the message cover all of them.
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker: DockerCleanupSelection = DockerCleanupSelection()) {
-        let dockerPlan = dockerReport.map { DockerCleanupPlanner.plan($0, selection: docker) }
+    /// - Parameter dockerPlan: built when the review opened, so exactly what was shown is removed.
+    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil) {
         let socketPath = dockerReport?.socketPath
         let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
         guard !isCleaning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty) else { return }
@@ -615,6 +635,7 @@ final class AppModel {
             caches.selection.removeAll()
             selectedDockerBuildCache = false
             selectedDockerImages = false
+            overviewPicks.removeAll()
             scan(priority: .background)
         }
     }

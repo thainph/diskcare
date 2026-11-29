@@ -130,6 +130,11 @@ extension GrowthFeedItem {
     /// The rest of a source's change that no single object accounts for ("other:docker").
     var isRemainder: Bool { id.hasPrefix("other:") }
 
+    // TODO(core merge): localize core-built titles/details from GrowthFeedItem's structured fields here, the
+    // only place they enter the UI. Shown through `displayTitle`/`displayDetail` in: GrowthFeedRow (Overview
+    // What changed, Details › History), ChangeRow (menu popover), `verdict` (Overview, menu) and the daily
+    // summary notification (DailySummary.swift). English today: Docker objects ("Docker build cache",
+    // "Volume x", "Image abc"), explanation folders ("Other files in X"), app-data and cache fallbacks.
     /// Title in the interface language; remainder rows are named by the app, other titles come from disk.
     var displayTitle: String {
         switch id {
@@ -290,18 +295,50 @@ extension AppModel {
         return fillsSoon || growth.abnormalCount(at: settings.growthSensitivity) > 0 ? .attention : .ok
     }
 
-    /// "▼ 3.3 GB/day · full in ~13 days"; nil until there are enough samples.
-    var shortTrendText: String? {
-        guard let forecast else { return nil }
-        let perDay = forecast.bytesPerDay
-        if abs(perDay) < 200_000_000 { return L("Steady", "Ổn định") }
-        let rate = ByteFormat.string(Int64(abs(perDay)))
-        guard perDay < 0 else { return L("▲ \(rate)/day", "▲ \(rate)/ngày") }
-        var text = L("▼ \(rate)/day", "▼ \(rate)/ngày")
-        if let days = forecast.daysUntilFull, days < 60 {
-            text += L(" · full in ~\(max(1, Int(days.rounded()))) days", " · đầy sau ~\(max(1, Int(days.rounded()))) ngày")
+    /// Free-space trend from one source for the pill, the verdict and the menu: the forecast when there is
+    /// one, otherwise the drop measured over the feed's window when free space was known at its start.
+    enum SpaceTrend {
+        case forecast(bytesPerDay: Double, daysUntilFull: Double?)
+        case measured(drop: Int64, days: Int)
+        case unknown
+    }
+
+    var spaceTrend: SpaceTrend {
+        if let forecast { return .forecast(bytesPerDay: forecast.bytesPerDay, daysUntilFull: forecast.daysUntilFull) }
+        if let feed = growth.feed, feed.freeSpaceCoversBaseline { return .measured(drop: feed.freeSpaceDrop, days: feed.days) }
+        return .unknown
+    }
+
+    /// Free space is actually falling: a forecast slope, or a measured drop of at least 1 GB over a covered window.
+    var isFillingUp: Bool {
+        switch spaceTrend {
+        case .forecast(let perDay, _): perDay < -200_000_000
+        case .measured(let drop, _): drop >= 1_000_000_000
+        case .unknown: false
         }
-        return text
+    }
+
+    /// "▼ 3.3 GB/day · full in ~13 days", or "▼ 6 GB in 7 days (not enough data to forecast)"; nil without data.
+    var shortTrendText: String? {
+        switch spaceTrend {
+        case .forecast(let perDay, let daysUntilFull):
+            if abs(perDay) < 200_000_000 { return L("Steady", "Ổn định") }
+            let rate = ByteFormat.string(Int64(abs(perDay)))
+            guard perDay < 0 else { return L("▲ \(rate)/day", "▲ \(rate)/ngày") }
+            var text = L("▼ \(rate)/day", "▼ \(rate)/ngày")
+            if let days = daysUntilFull, days < 60 {
+                text += L(" · full in ~\(max(1, Int(days.rounded()))) days", " · đầy sau ~\(max(1, Int(days.rounded()))) ngày")
+            }
+            return text
+        case .measured(let drop, let days):
+            if abs(drop) < 200_000_000 { return L("Steady", "Ổn định") }
+            let amount = ByteFormat.string(abs(drop))
+            return drop > 0
+                ? L("▼ \(amount) in \(days) days (not enough data to forecast)", "▼ \(amount) trong \(days) ngày (chưa đủ dữ liệu để dự báo)")
+                : L("▲ \(amount) in \(days) days", "▲ \(amount) trong \(days) ngày")
+        case .unknown:
+            return nil
+        }
     }
 
     /// The largest growers among the shown rows, for the verdict sentence.
@@ -312,16 +349,20 @@ extension AppModel {
 
     /// One sentence: is the disk OK, and if it is filling up, what is filling it.
     var verdict: String {
-        let filling = (forecast?.bytesPerDay ?? 0) < -200_000_000 || (growth.feed?.freeSpaceDrop ?? 0) >= 1_000_000_000
+        let filling = isFillingUp
         let opening: String
         switch spaceLevel {
         case .critical: opening = L("The disk is almost out of space.", "Ổ gần hết chỗ.")
         case .low: opening = L("The disk is low on space.", "Ổ sắp đầy.")
         case .ok:
             guard filling else {
-                return growth.feed == nil
-                    ? L("The disk is fine. Changes appear after the next scans.", "Ổ đang ổn. Biến động sẽ hiện sau vài lần quét.")
-                    : L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
+                if growth.feed == nil {
+                    return L("The disk is fine. Changes appear after the next scans.", "Ổ đang ổn. Biến động sẽ hiện sau vài lần quét.")
+                }
+                if case .unknown = spaceTrend {
+                    return L("The disk is fine. Not enough free-space data yet to tell the trend.", "Ổ đang ổn. Chưa đủ dữ liệu dung lượng trống để biết xu hướng.")
+                }
+                return L("The disk is fine and free space is steady.", "Ổ đang ổn, dung lượng trống ổn định.")
             }
             opening = L("The disk is filling up.", "Ổ đang đầy dần.")
         }
@@ -353,8 +394,8 @@ extension AppModel {
         }
         if let report = dockerReport, dockerImagesBytes > 0 {
             rows.append(CleanupSuggestion(
-                id: "docker-images", title: L("\(report.unusedImages.count) unused Docker images", "\(report.unusedImages.count) image Docker không dùng"),
-                detail: L("No container uses them · pulled again when needed", "Không container nào dùng · tải lại khi cần"),
+                id: "docker-images", title: dockerImagesTitle,
+                detail: L("No container uses the images · pulled or recreated when needed", "Không container nào dùng các image · tải hoặc tạo lại khi cần"),
                 tier: .redownload, bytes: dockerImagesBytes, dockerImages: true,
                 growthIDs: Set(report.unusedImages.map { "docker:image:\($0.id)" }).union(["docker:images", "docker:containers"])
             ))
@@ -462,6 +503,22 @@ extension AppModel {
 
     // MARK: Feed actions
 
+    /// "image:<id>" of an image no container uses: the only images "Unused Docker images" removes.
+    private func isUnusedDockerImage(_ name: String) -> Bool {
+        guard name.hasPrefix("image:") else { return false }
+        let id = String(name.dropFirst("image:".count))
+        return dockerReport?.unusedImages.contains { $0.id == id } ?? false
+    }
+
+    /// The row's button label; Docker rows DiskCare cannot remove (an image in use, volumes) open the Docker tab.
+    func actionTitle(for item: GrowthFeedItem) -> String {
+        guard item.action == .clean, item.id.hasPrefix("docker:") else { return item.actionTitle }
+        let name = String(item.id.dropFirst("docker:".count))
+        let cleanable = name == "build-cache" && dockerBuildCacheBytes > 0 || isUnusedDockerImage(name)
+            || name == "containers" && !(dockerReport?.stoppedContainers.isEmpty ?? true)
+        return cleanable ? item.actionTitle : L("Open Docker", "Mở Docker")
+    }
+
     /// Runs a "What changed" row's button.
     func perform(_ item: GrowthFeedItem) {
         switch item.action {
@@ -486,7 +543,7 @@ extension AppModel {
             showDetails(.all, search: item.displayTitle)
         case "docker" where name == "build-cache" && dockerBuildCacheBytes > 0:
             review(cacheIDs: [], projectPaths: [], dockerBuildCache: true)
-        case "docker" where (name.hasPrefix("image") || name == "containers") && dockerImagesBytes > 0:
+        case "docker" where isUnusedDockerImage(name) || (name == "containers" && !(dockerReport?.stoppedContainers.isEmpty ?? true)):
             review(cacheIDs: [], projectPaths: [], dockerImages: true)
         case "docker", "other" where name == "docker":
             // Volumes need a backup decision; shared layers are freed with the images using them.

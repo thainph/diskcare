@@ -496,7 +496,7 @@ struct ReviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var projects: [CleanupCandidate] = []
     @State private var targets: [CacheCleanTarget] = []
-    @State private var docker = DockerCleanupSelection()
+    @State private var dockerPlan: DockerCleanupPlan?
     @State private var dockerLines: [(title: String, detail: String, bytes: Int64, safe: Bool)] = []
     @State private var acknowledged = false
     @State private var loaded = false
@@ -563,7 +563,7 @@ struct ReviewSheet: View {
                     .keyboardShortcut(.cancelAction)
                     .secondaryActionStyle()
                 Button(L("Clean \(ByteFormat.string(totalBytes))", "Dọn \(ByteFormat.string(totalBytes))"), role: .destructive) {
-                    model.cleanReviewed(projects: projects, caches: targets, docker: docker)
+                    model.cleanReviewed(projects: projects, caches: targets, docker: dockerPlan)
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -579,17 +579,18 @@ struct ReviewSheet: View {
             loaded = true
             projects = model.selectedPlan
             targets = model.caches.selectedTargets
-            docker = DockerCleanupSelection(
-                images: model.selectedDockerImages, buildCache: model.selectedDockerBuildCache,
-                containers: model.selectedDockerImages, anonymousVolumes: model.selectedDockerImages
-            )
-            if model.selectedDockerBuildCache {
+            // The plan is fixed now: what the sheet lists is exactly what Clean removes.
+            let plan = model.dockerReport.map { DockerCleanupPlanner.plan($0, selection: model.selectedDockerSelection) }
+            dockerPlan = plan
+            let items = plan?.items ?? []
+            if let cache = items.first(where: { $0.action == .pruneBuildCache }) {
                 dockerLines.append((L("Docker build cache", "Docker build cache"), L("re-created on the next build", "tạo lại ở lần build sau"),
-                                    model.dockerBuildCacheBytes, true))
+                                    cache.estimatedBytes ?? model.dockerBuildCacheBytes, true))
             }
-            if model.selectedDockerImages {
-                dockerLines.append((L("Unused Docker images & stopped containers", "Image Docker không dùng & container đã dừng"),
-                                    L("pulled or recreated when needed", "tải hoặc tạo lại khi cần"), model.dockerImagesBytes, false))
+            let others = items.filter { $0.action != .pruneBuildCache }
+            if !others.isEmpty {
+                dockerLines.append((model.dockerImagesTitle, L("pulled or recreated when needed", "tải hoặc tạo lại khi cần"),
+                                    others.reduce(0) { $0 + ($1.estimatedBytes ?? 0) }, false))
             }
         }
     }
