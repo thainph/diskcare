@@ -2,6 +2,46 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - 2026-11-30
+
+Lighter on an always-on Mac, sturdier when the disk is nearly full, and faster to pick many things at once.
+
+### Added
+- **Pick many at once**: a repository's worktrees are grouped with filter chips (merged, stale, removable),
+  "Select quickly" picks every merged/stale/removable worktree, every card has a select-all checkbox (build
+  cards and "Outside repositories" too), "Select by kind" picks every `node_modules`, `.next`, `target`… on
+  the page, and every page with checkboxes has Select all (⌘A) and Esc to clear.
+- Removing picked worktrees and cleaning their builds is planned as one action from a two-button selection bar.
+- Rows are selected by clicking anywhere on them.
+- Dock icon while a DiskCare window is open; menu bar only otherwise.
+- `scripts/measure-resources.sh`: footprint, CPU, wakeups and energy per app state, plus a scan benchmark
+  (`DISKCARE_BENCH=1`). Runs with `DISKCARE_SUPPORT_DIR` are measurement-only and never delete anything.
+- Structured logging under the `dev.diskcare` subsystem (scans, cleanups, alerts, errors).
+
+### Changed
+- **Redesigned window ("Aurora Glass")** with one navigation level that mirrors the space bar (Overview,
+  Projects, Caches, Docker, Everything else); the Overview shows a map of what can be cleaned. Animations run
+  only while the window is visible and the app is active; the popover never animates. The sidebar shows the
+  app icon.
+- **Much less background work**: file watching covers project folders instead of the whole home folder
+  (new projects anywhere are still found), dropped file events no longer re-measure every artifact, timers
+  are coalesced, scheduled scans wait while on battery or in Low Power Mode (free-space checks and alerts
+  never do), and "Everything else" is explored when its page is opened instead of in the background.
+- **Less memory when hidden**: closing a window, or hiding the popover, drops its content; window effects
+  keep a small bitmap cache that is emptied with the last window.
+- Docker named volumes are deleted directly (after review) instead of being backed up first.
+
+### Fixed
+- Atomic writes and recovery for the scan cache, history database, squash-merge cache and deletion log:
+  a corrupt or unreadable file is set aside (never deleted) instead of crashing, and a full disk no longer
+  loses the last results. The deletion log is locked across the app and the CLI.
+- History keeps its WAL small (checkpoint after scans) and compacts at most once a week, on power only.
+- Read-only git and helper commands time out; `git worktree remove` is never killed half-way.
+- Several crash risks in the Docker HTTP parser and elsewhere; picked worktrees that disappeared are
+  forgotten instead of counted as blocked.
+- Running the app binary as the CLI (`Contents/MacOS/diskcare` on a case-insensitive disk) exits with a hint
+  instead of starting a second menu bar app.
+
 ## [0.2.0] - 2026-11-28
 
 Fixes the root causes of a disk that filled up unnoticed (a 141 GB shared Cargo target dir that
