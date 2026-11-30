@@ -49,7 +49,7 @@ private final class Counter: @unchecked Sendable {
 
     @Test func waitsAnIntervalUnlessToldToFireNow() async throws {
         let fired = Counter()
-        let timer = CoalescingTimer(interval: 10, queue: DispatchQueue(label: "test")) { fired.increment() }
+        let timer = CoalescingTimer(interval: 3600, queue: DispatchQueue(label: "test")) { fired.increment() }
         defer { timer.cancel() }
         try await Task.sleep(for: .milliseconds(200))
         #expect(fired.value == 0)
