@@ -29,6 +29,7 @@ struct DiskCareApp: App {
         MenuBarExtra {
             MenuContent(model: model)
                 .id(model.settings.language)
+                .releasedWhenHidden()
         } label: {
             MenuBarLabel(model: model)
         }

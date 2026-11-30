@@ -119,3 +119,69 @@ private struct WindowOpenReader: NSViewRepresentable {
         }
     }
 }
+
+extension View {
+    /// For the menu bar popover, whose panel is hidden rather than closed: the content exists only while the
+    /// panel is on screen, so the hidden popover neither holds its view graph nor follows model changes.
+    func releasedWhenHidden() -> some View {
+        modifier(ReleasedWhenHidden())
+    }
+}
+
+private struct ReleasedWhenHidden: ViewModifier {
+    @State private var isShown = true
+    @State private var size: CGSize?
+
+    func body(content: Content) -> some View {
+        ZStack {
+            if isShown {
+                content.onGeometryChange(for: CGSize.self, of: \.size) { size = $0 }
+            } else {
+                Color.clear.frame(width: size?.width, height: size?.height)
+            }
+        }
+        .background(PanelVisibilityReader { visible in
+            if isShown != visible { isShown = visible }
+        })
+    }
+}
+
+/// Reports whether the hosting panel is on screen (occlusion changes when it is shown or ordered out).
+private struct PanelVisibilityReader: NSViewRepresentable {
+    let onChange: @MainActor (Bool) -> Void
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: ReaderView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class ReaderView: NSView {
+        var onChange: @MainActor (Bool) -> Void = { _ in }
+        private var observers: [NSObjectProtocol] = []
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window else { return }
+            let center = NotificationCenter.default
+            for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+                observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.report() }
+                })
+            }
+        }
+
+        private func report() {
+            guard let window else { return }
+            onChange(window.isVisible && window.occlusionState.contains(.visible))
+        }
+    }
+}

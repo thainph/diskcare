@@ -16,9 +16,12 @@ final class GrowthModel {
     /// Growth notifications (abnormal growth, new worktrees); the feed and alerts are recorded either way.
     var notificationsEnabled = true
     /// Everything that changed over `days`, reconciled with free space; nil until history has been read.
-    private(set) var feed: GrowthFeed?
+    private(set) var feed: GrowthFeed? { didSet { visibleCache = nil } }
     /// Feed item id → its size when the user chose "Ignore" (kept in the history store).
-    private(set) var acknowledged: [String: Int64] = [:]
+    private(set) var acknowledged: [String: Int64] = [:] { didSet { visibleCache = nil } }
+    /// `visible(at:)` and `abnormalCount(at:)` of the current feed: the menu bar label, the popover and the
+    /// Overview ask for them on every update. Not observed: it only mirrors `feed` and `acknowledged`.
+    @ObservationIgnored private var visibleCache: (sensitivity: GrowthSensitivity, visible: GrowthFeed.Visible?, abnormal: Int)?
     /// What the feed builder needs from the rest of the app: the latest cache scan (titles, folders,
     /// cleanability) and the Prevention checks already satisfied.
     @ObservationIgnored var feedInputs: @MainActor () async -> (caches: CacheReport?, satisfiedChecks: Set<String>) = { (nil, []) }
@@ -271,13 +274,23 @@ final class GrowthModel {
 
     /// Rows to show at a sensitivity, with ignored items left out.
     func visible(at sensitivity: GrowthSensitivity) -> GrowthFeed.Visible? {
-        feed?.visible(at: sensitivity, acknowledged: acknowledged)
+        cached(at: sensitivity).visible
     }
 
     /// Shown rows marked abnormal, plus a large unknown source: the Overview badge and the menu bar warning.
     func abnormalCount(at sensitivity: GrowthSensitivity) -> Int {
-        (visible(at: sensitivity)?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0)
+        cached(at: sensitivity).abnormal
+    }
+
+    private func cached(at sensitivity: GrowthSensitivity) -> (visible: GrowthFeed.Visible?, abnormal: Int) {
+        // Registers the observation of what the cache depends on.
+        _ = (feed, acknowledged)
+        if let cache = visibleCache, cache.sensitivity == sensitivity { return (cache.visible, cache.abnormal) }
+        let visible = feed?.visible(at: sensitivity, acknowledged: acknowledged)
+        let abnormal = (visible?.shown.filter { $0.isAbnormal(at: sensitivity) }.count ?? 0)
             + (unknownSourceBytes(at: sensitivity) == nil ? 0 : 1)
+        visibleCache = (sensitivity, visible, abnormal)
+        return (visible, abnormal)
     }
 
     /// Acknowledgement id of the unknown source ("Ignore" on its abnormal row).
