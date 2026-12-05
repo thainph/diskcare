@@ -133,25 +133,30 @@ struct CachesPage: View {
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
             if let report {
-                CachesSelectAll(caches: caches, ids: [SafetyTier.safe, .rebuild].flatMap { tier in entries(tier, report).flatMap { ids($0, tier: tier) } })
-                    .disabled(model.isCleaning)
-                group(.safe, report: report, caches: caches)
-                group(.rebuild, report: report, caches: caches)
+                let safeRows = entries(.safe, report)
+                let rebuildRows = entries(.rebuild, report)
                 let reportOnly = entries(.reportOnly, report).filter { $0.id != AppModel.appDataEntryID }
-                if !reportOnly.isEmpty {
-                    ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
-                        ForEach(reportOnly) { entry in
-                            ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
-                                        actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(entry.paths.first ?? "") })
+                if safeRows.isEmpty && rebuildRows.isEmpty && reportOnly.isEmpty {
+                    EmptyState(icon: "checkmark.circle", title: L("Nothing to clean", "Không có gì cần dọn"),
+                               message: L("All caches are empty.", "Tất cả cache đều trống."))
+                } else {
+                    CachesSelectAll(caches: caches, ids: [SafetyTier.safe, .rebuild].flatMap { tier in entries(tier, report).flatMap { ids($0, tier: tier) } })
+                        .disabled(model.isCleaning)
+                    group(.safe, report: report, caches: caches)
+                    group(.rebuild, report: report, caches: caches)
+                    if !reportOnly.isEmpty {
+                        ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
+                            ForEach(reportOnly) { entry in
+                                ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
+                                            actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(entry.paths.first ?? "") })
+                            }
                         }
                     }
                 }
+            } else if model.isScanning {
+                Card { Label { Text(L("Measuring caches…", "Đang đo cache…")) } icon: { PageSpinner() } }
             } else {
-                Card {
-                    Label(model.isScanning ? L("Measuring caches…", "Đang đo cache…") : L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."),
-                          systemImage: "hourglass")
-                        .foregroundStyle(Theme.mutedForeground)
-                }
+                EmptyState(icon: "circle.dashed", title: L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."))
             }
         }
     }
@@ -239,15 +244,14 @@ struct DockerPage: View {
                         .disabled(model.isCleaning)
                     groups(report)
                 } else {
-                    Card {
-                        ContentUnavailableView {
-                            Label(L("Docker isn't running", "Docker chưa chạy"), systemImage: "shippingbox")
-                        } description: {
-                            Text(L("Start Docker Desktop or OrbStack, then scan again.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét lại."))
-                        } actions: {
-                            Button(L("Scan again", "Quét lại")) { model.scan() }
-                        }
-                    }
+                    EmptyState(
+                        icon: "shippingbox",
+                        title: L("Docker isn't running", "Docker chưa chạy"),
+                        message: L("Start Docker Desktop or OrbStack, then scan.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét.")
+                    )
+                    Button(L("Scan now", "Quét ngay")) { model.scan() }
+                        .secondaryActionStyle()
+                        .disabled(model.isScanning || model.isCleaning)
                 }
             } else {
                 Card { Label { Text(L("Checking Docker…", "Đang kiểm tra Docker…")) } icon: { PageSpinner() } }
@@ -372,34 +376,34 @@ struct RestPage: View {
                    "DiskCare không tự xoá những thứ này vì có thể là dữ liệu của bạn. Mỗi dòng chỉ ra cách dọn đúng chỗ."))
             ExplainerBar(model: model)
             if let explanation, !explanation.notReadWithoutFullDiskAccess.isEmpty {
-                FullDiskAccessHint(folders: explanation.notReadWithoutFullDiskAccess) {
+                FullDiskAccessHint(folders: explanation.notReadWithoutFullDiskAccess, rerun: {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }
-                }
+                })
             }
             ForEach(model.pageHints(.rest), id: \.checkID) { hint in
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
             if !apps.isEmpty {
-                ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
+                SectionGroupCard(header: L("App data", "Dữ liệu ứng dụng"), note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
                     ForEach(apps, id: \.id) { item in
                         ListItemRow(name: item.name, detail: item.reason ?? item.path.abbreviatingHome, bytes: item.bytes,
-                                    actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(item.path) })
+                                    actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(item.path) })
                     }
                 }
             }
-            ListGroupCard(tier: L("Other large folders", "Thư mục lớn khác"), style: .muted, note: L("look and delete yourself", "tự xem và xoá")) {
+            SectionGroupCard(header: L("Other large folders", "Thư mục lớn khác"), note: L("look and delete yourself", "tự xem và xoá")) {
                 ForEach(explanation?.unexplained ?? [], id: \.path) { folder in
                     ListItemRow(name: folder.path.abbreviatingHome + (folder.isRemainder ? L(" (other files)", " (các file khác)") : ""),
                                 detail: folder.containsProjects ? L("contains git repositories", "có kho git bên trong") : L("not a project or a known cache", "không phải dự án hay cache đã biết"),
-                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(folder.path) })
+                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(folder.path) })
                 }
                 ForEach((explanation?.outsideHome ?? []).filter { $0.bytes > 0 }, id: \.name) { source in
                     ListItemRow(name: source.name, detail: L("apps and tools outside your home folder", "ứng dụng và công cụ ngoài thư mục nhà"),
-                                bytes: source.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(source.name) })
+                                bytes: source.bytes, actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(source.name) })
                 }
                 ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
                             detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
-                            bytes: systemBytes, actionTitle: L("Explain", "Giải thích"),
+                            bytes: systemBytes, actionTitle: L("Analyze", "Phân tích"),
                             isDisabled: { model.explain.isRunning }, action: { model.explainTheRest() })
             }
         }
@@ -408,6 +412,27 @@ struct RestPage: View {
     /// Apps in Application Support, largest first.
     private var appData: [CacheItem] {
         (model.caches.report?.entry(id: AppModel.appDataEntryID)?.items ?? []).sorted { $0.bytes > $1.bytes }.prefix(12).map { $0 }
+    }
+}
+
+/// Group card using SectionHeader instead of a Chip, for non-cleanable sections.
+private struct SectionGroupCard<Rows: View>: View {
+    let header: String
+    let note: String
+    @ViewBuilder var rows: () -> Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                SectionHeader(header)
+                Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                Spacer()
+            }
+            .padding(.top, 12).padding(.bottom, 8)
+            rows()
+        }
+        .padding(.horizontal, 16).padding(.bottom, 6)
+        .contentSurface(cornerRadius: 14)
     }
 }
 
@@ -425,12 +450,12 @@ private struct ExplainerBar: View {
                 Spacer()
                 Button(L("Stop", "Dừng")) { explain.cancel() }.secondaryActionStyle()
             } else {
-                Text(explain.explanation.map { L("Read \(relative($0.exploredAt)).", "Đã đọc \(relative($0.exploredAt)).") }
+                Text(explain.explanation.map { L("Analyzed \(relative($0.exploredAt)).", "Đã phân tích \(relative($0.exploredAt)).") }
                      ?? L("Find the large folders outside your projects and known caches. Nothing is deleted.",
                           "Tìm các thư mục lớn ngoài dự án và cache đã biết. Không xoá gì cả."))
                     .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
-                Button(explain.explanation == nil ? L("Explain disk usage", "Phân tích dung lượng") : L("Explain again", "Phân tích lại")) {
+                Button(explain.explanation == nil ? L("Analyze disk usage", "Phân tích dung lượng") : L("Analyze again", "Phân tích lại")) {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }
                 }
                 .secondaryActionStyle()

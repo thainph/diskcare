@@ -329,7 +329,7 @@ struct CleanupResultBar: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(result.failures.isEmpty ? Theme.success : .orange)
+                .foregroundStyle(result.failures.isEmpty ? Theme.success : Theme.abnormal)
             VStack(alignment: .leading, spacing: 3) {
                 Text(result.message).font(Theme.font(13, .medium))
                 if let failures = result.failureText {
@@ -389,7 +389,7 @@ struct CleanupStatusLine: View {
             Label(result.message + (result.failureText.map { " · " + $0 } ?? ""),
                   systemImage: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(Theme.font(13))
-                .foregroundStyle(result.failures.isEmpty ? Theme.success : .orange)
+                .foregroundStyle(result.failures.isEmpty ? Theme.success : Theme.abnormal)
                 .lineLimit(2)
         }
     }
