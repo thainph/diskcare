@@ -76,7 +76,7 @@ struct SpaceMap: Sendable, Equatable {
         // As the Caches page counts them: the whole cache when it is safe, else its recommended parts.
         let cacheEntries = (model.caches.report?.entries ?? []).filter { $0.id != AppModel.appDataEntryID && $0.tier != .reportOnly }
             .map { entry in
-                let bytes = entry.tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.bytes }
+                let bytes = entry.tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.estimatedFreedBytes }
                 return (id: entry.id, title: entry.title, bytes: bytes, safe: entry.tier == .safe)
             }
             .filter { $0.bytes > 0 }

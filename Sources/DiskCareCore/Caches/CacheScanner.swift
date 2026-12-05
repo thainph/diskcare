@@ -196,7 +196,10 @@ public enum CacheScanner {
     }
 
     /// Cargo build dirs: every profile's `incremental` dir is a pure cache (recommended); a whole
-    /// profile also drops `deps` and forces a full rebuild, so it is only ever picked by hand.
+    /// profile also drops `deps` and forces a full rebuild, so it is only ever picked by hand. A profile
+    /// holding folders Cargo does not create (sidecars a build script copies in) is never emptied whole:
+    /// its `deps`, `build`, `.fingerprint` and `examples` are offered one by one instead, each checked
+    /// to be Cargo's, while the foreign folders and the binaries next to them stay.
     static func cargoItems(
         _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex,
         inUse: InUseIndex, guardrail: DeletionGuard
@@ -215,24 +218,59 @@ public enum CacheScanner {
                     if multipleRoots { relative = (root.path as NSString).lastPathComponent + "/" + relative }
                     let lock = CargoBuildDirectory.lockFile(forItemAt: profilePath)
                     let hazard = CargoBuildDirectory.profileHazard(profilePath)
-                    let references = inUse.referenceReasons(under: profilePath)
+
+                    var parts: [CacheItem] = []
+                    if hazard.blocker != nil {
+                        for (name, why) in CargoBuildDirectory.rebuildableProfileDirectories {
+                            guard let node = index.node(at: profilePath + "/" + name) else { continue }
+                            var notes = [why]
+                            if node.total.hardlinkedBytes > 0 {
+                                let freed = max(0, node.total.bytes - node.total.hardlinkedBytes)
+                                notes.append("frees about \(ByteFormat.string(freed)): \(ByteFormat.string(node.total.hardlinkedBytes)) is hard-linked "
+                                    + "and stays while its other link (the binaries next to it) does")
+                            }
+                            notes += inUse.referenceReasons(under: node.path)
+                            // Recommended so the row can offer them, never preselected: they cost a full rebuild.
+                            parts.append(CacheItem(
+                                id: definition.id + "/" + relative + "/" + name, entryID: definition.id, name: relative + "/" + name,
+                                path: node.path, bytes: node.total.bytes, hardlinkedBytes: node.total.hardlinkedBytes,
+                                lastUsedAt: date(node.total.latestModification), isRecommended: node.total.bytes > 0,
+                                reason: notes.joined(separator: "; "),
+                                blockedReason: dirProblem ?? CargoBuildDirectory.subfolderProblem(node.path) ?? inUse.runningReason(under: node.path),
+                                lockFile: lock
+                            ))
+                        }
+                    }
+
+                    if let incremental = index.node(at: profilePath + "/incremental") {
+                        let problem = dirProblem ?? CargoBuildDirectory.subfolderProblem(incremental.path)
+                        parts.append(CacheItem(
+                            id: definition.id + "/" + relative + "/incremental", entryID: definition.id, name: relative + "/incremental",
+                            path: incremental.path, bytes: incremental.total.bytes, hardlinkedBytes: incremental.total.hardlinkedBytes,
+                            lastUsedAt: date(incremental.total.latestModification), isRecommended: incremental.total.bytes > 0,
+                            isPreselectable: true, reason: "incremental compilation cache: rebuilt on the next build",
+                            blockedReason: problem, lockFile: lock
+                        ))
+                    }
+
                     var notes = ["all of \(profile)'s output: full rebuild"]
                     if let warning = hazard.warning { notes.append(warning) }
-                    notes += references
+                    notes += inUse.referenceReasons(under: profilePath)
+                    var blocker = hazard.blocker
+                    if let base = blocker {
+                        let offered = parts.filter(\.isCleanable).map { ($0.path as NSString).lastPathComponent + "/" }
+                        blocker = base + (offered.isEmpty
+                            ? ": run `cargo clean` in the project instead"
+                            : ": clean \(offered.joined(separator: ", ")) below, or run `cargo clean` in the project")
+                    }
                     items.append(CacheItem(
                         id: definition.id + "/" + relative, entryID: definition.id, name: relative, path: profilePath,
                         bytes: profileNode.total.bytes, hardlinkedBytes: profileNode.total.hardlinkedBytes,
                         lastUsedAt: date(profileNode.total.latestModification), isRecommended: false, reason: notes.joined(separator: "; "),
-                        blockedReason: dirProblem ?? hazard.blocker ?? inUse.runningReason(under: profilePath), lockFile: lock
+                        blockedReason: dirProblem ?? blocker ?? inUse.runningReason(under: profilePath), lockFile: lock,
+                        foreignEntries: hazard.foreign
                     ))
-                    guard let incremental = index.node(at: profilePath + "/incremental") else { continue }
-                    items.append(CacheItem(
-                        id: definition.id + "/" + relative + "/incremental", entryID: definition.id, name: relative + "/incremental",
-                        path: incremental.path, bytes: incremental.total.bytes, hardlinkedBytes: incremental.total.hardlinkedBytes,
-                        lastUsedAt: date(incremental.total.latestModification), isRecommended: incremental.total.bytes > 0,
-                        isPreselectable: true, reason: "incremental compilation cache: rebuilt on the next build",
-                        blockedReason: dirProblem, lockFile: lock
-                    ))
+                    items += parts
                 }
             }
         }

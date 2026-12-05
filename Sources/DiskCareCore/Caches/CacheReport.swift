@@ -29,13 +29,20 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     public let blockedReason: String?
     /// A lock file the owning tool holds while writing here; held by DiskCare while moving the item away.
     public let lockFile: String?
+    /// Folders the owning tool does not create that keep the item whole from being cleaned (sorted), so
+    /// the interface can say what stays and what to clean instead.
+    public let foreignEntries: [String]
 
     public var isCleanable: Bool { blockedReason == nil }
+
+    /// What deleting the item frees, at least: a hard-linked file goes only with its last link, and the
+    /// other link may well survive outside the item (Cargo's binaries next to `deps/`).
+    public var estimatedFreedBytes: Int64 { max(0, bytes - hardlinkedBytes) }
 
     public init(
         id: String, entryID: String, name: String, path: String, bytes: Int64, hardlinkedBytes: Int64,
         lastUsedAt: Date?, isRecommended: Bool, isPreselectable: Bool = false, reason: String?,
-        blockedReason: String? = nil, lockFile: String? = nil
+        blockedReason: String? = nil, lockFile: String? = nil, foreignEntries: [String] = []
     ) {
         self.id = id
         self.entryID = entryID
@@ -49,13 +56,14 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         self.reason = reason
         self.blockedReason = blockedReason
         self.lockFile = lockFile
+        self.foreignEntries = foreignEntries
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile
+        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries
     }
 
-    /// Reports saved by older versions have no `isPreselectable`: treat it as false.
+    /// Reports saved by older versions have no `isPreselectable` (treat it as false) nor `foreignEntries`.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -70,7 +78,8 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
             isPreselectable: try container.decodeIfPresent(Bool.self, forKey: .isPreselectable) ?? false,
             reason: try container.decodeIfPresent(String.self, forKey: .reason),
             blockedReason: try container.decodeIfPresent(String.self, forKey: .blockedReason),
-            lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile)
+            lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile),
+            foreignEntries: try container.decodeIfPresent([String].self, forKey: .foreignEntries) ?? []
         )
     }
 
@@ -126,7 +135,7 @@ public struct CacheReport: Sendable, Codable, Equatable {
 
     /// Bytes "Select all safe" / `--all-safe` would clean.
     public var safeReclaimableBytes: Int64 {
-        allSafeIDs.reduce(0) { total, id in total + (entry(id: id)?.bytes ?? item(id: id)?.bytes ?? 0) }
+        allSafeIDs.reduce(0) { total, id in total + (entry(id: id)?.bytes ?? item(id: id)?.estimatedFreedBytes ?? 0) }
     }
 
     public func entry(id: String) -> CacheEntry? { entries.first { $0.id == id } }

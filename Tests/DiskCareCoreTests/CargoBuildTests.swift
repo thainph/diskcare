@@ -244,6 +244,122 @@ import Testing
         #expect(report.item(id: "t/debug/incremental")?.isCleanable == true)
     }
 
+    /// The layout seen on a real machine: a Tauri build script copies sidecars into `debug/`, and the
+    /// top-level binaries are hard links of files in `deps/`.
+    @Test func foreignFoldersInProfileOfferCargoPartsOneByOne() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/.cargo/target-shared"
+        try makeTargetDir(target)
+        try write(home + "/.cargo/config.toml", "[build]\ntarget-dir = \"\(target)\"\n")
+        let debug = target + "/debug"
+        try write(debug + "/sidecar/node/bin/node", bytes: 3_000)
+        try write(debug + "/sidecar-mcp/server.js", bytes: 2_000)
+        try write(debug + "/sidecar-proxy", bytes: 1_000)
+        try write(debug + "/deps/devdy-0123456789abcdef", bytes: 50_000)
+        try fm.linkItem(atPath: debug + "/deps/devdy-0123456789abcdef", toPath: debug + "/devdy")
+        try write(debug + "/devdy.d", "deps")
+        try fm.createDirectory(atPath: debug + "/deps/devdy-0123456789abcdef.dSYM/Contents", withIntermediateDirectories: true)
+        try write(debug + "/build/devdy-0123456789abcdef/out/icons.rs", bytes: 4_000)
+        try write(debug + "/examples/demo-0123456789abcdef", bytes: 6_000)
+
+        let definitions = CacheCatalog.cargoBuild(home: home, environment: [:], scanRoots: [])
+        let report = scan(definitions, home: home)
+        let entry = try #require(report.entry(id: "cargo-target-shared"))
+        #expect(entry.method == .reportOnly && !entry.isCleanable, "the entry itself is never emptied")
+        let items = Dictionary(uniqueKeysWithValues: entry.items.map { ($0.name, $0) })
+
+        // The whole profile stays blocked, and says what to do instead.
+        let whole = try #require(items["debug"])
+        #expect(whole.foreignEntries == ["sidecar", "sidecar-mcp"])
+        let reason = try #require(whole.blockedReason)
+        #expect(reason.contains("sidecar-mcp/") && reason.contains("Cargo does not create"))
+        #expect(reason.contains("deps/") && reason.contains("incremental/") && reason.contains("cargo clean"))
+        #expect(throws: CacheCleanError.self) { try CacheCleaner.targets(ids: ["cargo-target-shared/debug"], in: report) }
+
+        // Cargo's own parts are offered, each on its own, never preselected (a full rebuild).
+        for part in ["deps", "build", ".fingerprint", "examples"] {
+            let item = try #require(items["debug/" + part], "\(part)")
+            #expect(item.isCleanable && item.isRecommended && !item.isPreselectable, "\(part)")
+            #expect(item.lockFile == debug + "/.cargo-lock", "\(part)")
+        }
+        #expect(items["debug/incremental"]?.isPreselectable == true)
+        #expect(items["release/deps"] == nil, "a clean profile is offered whole, not in parts")
+        #expect(!report.allSafeIDs.contains { $0.hasSuffix("/deps") || $0.hasSuffix("/build") })
+
+        // The hard-linked binary survives through debug/devdy: never counted as freed.
+        let deps = try #require(items["debug/deps"])
+        #expect(deps.estimatedFreedBytes < 50_000 && deps.estimatedFreedBytes <= deps.bytes)
+        if deps.hardlinkedBytes > 0 { #expect(deps.reason?.contains("frees about") == true) }
+
+        let ids = ["deps", "build", ".fingerprint", "examples", "incremental"].map { "cargo-target-shared/debug/" + $0 }
+        let targets = try CacheCleaner.targets(ids: ids, in: report)
+        #expect(targets.count == 5)
+        #expect(targets.first { $0.id.hasSuffix("/deps") }?.bytes == deps.estimatedFreedBytes)
+        let result = CacheCleaner.clean(targets, resolver: CommandResolver(searchPaths: []), home: home, log: DeletionLog(path: home + "/log.jsonl"))
+        let errors = result.outcomes.compactMap(\.error)
+        #expect(result.outcomes.count == 5 && errors.isEmpty, "\(errors)")
+        for part in ["deps", "build", ".fingerprint", "examples", "incremental"] {
+            #expect(!fm.fileExists(atPath: debug + "/" + part), "\(part)")
+        }
+        for kept in ["sidecar/node/bin/node", "sidecar-mcp/server.js", "sidecar-proxy", "devdy", "devdy.d", ".cargo-lock"] {
+            #expect(fm.fileExists(atPath: debug + "/" + kept), "\(kept)")
+        }
+        #expect((try? Data(contentsOf: URL(fileURLWithPath: debug + "/devdy")))?.count == 50_000)
+        #expect(fm.fileExists(atPath: target + "/release/deps/libapp-1.rlib"), "other profiles untouched")
+    }
+
+    @Test func profilePartsMustLookLikeCargosOwn() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        try write(target + "/debug/sidecar/bin")
+        try write(target + "/debug/deps/notes/todo.txt")  // a folder Cargo never puts in deps/
+        try write(target + "/debug/build/Cargo.toml")
+        try write(target + "/debug/.fingerprint/backup/x")  // no `<name>-<hash>`
+        try write(target + "/debug/examples/demo.dSYM/Contents/Info.plist")
+        let definition = CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                         fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))
+        let report = scan([definition], home: home)
+        #expect(report.item(id: "t/debug/deps")?.blockedReason?.contains("notes/") == true)
+        #expect(report.item(id: "t/debug/build")?.blockedReason?.contains("Cargo.toml") == true)
+        #expect(report.item(id: "t/debug/.fingerprint")?.blockedReason?.contains("backup/") == true)
+        #expect(report.item(id: "t/debug/examples")?.isCleanable == true, ".dSYM bundles are Cargo's")
+        #expect(report.item(id: "t/debug/incremental")?.isCleanable == true)
+        let whole = try #require(report.item(id: "t/debug")?.blockedReason)
+        #expect(whole.contains("clean examples/, incremental/ below") && !whole.contains("deps/ below"))
+        #expect(throws: CacheCleanError.self) { try CacheCleaner.targets(ids: ["t/debug/deps"], in: report) }
+
+        #expect(CargoBuildDirectory.isUnitDirectoryName("serde-1f2e3d4c5b6a7980"))
+        #expect(!CargoBuildDirectory.isUnitDirectoryName("backup") && !CargoBuildDirectory.isUnitDirectoryName("-abc")
+            && !CargoBuildDirectory.isUnitDirectoryName("my-"))
+    }
+
+    @Test func heldLockKeepsProfilePartsInPlace() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        try write(target + "/debug/sidecar/bin")
+        let definition = CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                         fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))
+        let report = scan([definition], home: home)
+        let held = open(target + "/debug/.cargo-lock", O_RDONLY)
+        #expect(flock(held, LOCK_EX | LOCK_NB) == 0)
+        let targets = try CacheCleaner.targets(ids: ["t/debug/deps"], in: report)
+        let result = CacheCleaner.clean(targets, resolver: CommandResolver(searchPaths: []), home: home, log: DeletionLog(path: home + "/log.jsonl"))
+        close(held)
+        #expect(result.outcomes.first?.succeeded == false)
+        #expect(fm.fileExists(atPath: target + "/debug/deps/libapp-1.rlib"))
+    }
+
+    @Test func itemsFromOlderReportsDecodeWithoutForeignEntries() throws {
+        let json = #"{"id":"t/debug","entryID":"t","name":"debug","path":"/t/debug","bytes":10,"hardlinkedBytes":4,"isRecommended":false}"#
+        let item = try JSONDecoder().decode(CacheItem.self, from: Data(json.utf8))
+        #expect(item.foreignEntries.isEmpty && item.estimatedFreedBytes == 6)
+    }
+
     @Test func failingGateMakesTheEntryReportOnly() throws {
         let home = try makeHome()
         defer { try? fm.removeItem(atPath: home) }

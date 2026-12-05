@@ -141,7 +141,7 @@ struct CachesPage: View {
                 if !reportOnly.isEmpty {
                     ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
                         ForEach(reportOnly) { entry in
-                            ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
+                            ListItemRow(name: entry.title, detail: Self.keptWhole(entry) ?? entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
                                         actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(entry.paths.first ?? "") })
                         }
                     }
@@ -167,7 +167,7 @@ struct CachesPage: View {
     }
 
     private func size(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
-        tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.bytes }
+        tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.estimatedFreedBytes }
     }
 
     @ViewBuilder
@@ -195,13 +195,33 @@ struct CachesPage: View {
     private func detail(_ entry: CacheEntry, tier: SafetyTier) -> String {
         if !(tier == .safe && entry.isCleanable) {
             let items = entry.recommendedItems.filter(\.isCleanable)
-            return L("\(items.count) unused: ", "\(items.count) mục không dùng: ") + AppModel.shortList(items.map(\.name), limit: 3)
+            let list = L("\(items.count) unused: ", "\(items.count) mục không dùng: ") + AppModel.shortList(items.map(\.name), limit: 3)
+            return Self.keptWhole(entry).map { list + " · " + $0 } ?? list
         }
         switch entry.method {
         case .native: return entry.command ?? L("its own cleanup command", "lệnh dọn của công cụ")
         case .deleteContents: return entry.paths.first?.abbreviatingHome ?? ""
         case .reportOnly: return entry.note ?? ""
         }
+    }
+}
+
+extension CachesPage {
+    /// A Cargo profile left whole because something other than Cargo wrote folders into it (sidecars a
+    /// build script copies in): what stays, and what to clean instead. Nil for every other entry.
+    static func keptWhole(_ entry: CacheEntry) -> String? {
+        let blocked = entry.items.filter { !$0.foreignEntries.isEmpty }
+        guard !blocked.isEmpty else { return nil }
+        let foreign = blocked.flatMap { item in item.foreignEntries.map { item.name + "/" + $0 + "/" } }.joined(separator: ", ")
+        let offered = entry.items.filter { item in item.isCleanable && blocked.contains { item.path.hasPrefix($0.path + "/") } }
+        let names = Set(offered.map { ($0.path as NSString).lastPathComponent })
+        let parts = ["deps", "build", ".fingerprint", "examples", "incremental"].filter(names.contains).map { $0 + "/" }.joined(separator: ", ")
+        if parts.isEmpty {
+            return L("Contains \(foreign), which Cargo does not create: run `cargo clean` in the project.",
+                     "Có \(foreign) không do Cargo tạo: hãy chạy `cargo clean` trong dự án.")
+        }
+        return L("Contains \(foreign), which Cargo does not create: clean \(parts) here (kept: those folders and the binaries), or run `cargo clean` in the project.",
+                 "Có \(foreign) không do Cargo tạo: hãy dọn \(parts) ở đây (giữ lại các thư mục đó và file chạy), hoặc chạy `cargo clean` trong dự án.")
     }
 }
 
