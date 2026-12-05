@@ -385,22 +385,6 @@ private final class BatchRelay: @unchecked Sendable {
     }
 }
 
-/// Icon-only button revealing `path` in Finder, labelled for VoiceOver.
-struct RevealInFinderButton: View {
-    let path: String
-
-    var body: some View {
-        Button {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-        } label: {
-            Image(systemName: "magnifyingglass").frame(width: 22, height: 22).contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .help(L("Reveal in Finder", "Hiện trong Finder"))
-        .accessibilityLabel(L("Reveal \(path.abbreviatingHome) in Finder", "Hiện \(path.abbreviatingHome) trong Finder"))
-    }
-}
-
 extension GrowthWatcher.Alert {
     /// `alert.title` in the interface language.
     var localizedTitle: String {
@@ -428,8 +412,8 @@ extension GrowthWatcher.Alert {
             return L("\(name) grew \(ByteFormat.string(bytes)) in the last \(period), now \(now).",
                      "\(name) tăng \(ByteFormat.string(bytes)) trong \(period) qua, hiện \(now).")
         case .worktreeAdded:
-            return L("\(name) takes \(now), mostly build folders and dependencies duplicated from the other worktrees. See Details › Worktrees.",
-                     "\(name) chiếm \(now), phần lớn là thư mục build và dependency nhân bản từ các worktree khác. Xem Chi tiết › Worktree.")
+            return L("\(name) takes \(now), mostly build folders and dependencies duplicated from the other worktrees. See \(MainSection.projects.title).",
+                     "\(name) chiếm \(now), phần lớn là thư mục build và dependency nhân bản từ các worktree khác. Xem \(MainSection.projects.title).")
         }
     }
 }
@@ -437,9 +421,4 @@ extension GrowthWatcher.Alert {
 /// "+1.2 GB" / "−300 MB".
 func signedBytes(_ bytes: Int64) -> String {
     bytes < 0 ? "−" + ByteFormat.string(-bytes) : "+" + ByteFormat.string(bytes)
-}
-
-/// Last `components` path components: enough to recognise a folder without the full path.
-func shortPath(_ path: String, components: Int = 3) -> String {
-    path.split(separator: "/").suffix(components).joined(separator: "/")
 }

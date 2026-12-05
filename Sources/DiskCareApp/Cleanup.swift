@@ -28,7 +28,7 @@ struct PageSelection {
     var title: String
     var cleanTitle: String
     var cleanBytes: Int64
-    /// Projects: "Remove worktrees + builds · N" (nil on the other pages).
+    /// Projects: "Remove worktrees + builds · N", N picked worktrees (nil with none picked and on the other pages).
     var removeTitle: String?
     /// Hover hint of the clean button.
     var cleanHelp: String?
@@ -140,12 +140,12 @@ extension AppModel {
             if worktrees > 0 { parts.append(L("\(worktrees) worktrees", "\(worktrees) worktree")) }
             if folders > 0 { parts.append(L("\(folders) build folders", "\(folders) thư mục build")) }
             let builds = (selectedWorktreeBuilds + selectedRepositoryBuilds).reduce(Int64(0)) { $0 + $1.bytes }
-            // "Selected 9 worktrees · 20.0 GB build"
+            // "Selected 9 worktrees": the size is on the clean button only.
             return PageSelection(
-                title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · ") + " · " + L("\(ByteFormat.string(builds)) build", "\(ByteFormat.string(builds)) build"),
+                title: L("Selected ", "Đã chọn ") + parts.joined(separator: " · "),
                 cleanTitle: L("Builds only · \(ByteFormat.string(builds))", "Chỉ dọn build · \(ByteFormat.string(builds))"),
                 cleanBytes: builds,
-                removeTitle: L("Remove worktrees + builds · \(worktrees + folders)", "Xoá worktree + build · \(worktrees + folders)"),
+                removeTitle: worktrees > 0 ? L("Remove worktrees + builds · \(worktrees)", "Xoá worktree + build · \(worktrees)") : nil,
                 cleanHelp: L("Keeps the worktrees, code and branches", "Giữ worktree, code và nhánh")
             )
         case .caches:
@@ -317,16 +317,18 @@ struct SelectionBar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(L("Clear", "Bỏ chọn")) { model.clearSelection(section) }
                 .buttonStyle(ThemeButtonStyle(kind: .ghost))
-            if let removeTitle = selection.removeTitle {
-                // Projects: exactly two actions.
+            if section == .projects {
+                // Projects: builds only, and removing the picked worktrees when there are some.
                 Button(selection.cleanTitle) { model.reviewPage(section) }
-                    .buttonStyle(ThemeButtonStyle(kind: .secondary))
+                    .buttonStyle(ThemeButtonStyle(kind: selection.removeTitle == nil ? .primary : .secondary))
                     .disabled(selection.cleanBytes == 0)
                     .help(selection.cleanHelp ?? "")
-                Button(removeTitle) { model.reviewRemoval() }
-                    .buttonStyle(ThemeButtonStyle(kind: .destructive))
-                    .help(L("Deletes the worktree folders; branches stay. Worktrees with changes only lose their builds.",
-                            "Xoá thư mục worktree, nhánh vẫn còn. Worktree có thay đổi chỉ bị dọn build."))
+                if let removeTitle = selection.removeTitle {
+                    Button(removeTitle) { model.reviewRemoval() }
+                        .buttonStyle(ThemeButtonStyle(kind: .destructive))
+                        .help(L("Deletes the worktree folders; branches stay. Worktrees with changes only lose their builds.",
+                                "Xoá thư mục worktree, nhánh vẫn còn. Worktree có thay đổi chỉ bị dọn build."))
+                }
             } else {
                 Button(selection.cleanTitle) { model.reviewPage(section) }
                     .buttonStyle(ThemeButtonStyle(kind: .primary))
