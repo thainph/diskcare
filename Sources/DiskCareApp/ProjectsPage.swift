@@ -21,15 +21,19 @@ struct ProjectsPage: View {
         return ScrollViewReader { proxy in
             Page(model: model, section: .projects) {
                 QuickSelectBar(model: model, projects: projects)
-                ForEach(model.pageHints(.projects), id: \.checkID) { hint in
+                // A check a repository card already shows with its numbers is not repeated here.
+                let cardChecks = Set(projects.repositoryCards.compactMap(\.duplication?.checkID))
+                ForEach(model.pageHints(.projects).filter { !cardChecks.contains($0.checkID) }, id: \.checkID) { hint in
                     PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
                 }
                 if !projects.hasReport {
-                    Card {
-                        Label(model.isScanning ? L("Scanning your home folder…", "Đang quét thư mục nhà…") : L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."),
-                              systemImage: model.isScanning ? "hourglass" : "folder")
-                            .foregroundStyle(Theme.mutedForeground)
+                    if model.isScanning {
+                        EmptyState(icon: "hourglass", title: L("Scanning your home folder…", "Đang quét thư mục nhà…"))
+                    } else {
+                        EmptyState(icon: "folder", title: L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."))
                     }
+                } else if projects.repositoryCards.isEmpty && projects.buildCards.isEmpty {
+                    EmptyState(icon: "checkmark.circle", title: L("Nothing to clean", "Không có gì cần dọn"))
                 }
                 LazyVStack(spacing: 0) {
                     ForEach(projects.repositoryCards) { card in
@@ -81,8 +85,8 @@ struct ProjectsPage: View {
     }
 }
 
-/// "Select quickly ▾" (all merged, all stale, all removable worktrees, or none) and "Select stale build
-/// folders (4)". Also ⌘A (every worktree that may be picked) and Esc (clear) while the page is shown.
+/// "Select all", "Select quickly ▾" (all merged, all stale or all removable worktrees), "Select by kind ▾" and
+/// "Select stale build folders (4)". Also ⌘A (select all) and Esc (clear) while the page is shown.
 private struct QuickSelectBar: View {
     let model: AppModel
     let projects: ProjectsSnapshot
@@ -108,9 +112,6 @@ private struct QuickSelectBar: View {
                         model.quickSelect(projects.removableSelectable)
                     }
                     .disabled(projects.removableSelectable.isEmpty)
-                    Divider()
-                    Button(L("Select all (⌘A)", "Chọn tất cả (⌘A)")) { model.selectAllWorktreesOnPage() }
-                    Button(L("Clear selection (Esc)", "Bỏ chọn (Esc)")) { model.clearSelection(.projects) }
                 } label: {
                     Label(L("Select quickly", "Chọn nhanh"), systemImage: "checklist")
                 }
@@ -139,7 +140,7 @@ private struct QuickSelectBar: View {
                 }
                 .secondaryActionStyle()
                 .help(L("Build folders of repositories untouched for \(model.settings.idleDays)+ days",
-                        "Thư mục build của repo không đụng tới hơn \(model.settings.idleDays) ngày"))
+                        "Thư mục build của kho git không đụng tới hơn \(model.settings.idleDays) ngày"))
             }
         }
         .disabled(model.isCleaning)
@@ -157,13 +158,14 @@ private struct QuickSelectBar: View {
     }
 }
 
-/// "Select all" (every worktree that may be picked and every build folder) / "Deselect all". Its own view so
-/// only it follows the selection.
+/// "Select all" (every worktree that may be picked and every build folder) / "Deselect all", also ⌘A / Esc.
+/// Its own view so only it follows the selection.
 private struct ProjectsSelectAll: View {
     let model: AppModel
 
     var body: some View {
         SelectAllButton(isAll: model.allProjectsSelected, select: { model.selectAllWorktreesOnPage() }, deselect: { model.clearSelection(.projects) })
+            .help(model.allProjectsSelected ? L("Deselect all (Esc)", "Bỏ chọn tất cả (Esc)") : L("Select all (⌘A)", "Chọn tất cả (⌘A)"))
     }
 }
 
@@ -197,7 +199,7 @@ private struct RepositoryHeader: View {
         VStack(alignment: .leading, spacing: 0) {
             CardHeaderRow(
                 model: model, key: card.id, isExpanded: isExpanded, name: card.group.name, chips: card.chips, detail: "",
-                total: card.group.totalBytes,
+                total: card.group.totalBytes, buildBytes: card.group.artifactBytes,
                 growth: model.isGrowingAbnormally(card.group) ? model.growth(of: card.group) : nil, abnormal: true,
                 selectTitle: nil, leading: { RepositoryCheckbox(model: model, card: card) }
             ) {}
@@ -211,7 +213,7 @@ private struct RepositoryHeader: View {
     }
 }
 
-/// A card of build folders: header with the stale chip and "Select stale build folders".
+/// A card of build folders: header with the stale chip and "Select stale (3)".
 private struct BuildCardHeader: View {
     let model: AppModel
     let card: BuildCardData
@@ -219,9 +221,10 @@ private struct BuildCardHeader: View {
 
     var body: some View {
         CardHeaderRow(
-            model: model, key: card.id, isExpanded: isExpanded, name: card.name, chips: card.chips, detail: card.detail, total: card.total,
+            model: model, key: card.id, isExpanded: isExpanded, name: card.name, chips: card.chips, detail: card.detail,
+            total: card.total, buildBytes: card.buildBytes,
             growth: card.base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
-            selectTitle: card.idle.isEmpty ? nil : L("Select stale build folders", "Chọn thư mục build cũ"),
+            selectTitle: card.idle.isEmpty ? nil : L("Select stale builds (\(card.idle.count))", "Chọn build cũ (\(card.idle.count))"),
             leading: { BuildCardCheckbox(model: model, card: card) }
         ) {
             model.selectedPlanPaths.formUnion(card.idle)
@@ -230,7 +233,7 @@ private struct BuildCardHeader: View {
     }
 }
 
-/// Chevron, name, chips, path, size with 7-day growth, and the card's "select" button.
+/// Chevron, name, chips, path, size ("18 GB total · 3 GB build") with 7-day growth, and the card's "select" button.
 private struct CardHeaderRow<Leading: View>: View {
     let model: AppModel
     let key: String
@@ -239,6 +242,8 @@ private struct CardHeaderRow<Leading: View>: View {
     let chips: [ChipData]
     let detail: String
     let total: Int64
+    /// Labels `total` as the whole repository next to its build folders, the number its space-map tile shows.
+    let buildBytes: Int64?
     let growth: Int64?
     let abnormal: Bool
     let selectTitle: String?
@@ -277,6 +282,11 @@ private struct CardHeaderRow<Leading: View>: View {
                     .fixedSize()
             }
             Text(ByteFormat.string(total)).font(Theme.mono(13, .semibold)).frame(minWidth: 72, alignment: .trailing)
+            if let buildBytes {
+                Text(L("total · \(ByteFormat.string(buildBytes)) build", "tổng · \(ByteFormat.string(buildBytes)) build"))
+                    .font(Theme.font(11)).monospacedDigit().foregroundStyle(Theme.mutedForeground)
+                    .fixedSize()
+            }
             if let selectTitle {
                 Button(selectTitle, action: select)
                     .controlSize(.small)
@@ -296,7 +306,7 @@ private struct DuplicationHint: View {
     let finding: WorktreeDuplicationCheck.Finding
 
     var body: some View {
-        let cargo = finding.duplicates.contains { $0.kind == .cargoTarget }
+        let cargo = finding.checkID == WorktreeDuplicationCheck.Finding.cargoCheckID
         let top = finding.duplicates[0]
         let fact = L("\(ByteFormat.string(finding.duplicateBytes)) duplicated: \(top.copies) identical \(top.relativePath) between worktrees. ",
                      "\(ByteFormat.string(finding.duplicateBytes)) bị nhân bản: \(top.copies) bản \(top.relativePath) giống nhau giữa các worktree. ")
@@ -304,13 +314,20 @@ private struct DuplicationHint: View {
             model: model,
             text: fact + (cargo ? L("Turn on sccache so worktrees share build results.", "Bật sccache để các worktree dùng chung kết quả build.")
                                 : L("pnpm lets worktrees share one dependency store.", "Dùng pnpm để các worktree dùng chung kho dependency.")),
-            checkID: cargo ? "cargo-build-cache" : "npm-to-pnpm",
-            fallbackTitle: cargo ? L("Turn on sccache", "Bật sccache") : L("How to switch to pnpm", "Cách chuyển sang pnpm"),
+            checkID: finding.checkID,
+            fallbackTitle: cargo ? L("Turn on sccache", "Bật sccache") : L("How to switch to pnpm", "Hướng dẫn chuyển sang pnpm"),
             okText: fact + (cargo ? L("sccache is on: each worktree still keeps its own target; clean the builds of worktrees you are done with.",
                                       "sccache đã bật: mỗi worktree vẫn giữ target riêng; hãy dọn build của worktree đã xong.")
                                   : L("Clean the builds of worktrees you are done with.", "Hãy dọn build của worktree đã xong."))
         )
     }
+}
+
+extension WorktreeDuplicationCheck.Finding {
+    static let cargoCheckID = "cargo-build-cache"
+
+    /// The Doctor check that prevents this duplication: sccache for Rust targets, else pnpm.
+    var checkID: String { duplicates.contains { $0.kind == .cargoTarget } ? Self.cargoCheckID : "npm-to-pnpm" }
 }
 
 // MARK: Picking many worktrees
@@ -418,7 +435,8 @@ private struct RepositorySelectionBar: View {
     }
 }
 
-/// "Merged · 12/40": soft when unused, filled when it is exactly what is picked.
+/// "Merged (40)": plain when none of them is picked, soft when some are, filled when it is exactly what is picked.
+/// It counts the filter, not the selection: how many are picked is in the selection bar.
 private struct FilterChip: View {
     let title: String
     let total: Int
@@ -428,7 +446,7 @@ private struct FilterChip: View {
 
     var body: some View {
         Button(action: action) {
-            Text(selected > 0 ? "\(title) · \(selected)/\(total)" : "\(title) (\(total))")
+            Text("\(title) (\(total))")
                 .font(Theme.font(11, .semibold)).monospacedDigit()
                 .lineLimit(1)
                 .padding(.horizontal, 9)
@@ -463,11 +481,8 @@ private struct WorktreeSectionHeader: View {
                 }
                 .disabled(model.isCleaning)
             }
-            Text(section.title).font(Theme.font(11, .bold)).tracking(0.6).textCase(.uppercase).foregroundStyle(Theme.mutedForeground)
+            SectionHeader(section.title)
             Text("\(section.rows.count)").font(Theme.font(11, .semibold)).monospacedDigit().foregroundStyle(Theme.mutedForeground)
-            if selected > 0 {
-                Text(L("· \(selected) selected", "· đã chọn \(selected)")).font(Theme.font(11)).foregroundStyle(Theme.primary)
-            }
             Spacer()
             if section.rows.count > WorktreeSectionData.collapseAbove, isOpen {
                 Button(L("Show less", "Thu gọn")) { model.expandedWorktreeSections.remove(section.id) }

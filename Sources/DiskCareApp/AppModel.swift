@@ -159,6 +159,8 @@ final class AppModel {
         var report: ScanReport?
         var docker: DockerReport?
         var caches: CacheReport?
+        /// The last disk explanation. Valid only when scan coverage matches `exploredCoverage` UserDefaults.
+        var explanation: DiskExplanation?
     }
 
     private static var snapshotURL: URL {
@@ -166,7 +168,7 @@ final class AppModel {
     }
 
     func saveSnapshot() {
-        let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report)
+        let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report, explanation: explain.explanation)
         let url = Self.snapshotURL
         Task.detached(priority: .background) {
             try? DurableFile.writeJSON(snapshot, to: url.path)
@@ -191,6 +193,15 @@ final class AppModel {
         if lastScanAt == nil { lastScanAt = snapshot.report?.scannedAt }
         let scope = await settings.scanScopeInBackground()
         if let report { growth.startWatching(report, excludedPaths: scope.excludedPaths) }
+        // Restore saved explanation when scan coverage hasn't changed: avoids "System & not measured"
+        // inflation from /Applications and exploredBytes being missing after every relaunch.
+        if let explanation = snapshot.explanation {
+            let roots = report?.roots ?? [NSHomeDirectory()]
+            let coverage = (roots + ["exclude:"] + scope.userExcluded.sorted()).joined(separator: "\n")
+            if UserDefaults.standard.string(forKey: Self.exploredCoverage) == coverage {
+                explain.restore(explanation)
+            }
+        }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }
@@ -240,15 +251,6 @@ final class AppModel {
         guard let lastScanAt else { return L("No full scan yet", "Chưa quét lần nào") }
         let age = Formatters.relative(lastScanAt)
         return L("Last full scan \(age)", "Quét gần nhất \(age)")
-    }
-
-    /// "5′ ago" for the sidebar: minutes, hours or days since the last full scan.
-    var lastScanShortText: String {
-        guard let lastScanAt else { return "—" }
-        let minutes = max(0, Int(Date().timeIntervalSince(lastScanAt) / 60))
-        if minutes < 60 { return L("\(minutes)′ ago", "\(minutes)′ trước") }
-        if minutes < 48 * 60 { return L("\(minutes / 60)h ago", "\(minutes / 60)h trước") }
-        return L("\(minutes / 1440)d ago", "\(minutes / 1440)d trước")
     }
 
     var menuTitle: String {
@@ -308,7 +310,7 @@ final class AppModel {
         // One feed rebuild for the whole scan, after projects, Docker and caches are recorded.
         growth.hold()
         let scope = await settings.scanScopeInBackground()
-        let totalSteps = 3
+        let totalSteps = 4
         let progress = ScanProgress()
         // The file and repository counts, once a second and only while a window or the popover shows them.
         scanProgress = progress
@@ -325,7 +327,7 @@ final class AppModel {
         let homeReport = await DiskAnalyzer.analyze(scope.scanOptions(priority: priority, progress: progress))
         // Worktrees of the scanned repositories: the ones the home scan skipped (outside home, or in an
         // excluded folder) are measured on their own.
-        scanStatus = ScanStatus(step: 1, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
+        scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Finding worktrees", "Đang tìm worktree"))
         var discovered = await WorktreeDiscovery.discover(
             homeReport, skippedPaths: scope.excludedPaths, unreadablePaths: scope.unreadableForWorktrees,
             userExcluded: scope.userExcluded, squashCache: SquashMergeCache(), priority: priority, progress: progress
@@ -337,7 +339,7 @@ final class AppModel {
         report = discovered
         scanScope = scope
 
-        scanStatus = ScanStatus(step: 2, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
+        scanStatus = ScanStatus(step: 3, totalSteps: totalSteps, title: L("Checking Docker", "Đang kiểm tra Docker"))
         let dockerReport = await DockerScanner.scan()
         // Unchanged reports are not assigned: every assignment re-renders what shows them.
         if dockerReport != self.dockerReport { self.dockerReport = dockerReport }
@@ -351,7 +353,7 @@ final class AppModel {
         }
         evaluateSpaceAlerts()
 
-        scanStatus = ScanStatus(step: 3, totalSteps: totalSteps, title: L("Measuring developer caches", "Đang đo cache"))
+        scanStatus = ScanStatus(step: 4, totalSteps: totalSteps, title: L("Measuring developer caches", "Đang đo cache"))
         progress.reset()
         await caches.refresh(priority: priority, progress: progress)
         preselectSafe()

@@ -55,7 +55,7 @@ public enum Cleaner {
         @Sendable func start(_ candidate: CleanupCandidate, mode: String) -> CleanupCandidate {
             log.append(DeletionRecord(
                 path: candidate.path, bytes: candidate.bytes, mode: mode,
-                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: "started"
+                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: "started", phase: "intent"
             ))
             return candidate
         }
@@ -64,7 +64,7 @@ public enum Cleaner {
             let candidate = outcome.candidate
             log.append(DeletionRecord(
                 path: candidate.path, bytes: candidate.bytes, mode: mode,
-                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: outcome.error ?? "ok"
+                source: candidate.action == .deleteArtifact ? "artifact" : "worktree", result: outcome.error ?? "ok", phase: "result"
             ))
             progress?(outcome)
             return outcome

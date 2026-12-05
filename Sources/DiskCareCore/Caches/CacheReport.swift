@@ -29,13 +29,24 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     public let blockedReason: String?
     /// A lock file the owning tool holds while writing here; held by DiskCare while moving the item away.
     public let lockFile: String?
+    /// Folders the owning tool does not create that keep the item whole from being cleaned (sorted), so
+    /// the interface can say what stays and what to clean instead.
+    public let foreignEntries: [String]
+    /// Offered only to be ticked on its own (a Cargo profile's `deps/`: a full rebuild): never recommended,
+    /// so never part of a row, group, page or "all safe" selection.
+    public let isManualPick: Bool
 
     public var isCleanable: Bool { blockedReason == nil }
+
+    /// What deleting the item frees, at least: a hard-linked file goes only with its last link, and the
+    /// other link may well survive outside the item (Cargo's binaries next to `deps/`).
+    public var estimatedFreedBytes: Int64 { max(0, bytes - hardlinkedBytes) }
 
     public init(
         id: String, entryID: String, name: String, path: String, bytes: Int64, hardlinkedBytes: Int64,
         lastUsedAt: Date?, isRecommended: Bool, isPreselectable: Bool = false, reason: String?,
-        blockedReason: String? = nil, lockFile: String? = nil
+        blockedReason: String? = nil, lockFile: String? = nil, foreignEntries: [String] = [],
+        isManualPick: Bool = false
     ) {
         self.id = id
         self.entryID = entryID
@@ -44,18 +55,20 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         self.bytes = bytes
         self.hardlinkedBytes = hardlinkedBytes
         self.lastUsedAt = lastUsedAt
-        self.isRecommended = isRecommended && blockedReason == nil
+        self.isRecommended = isRecommended && blockedReason == nil && !isManualPick
         self.isPreselectable = isPreselectable && self.isRecommended
         self.reason = reason
         self.blockedReason = blockedReason
         self.lockFile = lockFile
+        self.foreignEntries = foreignEntries
+        self.isManualPick = isManualPick
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile
+        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries, isManualPick
     }
 
-    /// Reports saved by older versions have no `isPreselectable`: treat it as false.
+    /// Reports saved by older versions have no `isPreselectable` (treat it as false) nor `foreignEntries` / `isManualPick`.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -70,7 +83,9 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
             isPreselectable: try container.decodeIfPresent(Bool.self, forKey: .isPreselectable) ?? false,
             reason: try container.decodeIfPresent(String.self, forKey: .reason),
             blockedReason: try container.decodeIfPresent(String.self, forKey: .blockedReason),
-            lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile)
+            lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile),
+            foreignEntries: try container.decodeIfPresent([String].self, forKey: .foreignEntries) ?? [],
+            isManualPick: try container.decodeIfPresent(Bool.self, forKey: .isManualPick) ?? false
         )
     }
 
@@ -110,6 +125,14 @@ public struct CacheEntry: Sendable, Codable, Identifiable, Equatable {
 
     public var isCleanable: Bool { safety.isCleanable && method != .reportOnly }
     public var recommendedItems: [CacheItem] { safety.isCleanable ? items.filter(\.isRecommended) : [] }
+    /// Cleanable items offered only one by one (`CacheItem.isManualPick`).
+    public var manualItems: [CacheItem] { safety.isCleanable ? items.filter { $0.isManualPick && $0.isCleanable } : [] }
+
+    /// What ticking the entry's row (or its group's or page's "Select all") cleans: the whole cache when it
+    /// is safe and cleanable, else its recommended parts. Manual picks are never included.
+    public var bulkSelectionIDs: [String] {
+        safety == .safe && isCleanable ? [id] : recommendedItems.filter(\.isCleanable).map(\.id)
+    }
 
     public func idleDays(now: Date = Date()) -> Int? {
         lastModifiedAt.map { max(0, Int(now.timeIntervalSince($0) / 86_400)) }
@@ -126,7 +149,7 @@ public struct CacheReport: Sendable, Codable, Equatable {
 
     /// Bytes "Select all safe" / `--all-safe` would clean.
     public var safeReclaimableBytes: Int64 {
-        allSafeIDs.reduce(0) { total, id in total + (entry(id: id)?.bytes ?? item(id: id)?.bytes ?? 0) }
+        allSafeIDs.reduce(0) { total, id in total + (entry(id: id)?.bytes ?? item(id: id)?.estimatedFreedBytes ?? 0) }
     }
 
     public func entry(id: String) -> CacheEntry? { entries.first { $0.id == id } }

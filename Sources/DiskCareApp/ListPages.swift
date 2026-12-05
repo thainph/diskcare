@@ -133,41 +133,53 @@ struct CachesPage: View {
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
             if let report {
-                CachesSelectAll(caches: caches, ids: [SafetyTier.safe, .rebuild].flatMap { tier in entries(tier, report).flatMap { ids($0, tier: tier) } })
-                    .disabled(model.isCleaning)
-                group(.safe, report: report, caches: caches)
-                group(.rebuild, report: report, caches: caches)
+                let safeRows = entries(.safe, report)
+                let rebuildRows = entries(.rebuild, report)
                 let reportOnly = entries(.reportOnly, report).filter { $0.id != AppModel.appDataEntryID }
-                if !reportOnly.isEmpty {
-                    ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
-                        ForEach(reportOnly) { entry in
-                            ListItemRow(name: entry.title, detail: entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
-                                        actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(entry.paths.first ?? "") })
+                if safeRows.isEmpty && rebuildRows.isEmpty && reportOnly.isEmpty {
+                    EmptyState(icon: "checkmark.circle", title: L("Nothing to clean", "Không có gì cần dọn"),
+                               message: L("All caches are empty.", "Tất cả cache đều trống."))
+                } else {
+                    CachesSelectAll(caches: caches, ids: [SafetyTier.safe, .rebuild].flatMap { tier in entries(tier, report).flatMap { ids($0, tier: tier) } })
+                        .disabled(model.isCleaning)
+                    group(.safe, report: report, caches: caches)
+                    group(.rebuild, report: report, caches: caches)
+                    if !reportOnly.isEmpty {
+                        ListGroupCard(tier: L("Report only", "Chỉ xem"), style: .muted, note: L("never cleaned by DiskCare", "DiskCare không xoá")) {
+                            ForEach(reportOnly) { entry in
+                                ListItemRow(name: entry.title, detail: Self.keptWhole(entry) ?? entry.note ?? entry.paths.first?.abbreviatingHome ?? "", bytes: entry.bytes,
+                                            actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(entry.paths.first ?? "") })
+                            }
                         }
                     }
                 }
+            } else if model.isScanning {
+                Card { Label { Text(L("Measuring caches…", "Đang đo cache…")) } icon: { PageSpinner() } }
             } else {
-                Card {
-                    Label(model.isScanning ? L("Measuring caches…", "Đang đo cache…") : L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."),
-                          systemImage: "hourglass")
-                        .foregroundStyle(Theme.mutedForeground)
-                }
+                EmptyState(icon: "circle.dashed", title: L("Caches appear after the first scan.", "Cache sẽ hiện sau lần quét đầu tiên."))
             }
         }
     }
 
     private func entries(_ tier: SafetyTier, _ report: CacheReport) -> [CacheEntry] {
-        report.entries.filter { $0.bytes > 0 && $0.tier == tier && (tier == .reportOnly || !ids($0, tier: tier).isEmpty) }
-            .sorted { size($0, tier: tier) > size($1, tier: tier) }
+        report.entries.filter { entry in
+            entry.bytes > 0 && entry.tier == tier && (tier == .reportOnly || !ids(entry, tier: tier).isEmpty || !entry.manualItems.isEmpty)
+        }
+        .sorted { offered($0, tier: tier) > offered($1, tier: tier) }
     }
 
-    /// What ticking the row cleans: the whole cache, or its recommended parts (old versions…).
+    /// What ticking the row cleans: the whole cache, or its recommended parts (old versions…). Never the
+    /// manual picks, which have rows of their own.
     private func ids(_ entry: CacheEntry, tier: SafetyTier) -> [String] {
-        tier == .safe && entry.isCleanable ? [entry.id] : entry.recommendedItems.filter(\.isCleanable).map(\.id)
+        entry.bulkSelectionIDs
+    }
+
+    private func offered(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
+        size(entry, tier: tier) + entry.manualItems.reduce(0) { $0 + $1.estimatedFreedBytes }
     }
 
     private func size(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
-        tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.bytes }
+        tier == .safe && entry.isCleanable ? entry.bytes : entry.recommendedItems.filter(\.isCleanable).reduce(0) { $0 + $1.estimatedFreedBytes }
     }
 
     @ViewBuilder
@@ -184,9 +196,19 @@ struct CachesPage: View {
             ) {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
-                    ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), isDisabled: { model.isCleaning },
-                                cleanupState: { model.cleanupState(cacheIDs: ids) })
+                    if ids.isEmpty {
+                        // Only manual picks: the row just names the cache, its parts are ticked below.
+                        ListItemRow(name: entry.title, detail: Self.keptWhole(entry) ?? entry.note ?? "", bytes: nil)
+                    } else {
+                        ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
+                                    bytes: size(entry, tier: tier), isDisabled: { model.isCleaning },
+                                    cleanupState: { model.cleanupState(cacheIDs: ids) })
+                    }
+                    ForEach(entry.manualItems) { item in
+                        ListItemRow(isSelected: $caches[selected: item.id], name: item.name, detail: item.reason ?? item.path.abbreviatingHome,
+                                    bytes: item.estimatedFreedBytes, isDisabled: { model.isCleaning },
+                                    cleanupState: { model.cleanupState(cacheIDs: [item.id]) })
+                    }
                 }
             }
         }
@@ -195,13 +217,33 @@ struct CachesPage: View {
     private func detail(_ entry: CacheEntry, tier: SafetyTier) -> String {
         if !(tier == .safe && entry.isCleanable) {
             let items = entry.recommendedItems.filter(\.isCleanable)
-            return L("\(items.count) unused: ", "\(items.count) mục không dùng: ") + AppModel.shortList(items.map(\.name), limit: 3)
+            let list = L("\(items.count) unused: ", "\(items.count) mục không dùng: ") + AppModel.shortList(items.map(\.name), limit: 3)
+            return Self.keptWhole(entry).map { list + " · " + $0 } ?? list
         }
         switch entry.method {
         case .native: return entry.command ?? L("its own cleanup command", "lệnh dọn của công cụ")
         case .deleteContents: return entry.paths.first?.abbreviatingHome ?? ""
         case .reportOnly: return entry.note ?? ""
         }
+    }
+}
+
+extension CachesPage {
+    /// A Cargo profile left whole because something other than Cargo wrote folders into it (sidecars a
+    /// build script copies in): what stays, and what to clean instead. Nil for every other entry.
+    static func keptWhole(_ entry: CacheEntry) -> String? {
+        let blocked = entry.items.filter { !$0.foreignEntries.isEmpty }
+        guard !blocked.isEmpty else { return nil }
+        let foreign = blocked.flatMap { item in item.foreignEntries.map { item.name + "/" + $0 + "/" } }.joined(separator: ", ")
+        let offered = entry.items.filter { item in item.isCleanable && blocked.contains { item.path.hasPrefix($0.path + "/") } }
+        let names = Set(offered.map { ($0.path as NSString).lastPathComponent })
+        let parts = ["deps", "build", ".fingerprint", "examples", "incremental"].filter(names.contains).map { $0 + "/" }.joined(separator: ", ")
+        if parts.isEmpty {
+            return L("Contains \(foreign), which Cargo does not create: run `cargo clean` in the project.",
+                     "Có \(foreign) không do Cargo tạo: hãy chạy `cargo clean` trong dự án.")
+        }
+        return L("Contains \(foreign), which Cargo does not create: clean \(parts) here (kept: those folders and the binaries), or run `cargo clean` in the project.",
+                 "Có \(foreign) không do Cargo tạo: hãy dọn \(parts) ở đây (giữ lại các thư mục đó và file chạy), hoặc chạy `cargo clean` trong dự án.")
     }
 }
 
@@ -239,14 +281,14 @@ struct DockerPage: View {
                         .disabled(model.isCleaning)
                     groups(report)
                 } else {
-                    Card {
-                        ContentUnavailableView {
-                            Label(L("Docker isn't running", "Docker chưa chạy"), systemImage: "shippingbox")
-                        } description: {
-                            Text(L("Start Docker Desktop or OrbStack, then scan again.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét lại."))
-                        } actions: {
-                            Button(L("Scan again", "Quét lại")) { model.scan() }
-                        }
+                    EmptyState(
+                        icon: "shippingbox",
+                        title: L("Docker isn't running", "Docker chưa chạy"),
+                        message: L("Start Docker Desktop or OrbStack, then scan again.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét lại.")
+                    ) {
+                        Button(L("Scan now", "Quét ngay")) { model.scan() }
+                            .secondaryActionStyle()
+                            .disabled(model.isScanning || model.isCleaning)
                     }
                 }
             } else {
@@ -372,34 +414,34 @@ struct RestPage: View {
                    "DiskCare không tự xoá những thứ này vì có thể là dữ liệu của bạn. Mỗi dòng chỉ ra cách dọn đúng chỗ."))
             ExplainerBar(model: model)
             if let explanation, !explanation.notReadWithoutFullDiskAccess.isEmpty {
-                FullDiskAccessHint(folders: explanation.notReadWithoutFullDiskAccess) {
+                FullDiskAccessHint(folders: explanation.notReadWithoutFullDiskAccess, rerun: {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }
-                }
+                })
             }
             ForEach(model.pageHints(.rest), id: \.checkID) { hint in
                 PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
             }
             if !apps.isEmpty {
-                ListGroupCard(tier: L("App data", "Dữ liệu ứng dụng"), style: .muted, note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
+                SectionGroupCard(header: L("App data", "Dữ liệu ứng dụng"), note: L("clean it from inside each app", "dọn từ bên trong từng app")) {
                     ForEach(apps, id: \.id) { item in
                         ListItemRow(name: item.name, detail: item.reason ?? item.path.abbreviatingHome, bytes: item.bytes,
-                                    actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(item.path) })
+                                    actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(item.path) })
                     }
                 }
             }
-            ListGroupCard(tier: L("Other large folders", "Thư mục lớn khác"), style: .muted, note: L("look and delete yourself", "tự xem và xoá")) {
+            SectionGroupCard(header: L("Other large folders", "Thư mục lớn khác"), note: L("look and delete yourself", "tự xem và xoá")) {
                 ForEach(explanation?.unexplained ?? [], id: \.path) { folder in
                     ListItemRow(name: folder.path.abbreviatingHome + (folder.isRemainder ? L(" (other files)", " (các file khác)") : ""),
                                 detail: folder.containsProjects ? L("contains git repositories", "có kho git bên trong") : L("not a project or a known cache", "không phải dự án hay cache đã biết"),
-                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(folder.path) })
+                                bytes: folder.bytes, actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(folder.path) })
                 }
                 ForEach((explanation?.outsideHome ?? []).filter { $0.bytes > 0 }, id: \.name) { source in
                     ListItemRow(name: source.name, detail: L("apps and tools outside your home folder", "ứng dụng và công cụ ngoài thư mục nhà"),
-                                bytes: source.bytes, actionTitle: L("Show in Finder", "Mở Finder"), action: { revealInFinder(source.name) })
+                                bytes: source.bytes, actionTitle: L("Show in Finder", "Hiện trong Finder"), action: { revealInFinder(source.name) })
                 }
                 ListItemRow(name: L("System & not measured", "Hệ thống & chưa đo"),
                             detail: L("macOS, snapshots, what is not measured yet · managed by macOS", "macOS, snapshot, phần chưa đo · macOS tự quản lý"),
-                            bytes: systemBytes, actionTitle: L("Explain", "Giải thích"),
+                            bytes: systemBytes, actionTitle: L("Analyze", "Phân tích"),
                             isDisabled: { model.explain.isRunning }, action: { model.explainTheRest() })
             }
         }
@@ -408,6 +450,27 @@ struct RestPage: View {
     /// Apps in Application Support, largest first.
     private var appData: [CacheItem] {
         (model.caches.report?.entry(id: AppModel.appDataEntryID)?.items ?? []).sorted { $0.bytes > $1.bytes }.prefix(12).map { $0 }
+    }
+}
+
+/// Group card using SectionHeader instead of a Chip, for non-cleanable sections.
+private struct SectionGroupCard<Rows: View>: View {
+    let header: String
+    let note: String
+    @ViewBuilder var rows: () -> Rows
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                SectionHeader(header)
+                Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                Spacer()
+            }
+            .padding(.top, 12).padding(.bottom, 8)
+            rows()
+        }
+        .padding(.horizontal, 16).padding(.bottom, 6)
+        .contentSurface(cornerRadius: 14)
     }
 }
 
@@ -425,12 +488,12 @@ private struct ExplainerBar: View {
                 Spacer()
                 Button(L("Stop", "Dừng")) { explain.cancel() }.secondaryActionStyle()
             } else {
-                Text(explain.explanation.map { L("Read \(relative($0.exploredAt)).", "Đã đọc \(relative($0.exploredAt)).") }
+                Text(explain.explanation.map { L("Analyzed \(relative($0.exploredAt)).", "Đã phân tích \(relative($0.exploredAt)).") }
                      ?? L("Find the large folders outside your projects and known caches. Nothing is deleted.",
                           "Tìm các thư mục lớn ngoài dự án và cache đã biết. Không xoá gì cả."))
                     .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
                 Spacer()
-                Button(explain.explanation == nil ? L("Explain disk usage", "Phân tích dung lượng") : L("Explain again", "Phân tích lại")) {
+                Button(explain.explanation == nil ? L("Analyze disk usage", "Phân tích dung lượng") : L("Analyze again", "Phân tích lại")) {
                     Task { await model.explainDiskUsage(priority: .userInitiated) }
                 }
                 .secondaryActionStyle()

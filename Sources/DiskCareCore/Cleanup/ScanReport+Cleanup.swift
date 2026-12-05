@@ -18,11 +18,22 @@ extension ScanReport {
         let removedArtifacts = artifacts.filter { removedArtifactPaths.contains($0.path) && !inRemovedWorktree($0.path) }
         let removedCheckouts = workspaces.filter { removedWorktrees.contains($0.path) }
         func removedArtifactBytes(under folder: String) -> (bytes: Int64, count: Int) {
-            let inside = removedArtifacts.filter { inside($0.path, folder) && $0.path != folder }
+            // Only scanned (non-external) artifacts: external ones are not in this workspace's totals.bytes.
+            let inside = removedArtifacts.filter { inside($0.path, folder) && $0.path != folder && !isExternal($0.path) }
             return (inside.reduce(0) { $0 + $1.totals.bytes }, inside.count)
         }
         func removedCheckoutBytes(under folder: String) -> (bytes: Int64, artifacts: Int64, count: Int) {
-            let nested = removedCheckouts.filter { $0.path.hasPrefix(folder + "/") }
+            // Only non-external, top-level removed checkouts: external ones are not in this workspace's
+            // totals.bytes, and nested ones are already included in their parent checkout's total.
+            let nested = removedCheckouts.filter { checkout in
+                checkout.path.hasPrefix(folder + "/")
+                    && !isExternal(checkout.path)
+                    && !removedCheckouts.contains { other in
+                        other.path != checkout.path
+                            && checkout.path.hasPrefix(other.path + "/")
+                            && other.path.hasPrefix(folder + "/")
+                    }
+            }
             return (nested.reduce(0) { $0 + $1.totals.bytes }, nested.reduce(0) { $0 + $1.artifactBytes }, nested.reduce(0) { $0 + $1.artifactCount })
         }
         func gone(_ path: String) -> Bool { removedArtifactPaths.contains { inside(path, $0) } || inRemovedWorktree(path) }
@@ -40,13 +51,18 @@ extension ScanReport {
             )
         }
 
-        // Bytes the scan itself measured (extra worktree scans are not in `stats`).
-        let scannedRemoved = removedArtifacts.filter { !isExternal($0.path) }.reduce(0) { $0 + $1.totals.bytes }
-            + removedCheckouts.filter { checkout in
-                !isExternal(checkout.path) && !removedCheckouts.contains { checkout.path.hasPrefix($0.path + "/") }
-            }.reduce(0) { $0 + $1.totals.bytes }
+        // Bytes and file counts the scan itself measured (extra worktree scans are not in `stats`).
+        let scannedNonExternal = removedArtifacts.filter { !isExternal($0.path) }
+        let scannedTopCheckouts = removedCheckouts.filter { checkout in
+            !isExternal(checkout.path) && !removedCheckouts.contains { checkout.path.hasPrefix($0.path + "/") }
+        }
+        let scannedRemovedBytes = scannedNonExternal.reduce(0) { $0 + $1.totals.bytes }
+            + scannedTopCheckouts.reduce(0) { $0 + $1.totals.bytes }
+        let scannedRemovedFiles = scannedNonExternal.reduce(0) { $0 + $1.totals.files }
+            + scannedTopCheckouts.reduce(0) { $0 + $1.totals.files }
         var stats = self.stats
-        stats.bytes = max(0, stats.bytes - scannedRemoved)
+        stats.bytes = max(0, stats.bytes - scannedRemovedBytes)
+        stats.files = max(0, stats.files - scannedRemovedFiles)
 
         var result = ScanReport(
             roots: roots, scannedAt: scannedAt, stats: stats, gitDurationSeconds: gitDurationSeconds,

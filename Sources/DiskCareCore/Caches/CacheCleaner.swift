@@ -15,6 +15,7 @@ public struct CacheCleanTarget: Sendable, Codable, Identifiable {
     public let paths: [String]
     /// Directories an item must stay strictly inside (the entry's paths).
     public let containers: [String]
+    /// Entry: its measured size. Item: what deleting it frees at least (hard links not counted).
     public let bytes: Int64
     public let nativeCommand: NativeCleanCommand?
     public let fallback: CacheFallback
@@ -90,7 +91,8 @@ public enum CacheCleaner {
                 if let reason = item.blockedReason { throw CacheCleanError.blocked(id, reason) }
                 targets.append(CacheCleanTarget(
                     id: item.id, kind: .item, title: "\(entry.title): \(item.name)", safety: entry.safety, paths: [item.path],
-                    containers: entry.paths, bytes: item.bytes, nativeCommand: nil, fallback: .deleteContents, lockFile: item.lockFile
+                    containers: entry.paths, bytes: item.estimatedFreedBytes, nativeCommand: nil, fallback: .deleteContents,
+                    lockFile: item.lockFile
                 ))
             } else {
                 throw CacheCleanError.unknownID(id)
@@ -125,14 +127,14 @@ public enum CacheCleaner {
             for path in target.paths {
                 log.append(DeletionRecord(
                     path: path, bytes: target.paths.count == 1 ? target.bytes : 0, mode: mode.rawValue,
-                    source: target.kind == .item ? "cache-item" : "cache-entry", result: "started"
+                    source: target.kind == .item ? "cache-item" : "cache-entry", result: "started", phase: "intent"
                 ))
             }
             let outcome = clean(target, mode: mode, resolver: resolver, home: home)
             for path in outcome.target.paths {
                 log.append(DeletionRecord(
                     path: path, bytes: outcome.target.paths.count == 1 ? outcome.target.bytes : 0, mode: outcome.action,
-                    source: outcome.target.kind == .item ? "cache-item" : "cache-entry", result: outcome.error ?? "ok"
+                    source: outcome.target.kind == .item ? "cache-item" : "cache-entry", result: outcome.error ?? "ok", phase: "result"
                 ))
             }
             results[index] = outcome

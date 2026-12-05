@@ -269,30 +269,43 @@ private struct BottomBar: View {
                 CleanupResultBar(model: model, result: result)
             }
         }
-        // A new selection on the page takes the bar: the result (also on the Overview) is dismissed.
+        // A new selection on the page takes the bar: the result is dismissed.
         .onChange(of: selection != nil) { _, selected in
             if selected, model.cleanupProgress == nil { model.cleanupResult = nil }
         }
     }
 }
 
-/// The running scan's step, or when the last one finished. Only this view follows the scan progress; its
-/// width is fixed so the header never lays out again at each step.
+/// The running scan's step, or a clock icon with the last-scan time as a tooltip. Width is fixed so the
+/// header never lays out again at each progress tick.
 private struct ScanHeaderStatus: View {
     let model: AppModel
 
     var body: some View {
-        let status = model.scanStatus
-        HStack(spacing: 8) {
-            Text(status.map { "\($0.title) (\($0.step)/\($0.totalSteps))" } ?? model.lastScanText)
-                .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
-                .lineLimit(1).truncationMode(.middle)
-                .frame(width: 200, alignment: .trailing)
-            ZStack {
-                if status != nil { ProgressView().controlSize(.small) }
+        Group {
+            if let status = model.scanStatus {
+                HStack(spacing: 6) {
+                    Text(status.title)
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .lineLimit(1).truncationMode(.tail)
+                    Text("\(status.step)/\(status.totalSteps)")
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .monospacedDigit().fixedSize()
+                    ProgressView().controlSize(.small)
+                }
+                .help(status.detail)
+            } else {
+                // The time itself is in the sidebar; here only a clock tinted by age, the text on hover.
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    Image(systemName: "clock")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.scanStaleness.color)
+                        .help(model.lastScanText)
+                        .accessibilityLabel(model.lastScanText)
+                }
             }
-            .frame(width: 16, height: 16)
         }
+        .frame(width: 200, alignment: .trailing)
         .followsScanProgress(model)
     }
 }
@@ -378,7 +391,7 @@ private struct SidebarRow: View {
             if abnormal > 0 {
                 Text("\(abnormal)")
                     .font(Theme.font(10, .heavy)).monospacedDigit()
-                    .foregroundStyle(Color(nsColor: NSColor(hex: 0x1F0E00)))
+                    .foregroundStyle(Theme.onAbnormal)
                     .padding(.horizontal, 5)
                     .frame(minWidth: 18, minHeight: 18)
                     .background(Theme.abnormal, in: Capsule())
@@ -404,10 +417,9 @@ struct MonitoringStatus: View {
                 Text(isOn ? L("Monitoring", "Đang theo dõi") : L("Monitoring paused", "Chưa theo dõi liên tục"))
                     .font(Theme.font(11)).lineLimit(1)
                 Spacer(minLength: 4)
-                TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    Text(model.lastScanShortText).font(Theme.mono(10)).foregroundStyle(Theme.mutedForeground)
-                }
             }
+            LastScanLabel(model: model, font: Theme.font(10))
+                .lineLimit(1).truncationMode(.tail)
             if !isOn {
                 Button(launchAtLogin.requiresApproval ? L("Open Login Items", "Mở Mục đăng nhập") : L("Turn on", "Bật"), action: launchAtLogin.fix)
                     .controlSize(.small)

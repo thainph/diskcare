@@ -51,9 +51,7 @@ struct SettingsView: View {
                 if let loginError = launchAtLogin.lastError {
                     Text(loginError).font(Theme.font(11)).foregroundStyle(Theme.destructive)
                 }
-                Picker(L("Language", "Ngôn ngữ"), selection: $settings.language) {
-                    ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
-                }
+                LanguagePicker(language: $settings.language)
             }
         }
         .formStyle(.grouped)
@@ -121,17 +119,7 @@ private struct ScanScopeSection: View {
                    "DiskCare quét toàn bộ thư mục nhà, trừ ~/Library, Thùng rác và các thư mục bên dưới."))
                 .fixedSize(horizontal: false, vertical: true)
             if !fullDiskAccess {
-                HStack(spacing: 8) {
-                    Text(L("No Full Disk Access: Desktop, Documents and Downloads are skipped.",
-                           "Chưa có Full Disk Access: Desktop, Documents, Downloads đang bị bỏ qua."))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button(L("Open System Settings", "Mở cài đặt hệ thống")) { NSWorkspace.shared.open(FullDiskAccessHint.settingsURL) }
-                        .controlSize(.small)
-                }
-                .foregroundStyle(Theme.abnormalText)
-                .padding(8)
-                .background(Theme.abnormal.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                FullDiskAccessHint()
                 let unreadable = settings.privacyScanRoots.filter { !HomeScanScope.isReadable($0) }
                 if !unreadable.isEmpty {
                     Text(L("Not scanned until then: ", "Chưa được quét cho tới khi có quyền: ") + unreadable.map(\.abbreviatingHome).joined(separator: ", "))
@@ -150,12 +138,12 @@ private struct ScanScopeSection: View {
                         Text(folder.abbreviatingHome).font(.system(.caption, design: .monospaced))
                         Spacer()
                         Button(L("Remove", "Bỏ")) { settings.excludedFolders.removeAll { $0 == folder } }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(Theme.destructive)
+                            .buttonStyle(ThemeButtonStyle(kind: .destructive))
+                            .controlSize(.small)
                             .accessibilityLabel(L("Stop excluding \(folder.abbreviatingHome)", "Bỏ loại trừ \(folder.abbreviatingHome)"))
                     }
                 }
-                Button(L("+ Add folder…", "+ Thêm thư mục…"), action: addFolder).buttonStyle(.link)
+                Button(L("+ Add folder…", "+ Thêm thư mục…"), action: addFolder).secondaryActionStyle()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

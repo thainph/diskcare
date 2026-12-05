@@ -10,14 +10,8 @@ struct OverviewView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                ScanStatusCard(model: model)
                 ShownValue(read: { OverviewInputs(model) }) { inputs in
                     Hero(model: model, inputs: inputs)
-                    if inputs.showsCleanup {
-                        CleanupStatusLine(model: model)
-                            .padding(14)
-                            .contentSurface()
-                    }
                     SpaceMapSection(model: model, abnormalRows: inputs.abnormalRows)
                 }
             }
@@ -26,19 +20,6 @@ struct OverviewView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollContentBackground(.hidden)
-    }
-}
-
-/// The running scan, step by step; only this view follows its progress.
-private struct ScanStatusCard: View {
-    let model: AppModel
-    @Environment(\.isPageVisible) private var isVisible
-
-    var body: some View {
-        if isVisible, let status = model.scanStatus {
-            Card { ScanStatusView(status: status) }
-                .followsScanProgress(model)
-        }
     }
 }
 
@@ -54,7 +35,6 @@ struct OverviewInputs {
     let totalBytes: Int64?
     let purgeableBytes: Int64?
     let verdict: String
-    let showsCleanup: Bool
     let abnormalRows: [AppModel.AbnormalRow]
     let safeCleanBytes: Int64
     let cachesMeasured: Bool
@@ -74,7 +54,6 @@ struct OverviewInputs {
         totalBytes = model.totalBytes
         purgeableBytes = model.purgeableBytes
         verdict = model.verdict
-        showsCleanup = model.isCleaning || model.cleanupResult != nil
         abnormalRows = model.abnormalRows
         safeCleanBytes = model.safeCleanBytes
         cachesMeasured = model.caches.report != nil
@@ -317,8 +296,7 @@ private struct SpaceMapSection: View {
             let uncovered = abnormalRows.filter { map?.uncoveredAbnormalIDs.contains($0.id) ?? true }
             if !uncovered.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L("Abnormal · \(uncovered.count)", "Tăng bất thường · \(uncovered.count)"))
-                        .font(Theme.font(11, .bold)).tracking(0.7).textCase(.uppercase).foregroundStyle(Theme.mutedForeground)
+                    SectionHeader(L("Abnormal · \(uncovered.count)", "Tăng bất thường · \(uncovered.count)"))
                     ForEach(uncovered) { AbnormalRowView(model: model, row: $0) }
                 }
             }

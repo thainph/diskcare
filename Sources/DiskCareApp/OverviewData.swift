@@ -54,17 +54,6 @@ extension GrowthCategory {
         }
     }
 
-    /// Same colors as the space breakdown.
-    var color: Color {
-        switch self {
-        case .projects: SpaceSource.projects.color
-        case .caches: SpaceSource.caches.color
-        case .docker: SpaceSource.docker.color
-        case .appData: .pink
-        case .otherInHome: .gray
-        case .system: Color.secondary
-        }
-    }
 }
 
 extension GrowthFeedItem {
@@ -94,7 +83,17 @@ extension GrowthFeedItem {
                 : L("\(name) · \(growth.worktreesNow) worktrees", "\(name) · \(growth.worktreesNow) worktree")
         case .worktree: return L("New worktree \(name)", "Worktree mới \(name)")
         case nil:
-            return isRemainder ? L("Other \(category.title.lowercased()) data", "Dữ liệu \(category.title.lowercased()) khác") : title
+            if isRemainder {
+                switch category {
+                case .projects: return L("Other project files", "File khác trong dự án")
+                case .caches: return L("Other cached data", "Dữ liệu cache khác")
+                case .docker: return L("Other Docker data", "Dữ liệu Docker khác")
+                case .appData: return L("Other app data", "Dữ liệu ứng dụng khác")
+                case .otherInHome: return L("Other home folder items", "Nội dung khác trong thư mục nhà")
+                case .system: return L("Other system data", "Dữ liệu hệ thống khác")
+                }
+            }
+            return title
         }
     }
 
@@ -105,7 +104,7 @@ extension GrowthFeedItem {
         case .dockerVolume: return L("Docker volume", "Volume Docker")
         case .dockerBuildCache, .dockerContainers, .dockerImages: return "Docker"
         case .otherDocker: return L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
-        case .otherProjectFiles: return L("Source and data in repositories", "Mã nguồn và dữ liệu trong repository")
+        case .otherProjectFiles: return L("Source and data in repositories", "Mã nguồn và dữ liệu trong kho git")
         case .otherAppData: return L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
         case .otherHome: return L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
         case .cache where path == nil: return L("Cache", "Cache")

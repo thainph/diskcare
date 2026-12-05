@@ -66,12 +66,12 @@ final class LaunchAtLogin {
 }
 
 extension ScanStaleness {
-    /// Yellow after 2 days, red after 7.
+    /// Muted while fresh, amber after 2 days, destructive red after 7.
     var color: Color {
         switch self {
-        case .fresh, .never: .secondary
-        case .aging: .yellow
-        case .stale: .red
+        case .fresh, .never: Theme.mutedForeground
+        case .aging: Theme.abnormal
+        case .stale: Theme.destructive
         }
     }
 }
@@ -79,11 +79,12 @@ extension ScanStaleness {
 /// "Last full scan: N days ago", colored by age and kept current while shown.
 struct LastScanLabel: View {
     let model: AppModel
+    var font: Font = .caption
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { _ in
             Text(model.lastScanText)
-                .font(.caption)
+                .font(font)
                 .foregroundStyle(model.scanStaleness.color)
         }
     }

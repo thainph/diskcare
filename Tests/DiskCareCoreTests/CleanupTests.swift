@@ -160,9 +160,13 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: target.path))
         // No staging directory left behind.
         #expect(try FileManager.default.contentsOfDirectory(atPath: normalizedRoot + "/app").isEmpty)
-        // Both attempts are audited, before and after.
+        // Both attempts are audited: one intent + one result per candidate.
         let records = log.records()
         #expect(records.count == 4 && records.filter { $0.result == "started" }.count == 2)
+        #expect(records.filter { $0.result == "started" }.allSatisfy { $0.phase == "intent" },
+                "intent records must carry phase: intent")
+        #expect(records.filter { $0.result != "started" }.allSatisfy { $0.phase == "result" },
+                "result records must carry phase: result")
         #expect(records.contains { $0.path == target.path && $0.result == "ok" && $0.source == "artifact" && $0.bytes == 10_000 })
         #expect(records.contains { $0.path == outside.path && $0.result == "outside scan roots" })
     }
@@ -172,4 +176,123 @@ import Testing
         #expect(ArtifactRules.classify(directoryName: "node_modules", parentMarkers: [], vendored: true) == .nodeModules)
         #expect(ArtifactRules.isVendored("/x/android/third_party/OpenCV/sdk/"))
     }
+
+    // MARK: applyingCleanup accuracy
+
+    private func outcome(_ path: String, action: CleanupAction, bytes: Int64 = 0) -> CleanupOutcome {
+        CleanupOutcome(
+            candidate: CleanupCandidate(
+                action: action, path: path, kind: action == .deleteArtifact ? .nodeModules : nil,
+                bytes: bytes, hardlinkedBytes: 0, idleDays: 30, workspacePath: nil, mainRepositoryPath: nil, reason: "test"
+            ),
+            succeeded: true, error: nil
+        )
+    }
+
+    private func totals(bytes: Int64, files: Int64 = 0) -> Totals {
+        var t = Totals()
+        t.bytes = bytes
+        t.files = files
+        return t
+    }
+
+    @Test func applyingCleanupDoesNotInflateOtherInHome() {
+        // Scenario: workspace A (main scan) contains external worktree B (extra scan).
+        // Deleting artifact X inside B must not reduce A.totals.bytes, since A never included B.
+        var stats = ScanStats()
+        stats.bytes = 200_000_000  // 200 MB: 100 A + 100 B (via extra scan)
+        stats.files = 2000
+        var report = ScanReport(
+            roots: ["/w"], scannedAt: now, stats: stats, gitDurationSeconds: 0,
+            artifacts: [
+                ArtifactEntry(path: "/w/a/node_modules", kind: .nodeModules,
+                              totals: totals(bytes: 60_000_000, files: 600), workspacePath: "/w/a", projectLastChangeAt: daysAgo(90)),
+                // X is inside external worktree B
+                ArtifactEntry(path: "/w/a/feature/node_modules", kind: .nodeModules,
+                              totals: totals(bytes: 40_000_000, files: 400), workspacePath: "/w/a/feature", projectLastChangeAt: daysAgo(90)),
+            ],
+            workspaces: [
+                WorkspaceEntry(path: "/w/a", kind: .repository, mainRepositoryPath: nil,
+                               totals: totals(bytes: 100_000_000, files: 1000), artifactBytes: 60_000_000, artifactCount: 1,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+                WorkspaceEntry(path: "/w/a/feature", kind: .worktree, mainRepositoryPath: "/w/a",
+                               totals: totals(bytes: 100_000_000, files: 1000), artifactBytes: 40_000_000, artifactCount: 1,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+            ]
+        )
+        // feature branch is an extra-scanned external path: its bytes come from a separate scan.
+        report.externalPaths = ["/w/a/feature"]
+
+        let cleaned = report.applyingCleanup([outcome("/w/a/feature/node_modules", action: .deleteArtifact, bytes: 40_000_000)])
+
+        // External artifact: stats.bytes must not change (feature was not measured in the main scan).
+        #expect(cleaned.stats.bytes == stats.bytes, "external artifact removal must not change stats.bytes")
+        #expect(cleaned.stats.files == stats.files, "external artifact removal must not change stats.files")
+        // Workspace A.totals must not change either.
+        let wsA = cleaned.workspaces.first { $0.path == "/w/a" }
+        #expect(wsA?.totals.bytes == 100_000_000, "external artifact removal must not reduce parent workspace totals")
+        // The artifact must be gone from the list.
+        #expect(cleaned.artifacts.allSatisfy { $0.path != "/w/a/feature/node_modules" })
+    }
+
+    @Test func applyingCleanupDeduplicatesNestedWorktrees() {
+        // Removing worktree B (50 MB) which contains worktree C (10 MB): workspace A should only
+        // lose 50 MB (B includes C), not 60 MB (double-counting C).
+        var stats = ScanStats()
+        stats.bytes = 200_000_000
+        stats.files = 2000
+        let report = ScanReport(
+            roots: ["/w"], scannedAt: now, stats: stats, gitDurationSeconds: 0,
+            artifacts: [],
+            workspaces: [
+                WorkspaceEntry(path: "/w/a", kind: .repository, mainRepositoryPath: nil,
+                               totals: totals(bytes: 200_000_000, files: 2000), artifactBytes: 0, artifactCount: 0,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+                WorkspaceEntry(path: "/w/a/b", kind: .worktree, mainRepositoryPath: "/w/a",
+                               totals: totals(bytes: 50_000_000, files: 500), artifactBytes: 0, artifactCount: 0,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+                WorkspaceEntry(path: "/w/a/b/c", kind: .worktree, mainRepositoryPath: "/w/a",
+                               totals: totals(bytes: 10_000_000, files: 100), artifactBytes: 0, artifactCount: 0,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+            ]
+        )
+
+        let cleaned = report.applyingCleanup([
+            outcome("/w/a/b", action: .removeWorktree, bytes: 50_000_000),
+            outcome("/w/a/b/c", action: .removeWorktree, bytes: 10_000_000),
+        ])
+
+        // A loses only B (50 MB), not B + C (60 MB): C is already counted inside B.
+        let wsA = cleaned.workspaces.first { $0.path == "/w/a" }
+        #expect(wsA?.totals.bytes == 150_000_000, "nested worktree bytes must not be double-counted")
+        #expect(cleaned.stats.bytes == 150_000_000, "stats.bytes must decrease by the top-level checkout only")
+        #expect(cleaned.stats.files == 1500, "stats.files must decrease consistently")
+    }
+
+    @Test func applyingCleanupAdjustsFileCount() {
+        // Removing a non-external artifact must reduce stats.files in proportion to the artifact's file count.
+        var stats = ScanStats()
+        stats.bytes = 100_000_000
+        stats.files = 1000
+        let report = ScanReport(
+            roots: ["/w"], scannedAt: now, stats: stats, gitDurationSeconds: 0,
+            artifacts: [
+                ArtifactEntry(path: "/w/a/node_modules", kind: .nodeModules,
+                              totals: totals(bytes: 60_000_000, files: 600), workspacePath: "/w/a", projectLastChangeAt: daysAgo(90)),
+            ],
+            workspaces: [
+                WorkspaceEntry(path: "/w/a", kind: .repository, mainRepositoryPath: nil,
+                               totals: totals(bytes: 100_000_000, files: 1000), artifactBytes: 60_000_000, artifactCount: 1,
+                               lastSourceChangeAt: daysAgo(30), git: nil),
+            ]
+        )
+
+        let cleaned = report.applyingCleanup([outcome("/w/a/node_modules", action: .deleteArtifact, bytes: 60_000_000)])
+
+        #expect(cleaned.stats.bytes == 40_000_000)
+        #expect(cleaned.stats.files == 400)
+        let wsA = cleaned.workspaces.first { $0.path == "/w/a" }
+        #expect(wsA?.totals.bytes == 40_000_000)
+    }
 }
+
