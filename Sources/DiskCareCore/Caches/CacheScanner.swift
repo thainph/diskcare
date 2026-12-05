@@ -198,8 +198,8 @@ public enum CacheScanner {
     /// Cargo build dirs: every profile's `incremental` dir is a pure cache (recommended); a whole
     /// profile also drops `deps` and forces a full rebuild, so it is only ever picked by hand. A profile
     /// holding folders Cargo does not create (sidecars a build script copies in) is never emptied whole:
-    /// its `deps`, `build`, `.fingerprint` and `examples` are offered one by one instead, each checked
-    /// to be Cargo's, while the foreign folders and the binaries next to them stay.
+    /// its `deps`, `build`, `.fingerprint` and `examples` are offered instead, each checked to be Cargo's
+    /// and each ticked only on its own, while the foreign folders and the binaries next to them stay.
     static func cargoItems(
         _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex,
         inUse: InUseIndex, guardrail: DeletionGuard
@@ -230,14 +230,14 @@ public enum CacheScanner {
                                     + "and stays while its other link (the binaries next to it) does")
                             }
                             notes += inUse.referenceReasons(under: node.path)
-                            // Recommended so the row can offer them, never preselected: they cost a full rebuild.
+                            // A full rebuild: only ever ticked on its own, never by a bulk selection.
                             parts.append(CacheItem(
                                 id: definition.id + "/" + relative + "/" + name, entryID: definition.id, name: relative + "/" + name,
                                 path: node.path, bytes: node.total.bytes, hardlinkedBytes: node.total.hardlinkedBytes,
-                                lastUsedAt: date(node.total.latestModification), isRecommended: node.total.bytes > 0,
+                                lastUsedAt: date(node.total.latestModification), isRecommended: false,
                                 reason: notes.joined(separator: "; "),
                                 blockedReason: dirProblem ?? CargoBuildDirectory.subfolderProblem(node.path) ?? inUse.runningReason(under: node.path),
-                                lockFile: lock
+                                lockFile: lock, isManualPick: true
                             ))
                         }
                     }

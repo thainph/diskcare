@@ -157,13 +157,20 @@ struct CachesPage: View {
     }
 
     private func entries(_ tier: SafetyTier, _ report: CacheReport) -> [CacheEntry] {
-        report.entries.filter { $0.bytes > 0 && $0.tier == tier && (tier == .reportOnly || !ids($0, tier: tier).isEmpty) }
-            .sorted { size($0, tier: tier) > size($1, tier: tier) }
+        report.entries.filter { entry in
+            entry.bytes > 0 && entry.tier == tier && (tier == .reportOnly || !ids(entry, tier: tier).isEmpty || !entry.manualItems.isEmpty)
+        }
+        .sorted { offered($0, tier: tier) > offered($1, tier: tier) }
     }
 
-    /// What ticking the row cleans: the whole cache, or its recommended parts (old versions…).
+    /// What ticking the row cleans: the whole cache, or its recommended parts (old versions…). Never the
+    /// manual picks, which have rows of their own.
     private func ids(_ entry: CacheEntry, tier: SafetyTier) -> [String] {
-        tier == .safe && entry.isCleanable ? [entry.id] : entry.recommendedItems.filter(\.isCleanable).map(\.id)
+        entry.bulkSelectionIDs
+    }
+
+    private func offered(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
+        size(entry, tier: tier) + entry.manualItems.reduce(0) { $0 + $1.estimatedFreedBytes }
     }
 
     private func size(_ entry: CacheEntry, tier: SafetyTier) -> Int64 {
@@ -184,9 +191,19 @@ struct CachesPage: View {
             ) {
                 ForEach(rows) { entry in
                     let ids = ids(entry, tier: tier)
-                    ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
-                                bytes: size(entry, tier: tier), isDisabled: { model.isCleaning },
-                                cleanupState: { model.cleanupState(cacheIDs: ids) })
+                    if ids.isEmpty {
+                        // Only manual picks: the row just names the cache, its parts are ticked below.
+                        ListItemRow(name: entry.title, detail: Self.keptWhole(entry) ?? entry.note ?? "", bytes: nil)
+                    } else {
+                        ListItemRow(isSelected: $caches[allSelected: ids], name: entry.title, detail: detail(entry, tier: tier),
+                                    bytes: size(entry, tier: tier), isDisabled: { model.isCleaning },
+                                    cleanupState: { model.cleanupState(cacheIDs: ids) })
+                    }
+                    ForEach(entry.manualItems) { item in
+                        ListItemRow(isSelected: $caches[selected: item.id], name: item.name, detail: item.reason ?? item.path.abbreviatingHome,
+                                    bytes: item.estimatedFreedBytes, isDisabled: { model.isCleaning },
+                                    cleanupState: { model.cleanupState(cacheIDs: [item.id]) })
+                    }
                 }
             }
         }

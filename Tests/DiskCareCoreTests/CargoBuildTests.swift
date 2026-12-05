@@ -277,15 +277,23 @@ import Testing
         #expect(reason.contains("deps/") && reason.contains("incremental/") && reason.contains("cargo clean"))
         #expect(throws: CacheCleanError.self) { try CacheCleaner.targets(ids: ["cargo-target-shared/debug"], in: report) }
 
-        // Cargo's own parts are offered, each on its own, never preselected (a full rebuild).
-        for part in ["deps", "build", ".fingerprint", "examples"] {
-            let item = try #require(items["debug/" + part], "\(part)")
-            #expect(item.isCleanable && item.isRecommended && !item.isPreselectable, "\(part)")
-            #expect(item.lockFile == debug + "/.cargo-lock", "\(part)")
+        // Cargo's own parts are offered, but only to be ticked one by one (a full rebuild).
+        let parts = ["deps", "build", ".fingerprint", "examples"].map { "cargo-target-shared/debug/" + $0 }
+        for id in parts {
+            let item = try #require(report.item(id: id), "\(id)")
+            #expect(item.isCleanable && item.isManualPick && !item.isRecommended && !item.isPreselectable, "\(id)")
+            #expect(item.lockFile == debug + "/.cargo-lock", "\(id)")
         }
+        #expect(Set(entry.manualItems.map(\.id)) == Set(parts))
         #expect(items["debug/incremental"]?.isPreselectable == true)
         #expect(items["release/deps"] == nil, "a clean profile is offered whole, not in parts")
-        #expect(!report.allSafeIDs.contains { $0.hasSuffix("/deps") || $0.hasSuffix("/build") })
+
+        // No bulk selection picks them: not the row (nor its group's or the page's "Select all"), nor "all safe".
+        let incrementals = Set(["debug", "release", "aarch64-apple-darwin/debug"].map { "cargo-target-shared/\($0)/incremental" })
+        #expect(Set(entry.bulkSelectionIDs) == incrementals)
+        #expect(Set(report.allSafeIDs) == incrementals)
+        #expect(entry.recommendedItems.filter { $0.isManualPick }.isEmpty)
+        #expect(try CacheCleaner.targets(ids: ["cargo-target-shared/debug/deps"], in: report).map(\.id) == ["cargo-target-shared/debug/deps"])
 
         // The hard-linked binary survives through debug/devdy: never counted as freed.
         let deps = try #require(items["debug/deps"])
@@ -307,6 +315,24 @@ import Testing
         }
         #expect((try? Data(contentsOf: URL(fileURLWithPath: debug + "/devdy")))?.count == 50_000)
         #expect(fm.fileExists(atPath: target + "/release/deps/libapp-1.rlib"), "other profiles untouched")
+    }
+
+    /// The real case: no `incremental/` (CARGO_INCREMENTAL=0), so a bulk selection has nothing to pick.
+    @Test func manualPartsAreTheOnlyWayToCleanAProfileWithoutIncremental() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        for profile in ["debug", "release", "aarch64-apple-darwin/debug"] { try fm.removeItem(atPath: "\(target)/\(profile)/incremental") }
+        try write(target + "/debug/sidecar-mcp/server.js")
+        try write(target + "/debug/build/app-1/output", bytes: 100)
+        let definition = CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                         fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))
+        let report = scan([definition], home: home)
+        let entry = try #require(report.entry(id: "t"))
+        #expect(entry.bulkSelectionIDs.isEmpty && report.allSafeIDs.isEmpty && entry.recommendedItems.isEmpty)
+        #expect(Set(entry.manualItems.map(\.id)) == ["t/debug/deps", "t/debug/build", "t/debug/.fingerprint"])
+        #expect(report.item(id: "t/debug")?.blockedReason?.contains("cargo clean") == true)
     }
 
     @Test func profilePartsMustLookLikeCargosOwn() throws {
@@ -357,7 +383,7 @@ import Testing
     @Test func itemsFromOlderReportsDecodeWithoutForeignEntries() throws {
         let json = #"{"id":"t/debug","entryID":"t","name":"debug","path":"/t/debug","bytes":10,"hardlinkedBytes":4,"isRecommended":false}"#
         let item = try JSONDecoder().decode(CacheItem.self, from: Data(json.utf8))
-        #expect(item.foreignEntries.isEmpty && item.estimatedFreedBytes == 6)
+        #expect(item.foreignEntries.isEmpty && !item.isManualPick && item.estimatedFreedBytes == 6)
     }
 
     @Test func failingGateMakesTheEntryReportOnly() throws {
