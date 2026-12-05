@@ -118,7 +118,7 @@ extension CheckAction {
         case .recheck: return L("Check again", "Kiểm tra lại")
         case .cleanArtifacts(let kinds, let days):
             let names = kinds.map(\.displayName).joined(separator: ", ")
-            return L("Clean \(names) idle ≥ \(days) days…", "Dọn \(names) bỏ ≥ \(days) ngày…")
+            return L("Clean \(names) stale ≥ \(days) days…", "Dọn \(names) cũ ≥ \(days) ngày…")
         case .run(let id, let title, _, _), .open(let id, let title, _):
             switch id {
             case "install-sccache": return L("Install sccache", "Cài sccache")

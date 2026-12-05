@@ -37,6 +37,8 @@ enum Theme {
     static let abnormal = dynamic(0xEA580C, 0xFB923C)
     static let abnormalText = dynamic(0x9A3412, 0xFDBA74)
     static let abnormalSoft = dynamic(0xEA580C, 0xFB923C, lightAlpha: 0.10, darkAlpha: 0.14)
+    /// Text color for badges drawn on the abnormal/orange fill (the dark brown used in SpaceMap and MainWindow).
+    static let onAbnormal = Color(nsColor: NSColor(hex: 0x1F0E00))
     static let destructive = dynamic(0xDC2626, 0xF87171)
     static let destructiveSoft = dynamic(0xDC2626, 0xF87171, lightAlpha: 0.08, darkAlpha: 0.12)
     /// Categories, as in the ring, the sidebar dots and the space map.
@@ -92,12 +94,6 @@ struct Card<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentSurface(cornerRadius: Metrics.cardRadius)
     }
-}
-
-/// Kept for the windows without the aurora (Settings, Welcome): same tokens.
-enum Palette {
-    static let pageBackground = Theme.background
-    static let card = Theme.card
 }
 
 enum Metrics {
@@ -191,41 +187,6 @@ struct ThemeButtonStyle: ButtonStyle {
     }
 }
 
-/// Icon-only row action (28 pt), with its name for VoiceOver and as a tooltip.
-struct IconAction: View {
-    let systemImage: String
-    let label: String
-    var tint: Color = Theme.mutedForeground
-    /// Why it cannot be used (or what it does), in the tooltip and for VoiceOver.
-    var hint: String?
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(IconActionStyle(tint: tint))
-        .help(hint.map { label + " · " + $0 } ?? label)
-        .accessibilityLabel(label)
-        .accessibilityHint(hint ?? "")
-    }
-}
-
-private struct IconActionStyle: ButtonStyle {
-    let tint: Color
-    @Environment(\.isEnabled) private var isEnabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            // Disabled stays visible (same glyph, faded), so the row still shows the action exists.
-            .foregroundStyle(isEnabled ? tint : Theme.mutedForeground.opacity(0.45))
-            .background(configuration.isPressed ? Theme.muted : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-    }
-}
-
 /// How safe it is to clean a cache; drives grouping and preselection on the Caches page.
 enum SafetyTier {
     /// Re-created automatically (pure caches): preselected.
@@ -286,7 +247,7 @@ struct RingGauge: View {
     var body: some View {
         let fraction = totalBytes > 0 ? Double(freeBytes) / Double(totalBytes) : 0
         ZStack {
-            Circle().stroke(.quaternary, lineWidth: lineWidth)
+            Circle().stroke(Theme.muted, lineWidth: lineWidth)
             Circle()
                 .trim(from: 0, to: fraction)
                 .stroke(StatusPill(level: level).color.gradient, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
@@ -393,7 +354,7 @@ struct ScanStatusView: View {
                     Text("· \(status.detail)").foregroundStyle(Theme.mutedForeground).monospacedDigit().lineLimit(1)
                 }
                 Spacer(minLength: 4)
-                Text("\(status.step)/\(status.totalSteps)").foregroundStyle(.tertiary).monospacedDigit()
+                Text("\(status.step)/\(status.totalSteps)").foregroundStyle(Theme.mutedForeground).monospacedDigit()
             }
             .font(compact ? .caption : .callout)
         }
@@ -409,5 +370,137 @@ extension ByteFormat {
         let parts = string(bytes).split(separator: " ")
         guard parts.count == 2, let unit = parts[1].first else { return string(bytes) }
         return "\(parts[0])\(unit == "B" ? "B" : String(unit))"
+    }
+}
+
+/// Section or group title: uppercase, 11 pt bold, muted, with tight letter-spacing.
+struct SectionHeader: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+
+    var body: some View {
+        Text(title.uppercased())
+            .font(Theme.font(11, .bold))
+            .foregroundStyle(Theme.mutedForeground)
+            .tracking(0.7)
+    }
+}
+
+/// A simple icon + title + message placeholder, used on pages that have nothing to show yet.
+struct EmptyState: View {
+    let icon: String
+    let title: String
+    var message: String = ""
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: message.isEmpty ? 0 : 4) {
+                Label(title, systemImage: icon)
+                    .font(Theme.font(13, .medium))
+                    .foregroundStyle(Theme.mutedForeground)
+                if !message.isEmpty {
+                    Text(message)
+                        .font(Theme.font(11))
+                        .foregroundStyle(Theme.mutedForeground)
+                }
+            }
+        }
+    }
+}
+
+/// Full Disk Access gate: shown wherever the app needs it (the Rest page, Settings, Welcome).
+/// The compact variant shows only the info note; the full one shows the explanation and actions.
+struct FullDiskAccessHint: View {
+    var folders: [String] = []
+    var rerun: (() -> Void)?
+    var compact = false
+    @State private var granted = DiskExplorer.hasFullDiskAccess()
+
+    static let settingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+
+    init(folders: [String] = [], compact: Bool = false, rerun: (() -> Void)? = nil) {
+        self.folders = folders
+        self.compact = compact
+        self.rerun = rerun
+    }
+
+    var body: some View {
+        if compact {
+            compactBody
+        } else {
+            fullBody
+        }
+    }
+
+    @ViewBuilder private var compactBody: some View {
+        if !granted {
+            Label(
+                L("Full Disk Access: Desktop, Documents and Downloads are not scanned.",
+                  "Quyền truy cập toàn bộ ổ đĩa (Full Disk Access): Desktop, Documents và Downloads chưa được quét."),
+                systemImage: "lock.shield"
+            )
+            .font(Theme.font(11))
+            .foregroundStyle(Theme.mutedForeground)
+            .fixedSize(horizontal: false, vertical: true)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                granted = DiskExplorer.hasFullDiskAccess()
+            }
+        }
+    }
+
+    private var fullBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label {
+                Text(granted
+                     ? L("Full Disk Access is on. Analyze again to measure \(names) too.",
+                         "Đã có quyền truy cập toàn bộ ổ đĩa. Phân tích lại để đo cả \(names).")
+                     : L("\(names) were not measured: they need Full Disk Access.",
+                         "Chưa đo \(names): cần quyền truy cập toàn bộ ổ đĩa (Full Disk Access)."))
+                    .font(Theme.font(13, .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: granted ? "checkmark.shield.fill" : "lock.shield")
+                    .foregroundStyle(granted ? Theme.success : Theme.primary)
+            }
+            if !granted {
+                Text(L("Turn on DiskCare in System Settings › Privacy & Security › Full Disk Access, then quit and reopen DiskCare. macOS ties the permission to this exact build: after installing a new build, turn it off and on again.",
+                       "Bật DiskCare trong Cài đặt hệ thống › Quyền riêng tư & Bảo mật › Truy cập toàn bộ ổ đĩa, rồi thoát và mở lại DiskCare. macOS gắn quyền với đúng bản build này: sau khi cài bản build mới, hãy tắt rồi bật lại quyền."))
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if granted {
+                    if let rerun {
+                        Button(L("Analyze again", "Phân tích lại"), action: rerun).primaryActionStyle()
+                    }
+                } else {
+                    Button(L("Open System Settings", "Mở Cài đặt hệ thống")) {
+                        NSWorkspace.shared.open(Self.settingsURL)
+                    }
+                    .secondaryActionStyle()
+                    if rerun != nil {
+                        Button(L("Quit DiskCare", "Thoát DiskCare")) { NSApp.terminate(nil) }
+                            .secondaryActionStyle()
+                            .help(L("Permissions apply after DiskCare starts again", "Quyền có hiệu lực khi DiskCare mở lại"))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background((granted ? Theme.success : Theme.primary).opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            granted = DiskExplorer.hasFullDiskAccess()
+        }
+    }
+
+    private var names: String {
+        guard !folders.isEmpty else {
+            return L("Desktop, Documents and Downloads", "Desktop, Documents và Downloads")
+        }
+        let formatter = ListFormatter()
+        formatter.locale = AppLanguage.resolved.locale
+        let list = folders.map { URL(fileURLWithPath: $0).lastPathComponent }
+        return formatter.string(from: list) ?? list.joined(separator: ", ")
     }
 }

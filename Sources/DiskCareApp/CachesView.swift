@@ -36,8 +36,6 @@ final class CachesModel {
         return (try? CacheCleaner.targets(ids: ids.sorted(), in: report)) ?? []
     }
 
-    var selectedBytes: Int64 { selectedTargets.reduce(0) { $0 + $1.bytes } }
-
     func scan(priority: ScanPriority = .userInitiated) {
         guard !isScanning else { return }
         Task { await refresh(priority: priority) }
@@ -92,14 +90,6 @@ final class CachesModel {
         if kept != selection { selection = kept }
     }
 
-    func isSelected(_ id: String) -> Bool { selection.contains(id) }
-
-    /// `$caches[selected: id]` for checkboxes.
-    subscript(selected id: String) -> Bool {
-        get { selection.contains(id) }
-        set { setSelected(id, newValue) }
-    }
-
     /// Several ids ticked together (a row standing for its recommended parts, a group's "Select all").
     subscript(allSelected ids: [String]) -> Bool {
         get { !ids.isEmpty && ids.allSatisfy(selection.contains) }
@@ -110,9 +100,6 @@ final class CachesModel {
         if selected { selection.insert(id) } else { selection.remove(id) }
     }
 
-    func selectAllSafe() {
-        selection = Set(report?.allSafeIDs ?? [])
-    }
 }
 
 extension CacheEntry {
