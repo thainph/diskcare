@@ -295,7 +295,14 @@ private struct ScanHeaderStatus: View {
                 }
                 .help(status.detail)
             } else {
-                LastScanLabel(model: model, font: Theme.font(11))
+                // The time itself is in the sidebar; here only a clock tinted by age, the text on hover.
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    Image(systemName: "clock")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.scanStaleness.color)
+                        .help(model.lastScanText)
+                        .accessibilityLabel(model.lastScanText)
+                }
             }
         }
         .frame(width: 200, alignment: .trailing)
