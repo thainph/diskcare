@@ -104,7 +104,7 @@ extension GrowthFeedItem {
         case .dockerVolume: return L("Docker volume", "Volume Docker")
         case .dockerBuildCache, .dockerContainers, .dockerImages: return "Docker"
         case .otherDocker: return L("Shared image layers and volumes without a size", "Layer image dùng chung và volume chưa rõ dung lượng")
-        case .otherProjectFiles: return L("Source and data in repositories", "Mã nguồn và dữ liệu trong repository")
+        case .otherProjectFiles: return L("Source and data in repositories", "Mã nguồn và dữ liệu trong kho git")
         case .otherAppData: return L("Smaller apps in Application Support", "Các ứng dụng nhỏ hơn trong Application Support")
         case .otherHome: return L("Not in the largest folders", "Không nằm trong các thư mục lớn nhất")
         case .cache where path == nil: return L("Cache", "Cache")

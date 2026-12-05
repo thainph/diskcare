@@ -247,11 +247,12 @@ struct DockerPage: View {
                     EmptyState(
                         icon: "shippingbox",
                         title: L("Docker isn't running", "Docker chưa chạy"),
-                        message: L("Start Docker Desktop or OrbStack, then scan.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét.")
-                    )
-                    Button(L("Scan now", "Quét ngay")) { model.scan() }
-                        .secondaryActionStyle()
-                        .disabled(model.isScanning || model.isCleaning)
+                        message: L("Start Docker Desktop or OrbStack, then scan again.", "Hãy mở Docker Desktop hoặc OrbStack rồi quét lại.")
+                    ) {
+                        Button(L("Scan now", "Quét ngay")) { model.scan() }
+                            .secondaryActionStyle()
+                            .disabled(model.isScanning || model.isCleaning)
+                    }
                 }
             } else {
                 Card { Label { Text(L("Checking Docker…", "Đang kiểm tra Docker…")) } icon: { PageSpinner() } }

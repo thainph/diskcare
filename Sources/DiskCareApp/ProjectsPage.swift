@@ -165,7 +165,7 @@ private struct ProjectsSelectAll: View {
 
     var body: some View {
         SelectAllButton(isAll: model.allProjectsSelected, select: { model.selectAllWorktreesOnPage() }, deselect: { model.clearSelection(.projects) })
-            .help(model.allProjectsSelected ? "Esc" : "⌘A")
+            .help(model.allProjectsSelected ? L("Deselect all (Esc)", "Bỏ chọn tất cả (Esc)") : L("Select all (⌘A)", "Chọn tất cả (⌘A)"))
     }
 }
 
@@ -224,7 +224,7 @@ private struct BuildCardHeader: View {
             model: model, key: card.id, isExpanded: isExpanded, name: card.name, chips: card.chips, detail: card.detail,
             total: card.total, buildBytes: card.buildBytes,
             growth: card.base.flatMap { model.growth(ofPath: $0) }, abnormal: false,
-            selectTitle: card.idle.isEmpty ? nil : L("Select stale (\(card.idle.count))", "Chọn mục cũ (\(card.idle.count))"),
+            selectTitle: card.idle.isEmpty ? nil : L("Select stale builds (\(card.idle.count))", "Chọn build cũ (\(card.idle.count))"),
             leading: { BuildCardCheckbox(model: model, card: card) }
         ) {
             model.selectedPlanPaths.formUnion(card.idle)

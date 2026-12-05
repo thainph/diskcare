@@ -387,14 +387,24 @@ struct SectionHeader: View {
 }
 
 /// A simple icon + title + message placeholder, used on pages that have nothing to show yet.
+/// Pass an `action` trailing closure to embed a button or other control below the message.
 struct EmptyState: View {
     let icon: String
     let title: String
     var message: String = ""
+    private let actionView: AnyView?
+
+    init(icon: String, title: String, message: String = "") {
+        self.icon = icon; self.title = title; self.message = message; self.actionView = nil
+    }
+
+    init<A: View>(icon: String, title: String, message: String = "", @ViewBuilder action: () -> A) {
+        self.icon = icon; self.title = title; self.message = message; self.actionView = AnyView(action())
+    }
 
     var body: some View {
         Card {
-            VStack(alignment: .leading, spacing: message.isEmpty ? 0 : 4) {
+            VStack(alignment: .leading, spacing: (message.isEmpty && actionView == nil) ? 0 : 4) {
                 Label(title, systemImage: icon)
                     .font(Theme.font(13, .medium))
                     .foregroundStyle(Theme.mutedForeground)
@@ -403,6 +413,7 @@ struct EmptyState: View {
                         .font(Theme.font(11))
                         .foregroundStyle(Theme.mutedForeground)
                 }
+                if let actionView { actionView }
             }
         }
     }
@@ -434,14 +445,21 @@ struct FullDiskAccessHint: View {
 
     @ViewBuilder private var compactBody: some View {
         if !granted {
-            Label(
-                L("Full Disk Access: Desktop, Documents and Downloads are not scanned.",
-                  "Quyền truy cập toàn bộ ổ đĩa (Full Disk Access): Desktop, Documents và Downloads chưa được quét."),
-                systemImage: "lock.shield"
-            )
-            .font(Theme.font(11))
-            .foregroundStyle(Theme.mutedForeground)
-            .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Label(
+                    L("Full Disk Access: Desktop, Documents and Downloads are not scanned.",
+                      "Chưa có quyền Truy cập toàn bộ ổ đĩa: Desktop, Documents và Downloads chưa được quét."),
+                    systemImage: "lock.shield"
+                )
+                .font(Theme.font(11))
+                .foregroundStyle(Theme.mutedForeground)
+                .fixedSize(horizontal: false, vertical: true)
+                Button(L("Open System Settings", "Mở Cài đặt hệ thống")) {
+                    NSWorkspace.shared.open(Self.settingsURL)
+                }
+                .controlSize(.small)
+                .secondaryActionStyle()
+            }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 granted = DiskExplorer.hasFullDiskAccess()
             }

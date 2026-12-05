@@ -79,11 +79,12 @@ extension ScanStaleness {
 /// "Last full scan: N days ago", colored by age and kept current while shown.
 struct LastScanLabel: View {
     let model: AppModel
+    var font: Font = .caption
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { _ in
             Text(model.lastScanText)
-                .font(.caption)
+                .font(font)
                 .foregroundStyle(model.scanStaleness.color)
         }
     }

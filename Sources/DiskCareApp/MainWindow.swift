@@ -269,7 +269,7 @@ private struct BottomBar: View {
                 CleanupResultBar(model: model, result: result)
             }
         }
-        // A new selection on the page takes the bar: the result (also on the Overview) is dismissed.
+        // A new selection on the page takes the bar: the result is dismissed.
         .onChange(of: selection != nil) { _, selected in
             if selected, model.cleanupProgress == nil { model.cleanupResult = nil }
         }
@@ -285,20 +285,17 @@ private struct ScanHeaderStatus: View {
         Group {
             if let status = model.scanStatus {
                 HStack(spacing: 6) {
-                    Text("\(status.title) · \(status.step)/\(status.totalSteps)")
+                    Text(status.title)
                         .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                         .lineLimit(1).truncationMode(.tail)
+                    Text("\(status.step)/\(status.totalSteps)")
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .monospacedDigit().fixedSize()
                     ProgressView().controlSize(.small)
                 }
                 .help(status.detail)
             } else {
-                TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    Image(systemName: "clock")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(model.scanStaleness.color)
-                        .help(model.lastScanText)
-                        .accessibilityLabel(model.lastScanText)
-                }
+                LastScanLabel(model: model, font: Theme.font(11))
             }
         }
         .frame(width: 200, alignment: .trailing)
@@ -414,11 +411,8 @@ struct MonitoringStatus: View {
                     .font(Theme.font(11)).lineLimit(1)
                 Spacer(minLength: 4)
             }
-            TimelineView(.periodic(from: .now, by: 60)) { _ in
-                Text(model.lastScanText)
-                    .font(Theme.font(10)).foregroundStyle(model.scanStaleness.color)
-                    .lineLimit(1).truncationMode(.tail)
-            }
+            LastScanLabel(model: model, font: Theme.font(10))
+                .lineLimit(1).truncationMode(.tail)
             if !isOn {
                 Button(launchAtLogin.requiresApproval ? L("Open Login Items", "Mở Mục đăng nhập") : L("Turn on", "Bật"), action: launchAtLogin.fix)
                     .controlSize(.small)

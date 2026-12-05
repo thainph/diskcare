@@ -173,7 +173,7 @@ struct SpaceMap: Sendable, Equatable {
         guard mapTotal > 0 else { return SpaceMap(uncoveredAbnormalIDs: Set(inputs.abnormal.map(\.id))) }
 
         let projects = pick(projectItems, limit: 6, mapTotal: mapTotal) { count, bytes in
-            Item(id: "repo:other", title: count > 0 ? L("\(count) other repositories", "\(count) kho git khác") : L("Other project files", "File dự án khác"),
+            Item(id: "repo:other", title: count > 0 ? L("\(count) other repositories", "\(count) kho git khác") : L("Other project files", "File khác trong dự án"),
                  bytes: bytes, detail: nil, safe: false, target: .projects(nil))
         }
         let caches = pick(inputs.caches.map { Item(id: "cache:" + $0.id, title: $0.title, bytes: $0.bytes, detail: nil, safe: $0.safe, target: .caches) },
@@ -337,7 +337,7 @@ private struct SpaceTileView: View {
     /// "3 GB build" on a repository: its build folders, not the whole repository its Projects card totals.
     private var sizeText: String {
         let bytes = ByteFormat.string(tile.bytes)
-        return tile.category == .projects ? bytes + L(" build", " build") : bytes
+        return tile.category == .projects ? bytes + " build" : bytes
     }
 
     private func sizeLine(large: Bool, width: CGFloat) -> String {

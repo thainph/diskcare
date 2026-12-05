@@ -91,8 +91,7 @@ struct MenuContent: View {
         let rows = model.abnormalRows
         if !rows.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("Abnormal · \(model.growth.days) days", "Tăng bất thường · \(model.growth.days) ngày"))
-                    .font(Theme.font(11, .semibold)).foregroundStyle(Theme.mutedForeground).textCase(.uppercase)
+                SectionHeader(L("Abnormal · \(model.growth.days) days", "Tăng bất thường · \(model.growth.days) ngày"))
                 ForEach(rows.prefix(3)) { row in
                     Button {
                         model.show(row)
