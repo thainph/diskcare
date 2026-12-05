@@ -164,7 +164,7 @@ struct SpaceMap: Sendable, Equatable {
             return Item(id: "repo:" + group.mainPath, title: group.name, bytes: group.artifactBytes, detail: detail, safe: false, target: .projects(group.id))
         } + inputs.plain.filter { !groupPaths.contains($0.path) }.map {
             Item(id: "repo:" + $0.path, title: ($0.path as NSString).lastPathComponent, bytes: $0.bytes, detail: nil, safe: false, target: .projects($0.path))
-        } + (inputs.looseBytes > 0 ? [Item(id: "repo:loose", title: L("Outside repositories", "Ngoài repository"), bytes: inputs.looseBytes,
+        } + (inputs.looseBytes > 0 ? [Item(id: "repo:loose", title: L("Outside repositories", "Ngoài kho git"), bytes: inputs.looseBytes,
                                             detail: nil, safe: false, target: .projects(BuildCardData.looseID))] : [])
         let projectTotal = projectItems.reduce(Int64(0)) { $0 + $1.bytes }
         let cacheTotal = inputs.caches.reduce(Int64(0)) { $0 + $1.bytes }
@@ -173,7 +173,7 @@ struct SpaceMap: Sendable, Equatable {
         guard mapTotal > 0 else { return SpaceMap(uncoveredAbnormalIDs: Set(inputs.abnormal.map(\.id))) }
 
         let projects = pick(projectItems, limit: 6, mapTotal: mapTotal) { count, bytes in
-            Item(id: "repo:other", title: count > 0 ? L("\(count) other repos", "\(count) repo khác") : L("Other project files", "File dự án khác"),
+            Item(id: "repo:other", title: count > 0 ? L("\(count) other repositories", "\(count) kho git khác") : L("Other project files", "File dự án khác"),
                  bytes: bytes, detail: nil, safe: false, target: .projects(nil))
         }
         let caches = pick(inputs.caches.map { Item(id: "cache:" + $0.id, title: $0.title, bytes: $0.bytes, detail: nil, safe: $0.safe, target: .caches) },
@@ -316,8 +316,8 @@ private struct SpaceTileView: View {
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .help("\(tile.title) · \(ByteFormat.string(tile.bytes))")
-        .accessibilityLabel("\(tile.title), \(ByteFormat.string(tile.bytes))" + (tile.abnormalDelta.map { L(", grew \(signedBytes($0))", ", tăng \(signedBytes($0))") } ?? ""))
+        .help("\(tile.title) · \(sizeText)")
+        .accessibilityLabel("\(tile.title), \(sizeText)" + (tile.abnormalDelta.map { L(", grew \(signedBytes($0))", ", tăng \(signedBytes($0))") } ?? ""))
     }
 
     private var tint: Color {
@@ -336,10 +336,15 @@ private struct SpaceTileView: View {
         return LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
-    private func sizeLine(large: Bool, width: CGFloat) -> String {
+    /// "3 GB build" on a repository: its build folders, not the whole repository its Projects card totals.
+    private var sizeText: String {
         let bytes = ByteFormat.string(tile.bytes)
-        guard large, let detail = tile.detail else { return bytes }
-        return bytes + " · " + detail
+        return tile.category == .projects ? bytes + L(" build", " build") : bytes
+    }
+
+    private func sizeLine(large: Bool, width: CGFloat) -> String {
+        guard large, let detail = tile.detail else { return sizeText }
+        return sizeText + " · " + detail
     }
 
     private func open() {

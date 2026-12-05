@@ -104,18 +104,16 @@ struct ProjectsSnapshot: Sendable {
         snapshot.buildCards = snapshot.plainRepositories.map { repository in
             BuildCardData(
                 id: repository.id, name: repository.name, base: repository.id, builds: repository.builds, idle: snapshot.idleBuildPaths,
-                detail: L("\(repository.workspace.path.abbreviatingHome) · build folders \(ByteFormat.string(repository.buildBytes))",
-                          "\(repository.workspace.path.abbreviatingHome) · thư mục build \(ByteFormat.string(repository.buildBytes))"),
-                total: repository.workspace.totals.bytes
+                detail: repository.workspace.path.abbreviatingHome,
+                total: repository.workspace.totals.bytes, buildBytes: repository.buildBytes
             )
         }
         if !snapshot.looseBuilds.isEmpty {
             let bytes = snapshot.looseBuilds.reduce(Int64(0)) { $0 + $1.bytes }
             snapshot.buildCards.append(BuildCardData(
-                id: BuildCardData.looseID, name: L("Outside repositories", "Ngoài repository"), base: nil, builds: snapshot.looseBuilds,
+                id: BuildCardData.looseID, name: L("Outside repositories", "Ngoài kho git"), base: nil, builds: snapshot.looseBuilds,
                 idle: snapshot.idleBuildPaths,
-                detail: L("Build folders that belong to no git repository · \(ByteFormat.string(bytes))",
-                          "Thư mục build không thuộc kho git nào · \(ByteFormat.string(bytes))"),
+                detail: L("Build folders that belong to no git repository", "Thư mục build không thuộc kho git nào"),
                 total: bytes
             ))
         }
@@ -398,17 +396,21 @@ struct BuildCardData: Identifiable, Sendable {
     let base: String?
     let chips: [ChipData]
     let detail: String
+    /// The whole repository; the loose card's total is its build folders.
     let total: Int64
+    /// Build folders of a repository ("18 GB total · 3 GB build"); nil when everything in the card is build folders.
+    let buildBytes: Int64?
     /// Its idle build folders (the cleanup plan): marked stale, picked together.
     let idle: [String]
     let rows: [BuildRowData]
 
-    init(id: String, name: String, base: String?, builds: [CleanupCandidate], idle allIdle: Set<String>, detail: String, total: Int64) {
+    init(id: String, name: String, base: String?, builds: [CleanupCandidate], idle allIdle: Set<String>, detail: String, total: Int64, buildBytes: Int64? = nil) {
         self.id = id
         self.name = name
         self.base = base
         self.detail = detail
         self.total = total
+        self.buildBytes = buildBytes
         let idle = builds.map(\.path).filter(allIdle.contains)
         self.idle = idle
         chips = idle.isEmpty ? [] : [ChipData(text: builds.count == idle.count ? L("stale", "cũ") : L("\(idle.count) stale", "\(idle.count) cũ"), style: .stale)]
@@ -423,7 +425,7 @@ struct BuildRowData: Identifiable, Sendable, Equatable {
     let detail: String
     let sizeText: String
     let isStale: Bool
-    /// "idle 40d" on stale rows.
+    /// "stale · 40d" on stale rows.
     let idleChip: String?
 
     init(build: CleanupCandidate, base: String?, isStale: Bool) {
@@ -433,6 +435,6 @@ struct BuildRowData: Identifiable, Sendable, Equatable {
         detail = [build.kind?.displayName, build.kind.map { L("restore: \($0.restoreHint)", "khôi phục: \($0.restoreHint)") }]
             .compactMap { $0 }.joined(separator: " · ")
         sizeText = ByteFormat.string(build.bytes)
-        idleChip = isStale ? build.idleDays.map { L("idle \($0)d", "\($0) ngày không dùng") } : nil
+        idleChip = isStale ? build.idleDays.map { L("stale · \($0)d", "cũ · \($0) ngày") } : nil
     }
 }
