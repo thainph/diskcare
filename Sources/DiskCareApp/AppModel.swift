@@ -159,6 +159,8 @@ final class AppModel {
         var report: ScanReport?
         var docker: DockerReport?
         var caches: CacheReport?
+        /// The last disk explanation. Valid only when scan coverage matches `exploredCoverage` UserDefaults.
+        var explanation: DiskExplanation?
     }
 
     private static var snapshotURL: URL {
@@ -166,7 +168,7 @@ final class AppModel {
     }
 
     func saveSnapshot() {
-        let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report)
+        let snapshot = Snapshot(report: report, docker: dockerReport, caches: caches.report, explanation: explain.explanation)
         let url = Self.snapshotURL
         Task.detached(priority: .background) {
             try? DurableFile.writeJSON(snapshot, to: url.path)
@@ -191,6 +193,15 @@ final class AppModel {
         if lastScanAt == nil { lastScanAt = snapshot.report?.scannedAt }
         let scope = await settings.scanScopeInBackground()
         if let report { growth.startWatching(report, excludedPaths: scope.excludedPaths) }
+        // Restore saved explanation when scan coverage hasn't changed: avoids "System & not measured"
+        // inflation from /Applications and exploredBytes being missing after every relaunch.
+        if let explanation = snapshot.explanation {
+            let roots = report?.roots ?? [NSHomeDirectory()]
+            let coverage = (roots + ["exclude:"] + scope.userExcluded.sorted()).joined(separator: "\n")
+            if UserDefaults.standard.string(forKey: Self.exploredCoverage) == coverage {
+                explain.restore(explanation)
+            }
+        }
         // Cache titles for feed rows are known now.
         growth.rebuildFeed()
         return lastScanAt.map { Date().timeIntervalSince($0) }

@@ -2,6 +2,11 @@ import Darwin
 import Foundation
 
 /// One line of the deletion audit log.
+///
+/// Each deletion produces two records: an `"intent"` record written before the filesystem operation
+/// (so a crash mid-delete still leaves a trace), and a `"result"` record written after. When
+/// computing total bytes deleted, sum only records where `phase == "result"` and `result == "ok"`;
+/// including the `"intent"` records would double the total.
 public struct DeletionRecord: Sendable, Codable, Equatable {
     public let time: Date
     public let path: String
@@ -12,14 +17,18 @@ public struct DeletionRecord: Sendable, Codable, Equatable {
     public let source: String
     /// `ok`, or the error.
     public let result: String
+    /// `"intent"` for the pre-deletion record (crash safety), `"result"` for the final outcome.
+    /// Nil only in records written before this field was added.
+    public let phase: String?
 
-    public init(time: Date = Date(), path: String, bytes: Int64, mode: String, source: String, result: String) {
+    public init(time: Date = Date(), path: String, bytes: Int64, mode: String, source: String, result: String, phase: String? = nil) {
         self.time = time
         self.path = path
         self.bytes = bytes
         self.mode = mode
         self.source = source
         self.result = result
+        self.phase = phase
     }
 }
 

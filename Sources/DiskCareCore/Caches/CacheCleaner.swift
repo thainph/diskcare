@@ -125,14 +125,14 @@ public enum CacheCleaner {
             for path in target.paths {
                 log.append(DeletionRecord(
                     path: path, bytes: target.paths.count == 1 ? target.bytes : 0, mode: mode.rawValue,
-                    source: target.kind == .item ? "cache-item" : "cache-entry", result: "started"
+                    source: target.kind == .item ? "cache-item" : "cache-entry", result: "started", phase: "intent"
                 ))
             }
             let outcome = clean(target, mode: mode, resolver: resolver, home: home)
             for path in outcome.target.paths {
                 log.append(DeletionRecord(
                     path: path, bytes: outcome.target.paths.count == 1 ? outcome.target.bytes : 0, mode: outcome.action,
-                    source: outcome.target.kind == .item ? "cache-item" : "cache-entry", result: outcome.error ?? "ok"
+                    source: outcome.target.kind == .item ? "cache-item" : "cache-entry", result: outcome.error ?? "ok", phase: "result"
                 ))
             }
             results[index] = outcome
