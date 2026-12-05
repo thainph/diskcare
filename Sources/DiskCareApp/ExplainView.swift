@@ -28,5 +28,11 @@ final class ExplainModel {
     func cancel() {
         progress?.cancel()
     }
+
+    /// Restores a saved explanation on launch, only when no exploration has run yet and none is in progress.
+    func restore(_ explanation: DiskExplanation) {
+        guard self.explanation == nil, !isRunning else { return }
+        self.explanation = explanation
+    }
 }
 
