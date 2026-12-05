@@ -66,12 +66,12 @@ final class LaunchAtLogin {
 }
 
 extension ScanStaleness {
-    /// Yellow after 2 days, red after 7.
+    /// Muted while fresh, amber after 2 days, destructive red after 7.
     var color: Color {
         switch self {
-        case .fresh, .never: .secondary
-        case .aging: .yellow
-        case .stale: .red
+        case .fresh, .never: Theme.mutedForeground
+        case .aging: Theme.abnormal
+        case .stale: Theme.destructive
         }
     }
 }
