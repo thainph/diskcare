@@ -387,7 +387,7 @@ private struct SidebarRow: View {
             if abnormal > 0 {
                 Text("\(abnormal)")
                     .font(Theme.font(10, .heavy)).monospacedDigit()
-                    .foregroundStyle(Color(nsColor: NSColor(hex: 0x1F0E00)))
+                    .foregroundStyle(Theme.onAbnormal)
                     .padding(.horizontal, 5)
                     .frame(minWidth: 18, minHeight: 18)
                     .background(Theme.abnormal, in: Capsule())

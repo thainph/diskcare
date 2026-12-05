@@ -360,8 +360,7 @@ struct ReviewSheet: View {
                         if index > 0 { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
                         if let group = line.group {
                             // An outcome of "Remove worktrees + builds": its title, count and space.
-                            Text(group).font(Theme.font(11, .bold)).tracking(0.5).textCase(.uppercase)
-                                .foregroundStyle(Theme.mutedForeground)
+                            SectionHeader(group)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
                                 .background(Theme.muted.opacity(0.35))

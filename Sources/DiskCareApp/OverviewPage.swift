@@ -296,8 +296,7 @@ private struct SpaceMapSection: View {
             let uncovered = abnormalRows.filter { map?.uncoveredAbnormalIDs.contains($0.id) ?? true }
             if !uncovered.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L("Abnormal · \(uncovered.count)", "Tăng bất thường · \(uncovered.count)"))
-                        .font(Theme.font(11, .bold)).tracking(0.7).textCase(.uppercase).foregroundStyle(Theme.mutedForeground)
+                    SectionHeader(L("Abnormal · \(uncovered.count)", "Tăng bất thường · \(uncovered.count)"))
                     ForEach(uncovered) { AbnormalRowView(model: model, row: $0) }
                 }
             }

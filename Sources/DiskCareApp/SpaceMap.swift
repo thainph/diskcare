@@ -234,9 +234,7 @@ struct SpaceMapView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(L("Space you can clean", "Bản đồ dung lượng dọn được"))
-                    .font(Theme.font(11, .bold)).tracking(0.9).textCase(.uppercase)
-                    .foregroundStyle(Theme.primary)
+                SectionHeader(L("Space you can clean", "Bản đồ dung lượng dọn được"))
                     .accessibilityAddTraits(.isHeader)
                 Text(ByteFormat.string(map.totalBytes) + L(" · area = space you can clean · click a tile to open it", " · diện tích = dung lượng dọn được · bấm ô để mở"))
                     .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
@@ -283,7 +281,7 @@ private struct SpaceTileView: View {
                             Spacer(minLength: 4)
                             Text("▲ " + signedBytes(delta))
                                 .font(Theme.font(11, .heavy))
-                                .foregroundStyle(Color(nsColor: NSColor(hex: 0x1F0E00)))
+                                .foregroundStyle(Theme.onAbnormal)
                                 .padding(.horizontal, 8).padding(.vertical, 2)
                                 .background(Theme.abnormal, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 .fixedSize()

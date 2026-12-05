@@ -27,11 +27,13 @@ struct ProjectsPage: View {
                     PreventionHint(model: model, text: hint.text, checkID: hint.checkID, fallbackTitle: hint.fallbackTitle)
                 }
                 if !projects.hasReport {
-                    Card {
-                        Label(model.isScanning ? L("Scanning your home folder…", "Đang quét thư mục nhà…") : L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."),
-                              systemImage: model.isScanning ? "hourglass" : "folder")
-                            .foregroundStyle(Theme.mutedForeground)
+                    if model.isScanning {
+                        EmptyState(icon: "hourglass", title: L("Scanning your home folder…", "Đang quét thư mục nhà…"))
+                    } else {
+                        EmptyState(icon: "folder", title: L("Projects appear after the first scan.", "Dự án sẽ hiện sau lần quét đầu tiên."))
                     }
+                } else if projects.repositoryCards.isEmpty && projects.buildCards.isEmpty {
+                    EmptyState(icon: "checkmark.circle", title: L("Nothing to clean", "Không có gì cần dọn"))
                 }
                 LazyVStack(spacing: 0) {
                     ForEach(projects.repositoryCards) { card in
@@ -479,7 +481,7 @@ private struct WorktreeSectionHeader: View {
                 }
                 .disabled(model.isCleaning)
             }
-            Text(section.title).font(Theme.font(11, .bold)).tracking(0.6).textCase(.uppercase).foregroundStyle(Theme.mutedForeground)
+            SectionHeader(section.title)
             Text("\(section.rows.count)").font(Theme.font(11, .semibold)).monospacedDigit().foregroundStyle(Theme.mutedForeground)
             Spacer()
             if section.rows.count > WorktreeSectionData.collapseAbove, isOpen {
