@@ -90,6 +90,12 @@ final class CachesModel {
         if kept != selection { selection = kept }
     }
 
+    /// One id ticked on its own (a manual-only item, e.g. a Cargo profile's deps/).
+    subscript(selected id: String) -> Bool {
+        get { selection.contains(id) }
+        set { setSelected(id, newValue) }
+    }
+
     /// Several ids ticked together (a row standing for its recommended parts, a group's "Select all").
     subscript(allSelected ids: [String]) -> Bool {
         get { !ids.isEmpty && ids.allSatisfy(selection.contains) }
