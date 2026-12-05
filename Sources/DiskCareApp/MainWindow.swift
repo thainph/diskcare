@@ -276,23 +276,32 @@ private struct BottomBar: View {
     }
 }
 
-/// The running scan's step, or when the last one finished. Only this view follows the scan progress; its
-/// width is fixed so the header never lays out again at each step.
+/// The running scan's step, or a clock icon with the last-scan time as a tooltip. Width is fixed so the
+/// header never lays out again at each progress tick.
 private struct ScanHeaderStatus: View {
     let model: AppModel
 
     var body: some View {
-        let status = model.scanStatus
-        HStack(spacing: 8) {
-            Text(status.map { "\($0.title) (\($0.step)/\($0.totalSteps))" } ?? model.lastScanText)
-                .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
-                .lineLimit(1).truncationMode(.middle)
-                .frame(width: 200, alignment: .trailing)
-            ZStack {
-                if status != nil { ProgressView().controlSize(.small) }
+        Group {
+            if let status = model.scanStatus {
+                HStack(spacing: 6) {
+                    Text("\(status.title) · \(status.step)/\(status.totalSteps)")
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .lineLimit(1).truncationMode(.tail)
+                    ProgressView().controlSize(.small)
+                }
+                .help(status.detail)
+            } else {
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    Image(systemName: "clock")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(model.scanStaleness.color)
+                        .help(model.lastScanText)
+                        .accessibilityLabel(model.lastScanText)
+                }
             }
-            .frame(width: 16, height: 16)
         }
+        .frame(width: 200, alignment: .trailing)
         .followsScanProgress(model)
     }
 }
@@ -404,9 +413,11 @@ struct MonitoringStatus: View {
                 Text(isOn ? L("Monitoring", "Đang theo dõi") : L("Monitoring paused", "Chưa theo dõi liên tục"))
                     .font(Theme.font(11)).lineLimit(1)
                 Spacer(minLength: 4)
-                TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    Text(model.lastScanShortText).font(Theme.mono(10)).foregroundStyle(Theme.mutedForeground)
-                }
+            }
+            TimelineView(.periodic(from: .now, by: 60)) { _ in
+                Text(model.lastScanText)
+                    .font(Theme.font(10)).foregroundStyle(model.scanStaleness.color)
+                    .lineLimit(1).truncationMode(.tail)
             }
             if !isOn {
                 Button(launchAtLogin.requiresApproval ? L("Open Login Items", "Mở Mục đăng nhập") : L("Turn on", "Bật"), action: launchAtLogin.fix)
