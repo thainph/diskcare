@@ -87,7 +87,7 @@ enum SnapshotDebug {
             // Caches with everything picked.
             model.selectedSection = .caches
             let cacheIDs = model.caches.report?.entries.filter { $0.tier != .reportOnly && $0.bytes > 0 }
-                .flatMap { $0.tier == .safe && $0.isCleanable ? [$0.id] : $0.recommendedItems.filter(\.isCleanable).map(\.id) } ?? []
+                .flatMap(\.bulkSelectionIDs) ?? []
             let previous = model.caches.selection
             model.caches.selection = Set(cacheIDs)
             try? await Task.sleep(for: .seconds(1.5))

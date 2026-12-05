@@ -85,14 +85,16 @@ public enum CargoBuildDirectory {
     }
 
     /// What deleting a whole profile would lose beyond rebuildable output; nil when it is pure build output.
-    /// Unknown directories (benchmark baselines…) make the profile report-only.
-    static func profileHazard(_ profilePath: String) -> (warning: String?, blocker: String?) {
-        let children = (try? FileManager.default.contentsOfDirectory(atPath: profilePath)) ?? []
+    /// Unknown directories (benchmark baselines, sidecars a build script copies in…) make the whole
+    /// profile report-only; `foreign` lists them, sorted.
+    static func profileHazard(_ profilePath: String) -> (warning: String?, blocker: String?, foreign: [String]) {
+        let children = ((try? FileManager.default.contentsOfDirectory(atPath: profilePath)) ?? []).sorted()
         let directories = children.filter { CachePaths.isRealDirectory(profilePath + "/" + $0) }
-        if let stranger = directories.first(where: {
+        let foreign = directories.filter {
             !knownProfileDirectories.contains($0) && !$0.hasSuffix(".dSYM") && !Cleaner.isStagingName($0)
-        }) {
-            return (nil, "contains \(stranger)/, which Cargo does not create")
+        }
+        if !foreign.isEmpty {
+            return (nil, "contains \(foreign.map { $0 + "/" }.joined(separator: ", ")), which Cargo does not create", foreign)
         }
         let dataFiles = children.filter { name in
             !directories.contains(name) && dataFileExtensions.contains((name as NSString).pathExtension.lowercased())
@@ -100,7 +102,41 @@ public enum CargoBuildDirectory {
         var warnings: [String] = []
         if directories.contains("bundle") { warnings.append("holds installers in bundle/ (.app/.dmg)") }
         if let file = dataFiles.first { warnings.append("holds \(file), which looks like app data, not build output") }
-        return (warnings.isEmpty ? nil : warnings.joined(separator: "; "), nil)
+        return (warnings.isEmpty ? nil : warnings.joined(separator: "; "), nil, [])
+    }
+
+    /// Profile subfolders holding only output Cargo regenerates, offered one by one when the whole
+    /// profile is blocked. Together with `incremental` they are what `cargo clean` frees; the
+    /// binaries at the top of the profile and anything Cargo did not create stay.
+    static let rebuildableProfileDirectories: [(name: String, reason: String)] = [
+        ("deps", "compiled crates: every project using this dir rebuilds from scratch"),
+        ("build", "build-script output: build scripts run again"),
+        (".fingerprint", "Cargo's freshness records: everything is rebuilt"),
+        ("examples", "compiled examples: rebuilt when next run"),
+    ]
+
+    /// Why a profile subfolder (`deps`, `build`, `.fingerprint`, `examples`, `incremental`) is not plainly
+    /// Cargo's own output; nil when it is. `deps` and `examples` hold files and `.dSYM` bundles only;
+    /// the others hold one `<name>-<hash>` directory per unit.
+    static func subfolderProblem(_ path: String) -> String? {
+        let name = (path as NSString).lastPathComponent
+        guard CachePaths.isRealDirectory(path) else { return "\(name)/ is not a real directory" }
+        let children = ((try? FileManager.default.contentsOfDirectory(atPath: path)) ?? []).sorted()
+        for marker in [".git", "Cargo.toml"] where children.contains(marker) {
+            return "\(name)/ contains \(marker): looks like a project, not build output"
+        }
+        for child in children where CachePaths.isRealDirectory(path + "/" + child) && !Cleaner.isStagingName(child) {
+            let owned = name == "deps" || name == "examples" ? child.hasSuffix(".dSYM") : isUnitDirectoryName(child)
+            if !owned { return "\(name)/ contains \(child)/, which Cargo does not create" }
+        }
+        return nil
+    }
+
+    /// `serde-1f2e3d4c5b6a7980`, `app-1`: a name, a dash, then a hash.
+    static func isUnitDirectoryName(_ name: String) -> Bool {
+        guard let dash = name.lastIndex(of: "-"), dash != name.startIndex else { return false }
+        let suffix = name[name.index(after: dash)...]
+        return !suffix.isEmpty && suffix.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
     /// The lock Cargo holds (flock) while building into a profile.
