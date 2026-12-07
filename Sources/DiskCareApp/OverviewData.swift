@@ -68,7 +68,11 @@ extension GrowthFeedItem {
         case .artifact, .cache, .dockerImage, .app, .homeFolder: return name
         case .otherProjectFiles: return L("Other files in projects (not build folders)", "File khác trong dự án (không phải thư mục build)")
         case .otherScannedFiles: return L("Other files in your home folder", "File khác trong thư mục nhà")
-        case .dockerVolume: return L("Volume \(name)", "Volume \(name)")
+        case .dockerVolume:
+            // Anonymous volumes are named by a 64-hex id: show its first 12 characters, as `docker` does.
+            guard name.count == 64, name.allSatisfy(\.isHexDigit) else { return L("Volume \(name)", "Volume \(name)") }
+            let short = name.prefix(12)
+            return L("Anonymous volume \(short)", "Volume ẩn danh \(short)")
         case .dockerBuildCache: return L("Docker build cache", "Docker build cache")
         case .dockerContainers: return L("Docker containers", "Container Docker")
         case .dockerImages: return L("Docker images", "Image Docker")

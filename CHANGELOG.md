@@ -2,6 +2,29 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.1] - 2026-12-07
+
+Cargo targets shared with other build tools can be cleaned, the space breakdown adds up, and a tidier interface.
+
+### Added
+- A shared Cargo target dir whose profile holds folders Cargo does not create (e.g. Tauri sidecars) is no
+  longer blocked as a whole: its `deps/`, `build/`, `.fingerprint/` and `examples/` are offered as separate
+  items, each checked to hold only Cargo output and cleaned under the profile's lock. They cost a full
+  rebuild, so they are picked one by one and never ticked by any "Select all" or quick clean.
+
+### Changed
+- One consistent set of components, wording and colors across the app; scan progress appears only in the
+  header and cleanup status only in the bottom bar.
+- Projects page: "Remove worktrees + builds" appears only when worktrees are picked, the selection count
+  lives in the bottom bar, and the map and cards label sizes the same way.
+- Anonymous Docker volumes are shown as "Anonymous volume <short id>" instead of their 64-character id.
+
+### Fixed
+- Space breakdown: what was explored outside projects survives a relaunch, and cleaning worktrees checked
+  out outside the scan scope no longer inflates "Everything else".
+- The popover could open taller than its content, leaving see-through gaps above and below it.
+- Duplicate scan step numbers and the last-scan time shown in the sidebar.
+
 ## [0.3.0] - 2026-11-30
 
 Lighter on an always-on Mac, sturdier when the disk is nearly full, and faster to pick many things at once.
