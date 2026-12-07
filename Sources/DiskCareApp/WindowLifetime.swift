@@ -140,14 +140,18 @@ private struct ReleasedWhenHidden: ViewModifier {
                 Color.clear.frame(width: size?.width, height: size?.height)
             }
         }
-        .background(PanelVisibilityReader { visible in
+        .background(PanelVisibilityReader(contentSize: isShown ? size : nil) { visible in
             if isShown != visible { isShown = visible }
         })
     }
 }
 
 /// Reports whether the hosting panel is on screen (occlusion changes when it is shown or ordered out).
+/// The panel is ordered in at the placeholder's size, i.e. the content's size when it was last shown; when
+/// the content comes back shorter or taller, the panel does not follow, and the gap shows through. So the
+/// shown content's size is applied to the panel, keeping its top edge under the menu bar.
 private struct PanelVisibilityReader: NSViewRepresentable {
+    var contentSize: CGSize?
     let onChange: @MainActor (Bool) -> Void
 
     func makeNSView(context: Context) -> ReaderView {
@@ -158,6 +162,7 @@ private struct PanelVisibilityReader: NSViewRepresentable {
 
     func updateNSView(_ view: ReaderView, context: Context) {
         view.onChange = onChange
+        if let contentSize { view.fit(contentSize) }
     }
 
     final class ReaderView: NSView {
@@ -176,6 +181,20 @@ private struct PanelVisibilityReader: NSViewRepresentable {
                 observers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
                     MainActor.assumeIsolated { self?.report() }
                 })
+            }
+        }
+
+        func fit(_ size: CGSize) {
+            // After the current layout pass: resizing the window from inside it would re-enter SwiftUI layout.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let window = self?.window, window.isVisible, size.width > 0, size.height > 0 else { return }
+                    let current = window.contentRect(forFrameRect: window.frame)
+                    guard abs(current.height - size.height) > 0.5 || abs(current.width - size.width) > 0.5 else { return }
+                    var frame = window.frameRect(forContentRect: NSRect(origin: current.origin, size: size))
+                    frame.origin.y = window.frame.maxY - frame.height
+                    window.setFrame(frame, display: true)
+                }
             }
         }
 
