@@ -527,10 +527,20 @@ import Testing
         #expect(locations.map(\.path) == [target] && locations.first?.isLeftover == true)
         let definition = try #require(CacheCatalog.definitions(environment: [:], home: home).first { $0.paths == [target] })
         #expect(definition.id == "cargo-target-shared" && definition.isLeftoverBuildDir)
+        // Just built into: something DiskCare cannot see may still use it.
+        let fresh = try #require(scan([definition], home: home).item(id: "cargo-target-shared/debug"))
+        #expect(!fresh.isRecommended && !fresh.isPreselectable && fresh.isCleanable)
+        #expect(fresh.reason?.contains("not recommended") == true)
+
+        // Untouched for longer than `leftoverIdleDays`: the whole profile is recommended.
+        let old = Date().addingTimeInterval(-Double(CacheScanner.leftoverIdleDays + 1) * 86_400)
+        for path in try fm.subpathsOfDirectory(atPath: target + "/debug").map({ target + "/debug/" + $0 }) + [target + "/debug"] {
+            try fm.setAttributes([.modificationDate: old], ofItemAtPath: path)
+        }
         let report = scan([definition], home: home)
         let debug = try #require(report.item(id: "cargo-target-shared/debug"))
         #expect(debug.isRecommended && debug.isPreselectable)
-        #expect(debug.reason?.contains("no build uses this dir") == true)
+        #expect(debug.reason?.contains("nothing was built into it") == true)
 
         // The doctor reports it as a leftover, not as a configured shared dir.
         let result = CargoBuildCacheCheck().evaluate(DoctorContext(home: home, environment: [:], runCommand: { _, _, _ in nil }, measureSizes: false))

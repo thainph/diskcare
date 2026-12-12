@@ -123,7 +123,7 @@ public enum CacheScanner {
         case .largeChildren(let minimumBytes):
             return largeChildren(definition, minimumBytes: minimumBytes, roots: roots, index: index)
         case .cargoProfiles(let buildDirDepth):
-            return cargoItems(definition, buildDirDepth: buildDirDepth, roots: roots, index: index, inUse: inUse, guardrail: guardrail)
+            return cargoItems(definition, buildDirDepth: buildDirDepth, roots: roots, index: index, now: now, inUse: inUse, guardrail: guardrail)
         }
         for root in roots {
             for node in index.descendants(of: root, depth: depth) {
@@ -201,7 +201,7 @@ public enum CacheScanner {
     /// its `deps`, `build`, `.fingerprint` and `examples` are offered instead, each checked to be Cargo's
     /// and each ticked only on its own, while the foreign folders and the binaries next to them stay.
     static func cargoItems(
-        _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex,
+        _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex, now: Date = Date(),
         inUse: InUseIndex, guardrail: DeletionGuard
     ) -> [CacheItem] {
         let multipleRoots = roots.count > 1
@@ -253,8 +253,16 @@ public enum CacheScanner {
                         ))
                     }
 
-                    var notes = [definition.isLeftoverBuildDir ? "all of \(profile)'s output: no build uses this dir any more"
-                                                               : "all of \(profile)'s output: full rebuild"]
+                    // No config DiskCare reads points to a leftover dir, but Cargo may still be sent there from
+                    // places it cannot see (IDE settings, launchctl setenv, direnv, mise, a project outside the
+                    // scan roots): only a profile no build wrote to for `leftoverIdleDays` is recommended.
+                    let lastWrite = date(profileNode.total.latestModification)
+                    let idleDays = lastWrite.map { Int(now.timeIntervalSince($0) / 86_400) }
+                    let leftoverIsIdle = definition.isLeftoverBuildDir && (idleDays ?? 0) >= leftoverIdleDays
+                    var notes = [!definition.isLeftoverBuildDir ? "all of \(profile)'s output: full rebuild"
+                        : leftoverIsIdle ? "all of \(profile)'s output: no config uses this dir and nothing was built into it for \(idleDays ?? 0)d"
+                        : "all of \(profile)'s output: no config DiskCare reads uses this dir, but something built into it "
+                            + (idleDays.map { "\($0)d ago" } ?? "recently") + " (IDE, direnv, launchctl?): not recommended"]
                     if let warning = hazard.warning { notes.append(warning) }
                     let references = inUse.referenceReasons(under: profilePath)
                     notes += references
@@ -268,10 +276,10 @@ public enum CacheScanner {
                     items.append(CacheItem(
                         id: definition.id + "/" + relative, entryID: definition.id, name: relative, path: profilePath,
                         bytes: profileNode.total.bytes, hardlinkedBytes: profileNode.total.hardlinkedBytes,
-                        // A leftover dir is not rebuilt into: the whole profile goes (still blocked by running
-                        // binaries, locks and foreign folders; never preselected while something links into it).
-                        lastUsedAt: date(profileNode.total.latestModification), isRecommended: definition.isLeftoverBuildDir,
-                        isPreselectable: definition.isLeftoverBuildDir && references.isEmpty && hazard.warning == nil,
+                        // An idle leftover profile goes whole (still blocked by running binaries, locks and foreign
+                        // folders; never preselected while something links into it).
+                        lastUsedAt: lastWrite, isRecommended: leftoverIsIdle,
+                        isPreselectable: leftoverIsIdle && references.isEmpty && hazard.warning == nil,
                         reason: notes.joined(separator: "; "),
                         blockedReason: dirProblem ?? blocker ?? inUse.runningReason(under: profilePath), lockFile: lock,
                         foreignEntries: hazard.foreign
@@ -297,6 +305,10 @@ public enum CacheScanner {
         let reason: String
         let recommended: Bool
     }
+
+    /// A leftover Cargo build dir's profile written to within this many days may still be used by a build
+    /// DiskCare cannot see (a binary in `release/` run through PATH, an IDE's own target dir): not recommended.
+    static let leftoverIdleDays = 14
 
     /// An old version touched this recently is probably still used by a pinned project.
     static let recentUseDays = 30
