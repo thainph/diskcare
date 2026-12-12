@@ -10,15 +10,22 @@ Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `deb
 ### Added
 - **Unused Cargo artifacts** per profile of a shared build dir (`cargo-target-shared/<profile>/stale`, also
   `<triple>/<profile>` and build-dir hash levels): like `cargo sweep --time 7`, crate units (`.fingerprint`,
-  `deps`, `build`, `examples` grouped by crate hash) not read or written for 7 days are removed whole,
-  fingerprint first. Recommended and preselected like `incremental`; whole-profile parts stay manual.
-- Doctor warns when a shared Cargo build dir grew more than 20 GB within about a day (from recorded cache
-  sizes), besides the 15 GB size warning.
+  `deps`, `build`, `examples` grouped by crate hash) not read or rebuilt for 7 days are removed whole,
+  fingerprint first, under Cargo's lock (refused without one). APFS stops updating access times after the
+  first read, so each scan "arms" units (access time set just below the modification time, contents and
+  mtime untouched) and only a unit armed 7+ days ago and not read since counts as unused: nothing is
+  offered during a profile's first 7 days. Recommended and preselected like `incremental`; whole-profile
+  parts stay manual.
+- `~/.cargo/target-shared` left behind with no config pointing to it is still listed under Caches, marked
+  unused, with its whole profiles recommended.
+- Doctor warns when a shared Cargo build dir grew more than 20 GB within about a day, matched by path in
+  the history (schema v6), besides the 15 GB size warning; a refill after a recent clean is not flagged.
 
 ### Changed
 - `diskcare doctor --fix cargo-build-cache` removes a `build.target-dir` / `build-dir` line marked
   `(added by diskcare doctor)` (backup and diff first), together with sccache as `rustc-wrapper` when it is
   installed. A target dir you set yourself and `CARGO_TARGET_DIR` are never edited.
+- Cargo config edits handle CRLF files (no second `[build]` table when adding `rustc-wrapper`).
 
 ### Fixed
 - Two clean targets sharing one `.cargo-lock` (e.g. `incremental` and `stale`) no longer refuse each other
