@@ -188,8 +188,9 @@ public enum Cleaner {
 
     /// Runs `body` holding the tool's lock (flock), taken without waiting: a running build holds it. Targets
     /// of one cleanup run in parallel and several may share a lock file (a profile's `incremental/` and its
-    /// stale artifacts), so inside this process they take turns instead of refusing each other.
-    static func withLock<T>(_ lockFile: String, _ body: () throws -> T) throws -> T {
+    /// stale artifacts), so inside this process they take turns instead of refusing each other. A missing lock
+    /// file means nothing builds there, unless `mustExist`: then it is refused.
+    static func withLock<T>(_ lockFile: String, mustExist: Bool = false, _ body: () throws -> T) throws -> T {
         let turn = lockTurns.lock(for: lockFile)
         turn.lock()
         defer { turn.unlock() }
@@ -199,6 +200,8 @@ public enum Cleaner {
                 close(descriptor)
                 throw CleanupError.locked(lockFile)
             }
+        } else if errno == ENOENT, mustExist {
+            throw CleanupError.refused("no lock file at \(lockFile.abbreviatingHome): cannot make sure no build runs")
         } else if errno != ENOENT {
             // A lock that exists but cannot be opened (symlink, permissions) is not proof that no build runs.
             throw CleanupError.locked(lockFile)

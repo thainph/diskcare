@@ -83,7 +83,7 @@ public enum CacheScanner {
                 nativeCommand: definition.nativeCommand, fallback: definition.fallback,
                 note: definition.note,
                 items: (items(for: definition, roots: roots, index: index, now: options.now, inUse: inUse, guardrail: guardrail,
-                              terraformVersions: terraformVersions, cargoStaleDays: options.cargoStaleDays)
+                              terraformVersions: terraformVersions, cargoStaleDays: options.cargoStaleDays, home: options.home)
                     + leftovers(for: definition, roots: roots, index: index)).sorted { $0.bytes > $1.bytes }
             )
         }
@@ -113,7 +113,7 @@ public enum CacheScanner {
     static func items(
         for definition: CacheDefinition, roots: [DirectoryNode], index: TreeIndex, now: Date,
         inUse: InUseIndex = .empty, guardrail: DeletionGuard = DeletionGuard(roots: []), terraformVersions: Set<String>? = nil,
-        cargoStaleDays: Int = CargoStaleArtifacts.defaultDays
+        cargoStaleDays: Int = CargoStaleArtifacts.defaultDays, home: String = NSHomeDirectory()
     ) -> [CacheItem] {
         guard let rule = definition.itemRule else { return [] }
         let multipleRoots = roots.count > 1
@@ -127,7 +127,7 @@ public enum CacheScanner {
             return largeChildren(definition, minimumBytes: minimumBytes, roots: roots, index: index)
         case .cargoProfiles(let buildDirDepth):
             return cargoItems(definition, buildDirDepth: buildDirDepth, roots: roots, index: index, inUse: inUse, guardrail: guardrail,
-                              now: now, staleDays: cargoStaleDays)
+                              now: now, staleDays: cargoStaleDays, home: home)
         }
         for root in roots {
             for node in index.descendants(of: root, depth: depth) {
@@ -201,17 +201,23 @@ public enum CacheScanner {
 
     /// Cargo build dirs: every profile's `incremental` dir is a pure cache (recommended), and so are the
     /// crates no project built or read for `staleDays` (`cargo sweep --time`): a shared dir keeps one copy
-    /// per worktree path and flag set, and never drops one. A whole
+    /// per worktree path and flag set, and never drops one. Telling them apart needs this scan to arm the
+    /// units (see `CargoStaleArtifacts`), so a profile is first watched for `staleDays`. A whole
     /// profile also drops `deps` and forces a full rebuild, so it is only ever picked by hand. A profile
     /// holding folders Cargo does not create (sidecars a build script copies in) is never emptied whole:
     /// its `deps`, `build`, `.fingerprint` and `examples` are offered instead, each checked to be Cargo's
     /// and each ticked only on its own, while the foreign folders and the binaries next to them stay.
     static func cargoItems(
         _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex,
-        inUse: InUseIndex, guardrail: DeletionGuard, now: Date = Date(), staleDays: Int = CargoStaleArtifacts.defaultDays
+        inUse: InUseIndex, guardrail: DeletionGuard, now: Date = Date(), staleDays: Int = CargoStaleArtifacts.defaultDays,
+        home: String = NSHomeDirectory()
     ) -> [CacheItem] {
         let multipleRoots = roots.count > 1
         var items: [CacheItem] = []
+        // Arming writes access times: never in a measurement run.
+        let mayArm = guardrail.refusal == nil
+        var arming = CargoStaleArtifacts.ArmingRecords.load(home: home)
+        defer { if mayArm { arming.save(home: home) } }
         for root in roots {
             let buildDirs = buildDirDepth == 0 ? [root] : index.descendants(of: root, depth: buildDirDepth)
             for buildDir in buildDirs {
@@ -248,18 +254,10 @@ public enum CacheScanner {
                         }
                     }
 
-                    let stale = CargoStaleArtifacts.plan(
-                        profile: profilePath, cutoff: now.addingTimeInterval(-TimeInterval(staleDays) * 86_400),
-                        inUse: CargoStaleArtifacts.usage(inUse, profile: profilePath)
-                    )
-                    var staleNotes = ["\(stale.units.count) crate builds unused for \(staleDays)+ days: rebuilt only if a project needs them again"]
-                    if stale.keptInUse > 0 { staleNotes.append("\(stale.keptInUse) more kept: in use") }
-                    parts.append(CacheItem(
-                        id: definition.id + "/" + relative + "/stale", entryID: definition.id, name: relative + "/stale",
-                        path: profilePath, bytes: stale.freedBytes, hardlinkedBytes: 0, lastUsedAt: stale.lastUsedAt,
-                        isRecommended: stale.freedBytes > 0, isPreselectable: true, reason: staleNotes.joined(separator: "; "),
-                        blockedReason: dirProblem ?? CargoStaleArtifacts.folderProblem(profilePath), lockFile: lock,
-                        staleAfterDays: staleDays
+                    parts.append(staleItem(
+                        definition, profilePath: profilePath, relative: relative, lock: lock,
+                        blocker: dirProblem ?? CargoStaleArtifacts.folderProblem(profilePath),
+                        inUse: inUse, now: now, days: staleDays, arming: &arming, mayArm: mayArm
                     ))
 
                     if let incremental = index.node(at: profilePath + "/incremental") {
@@ -295,6 +293,39 @@ public enum CacheScanner {
             }
         }
         return items
+    }
+
+    /// A profile's unused units (`<profile>/stale`). Arms the units after measuring them, so the next scans
+    /// see which ones Cargo still reads; until the profile has been watched for `days` nothing is suggested.
+    static func staleItem(
+        _ definition: CacheDefinition, profilePath: String, relative: String, lock: String?, blocker: String?,
+        inUse: InUseIndex, now: Date, days: Int, arming: inout CargoStaleArtifacts.ArmingRecords, mayArm: Bool
+    ) -> CacheItem {
+        let blocker = blocker ?? (lock == nil ? "no .cargo-lock: cannot make sure no build runs while cleaning" : nil)
+        let units = CargoStaleArtifacts.survey(profile: profilePath)
+        let records = arming.profiles[profilePath] ?? [:]
+        let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
+        let plan = CargoStaleArtifacts.plan(units, armedAt: records, cutoff: cutoff, inUse: CargoStaleArtifacts.usage(inUse, profile: profilePath))
+        if mayArm && blocker == nil {
+            let unused = Set(units.values.filter { CargoStaleArtifacts.isUnused($0, armedAt: records[$0.hash], cutoff: cutoff) }.map(\.hash))
+            arming.profiles[profilePath] = CargoStaleArtifacts.arm(units, records: records, unused: unused, now: now)
+        }
+
+        var notes: [String]
+        if let first = records.values.min(), first <= Int64(cutoff.timeIntervalSince1970) {
+            notes = ["\(plan.units.count) crate builds unused for \(days)+ days: rebuilt only if a project needs them again"]
+        } else {
+            let since = records.values.min().map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? now
+            let ready = since.addingTimeInterval(TimeInterval(days) * 86_400).formatted(date: .abbreviated, time: .omitted)
+            notes = ["watching which crate builds are still used: unused ones are offered from \(ready)"]
+        }
+        if plan.keptInUse > 0 { notes.append("\(plan.keptInUse) more kept: in use") }
+        return CacheItem(
+            id: definition.id + "/" + relative + "/stale", entryID: definition.id, name: relative + "/stale",
+            path: profilePath, bytes: plan.freedBytes, hardlinkedBytes: 0, lastUsedAt: plan.lastModifiedAt,
+            isRecommended: plan.freedBytes > 0, isPreselectable: true, reason: notes.joined(separator: "; "),
+            blockedReason: blocker, lockFile: lock, staleAfterDays: days, staleBytesByFolder: plan.freedBytesByFolder
+        )
     }
 
     struct ItemCandidate {
