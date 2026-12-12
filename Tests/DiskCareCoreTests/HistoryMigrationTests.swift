@@ -68,7 +68,7 @@ private func userVersion(_ path: String) throws -> Int64 {
 
         let store = try HistoryStore(path: path)
         #expect(try userVersion(path) == HistoryStore.schemaVersion)
-        #expect(HistoryStore.schemaVersion == 5)
+        #expect(HistoryStore.schemaVersion == 6)
 
         let scans = try store.scans()
         #expect(scans.count == 1)

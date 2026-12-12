@@ -84,7 +84,7 @@ enum CargoConfig {
         let (parent, leaf) = (parts[0], parts[1])
         var table = ""
         for rawLine in text.components(separatedBy: "\n") {
-            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            let line = content(rawLine)
             if let header = tableHeader(line) {
                 table = header
                 continue
@@ -106,16 +106,68 @@ enum CargoConfig {
     static func merged(_ text: String?, key: String, value: String, comment: String) -> String? {
         let original = text ?? ""
         guard self.value(of: "build." + key, in: original) == nil else { return nil }
+        // A file with Windows line endings keeps them.
+        // ("\r\n" is one Character in Swift: compare whole strings, never drop single characters.)
+        let crlf = original.contains("\r\n")
+        let newline = crlf ? "\r\n" : "\n"
         let entry = "\(key) = \"\(value)\"  # \(comment)"
         var lines = original.components(separatedBy: "\n")
-        if let header = lines.firstIndex(where: { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) == "build" }) {
-            lines.insert(entry, at: header + 1)
+        if let header = lines.firstIndex(where: { tableHeader(content($0)) == "build" }) {
+            lines.insert(entry + (crlf ? "\r" : ""), at: header + 1)
             return lines.joined(separator: "\n")
         }
         var result = original
-        if !result.isEmpty && !result.hasSuffix("\n") { result += "\n" }
-        if !result.isEmpty && !result.hasSuffix("\n\n") { result += "\n" }
-        return result + "[build]\n" + entry + "\n"
+        if !result.isEmpty && !result.hasSuffix(newline) { result += newline }
+        if !result.isEmpty && !result.hasSuffix(newline + newline) { result += newline }
+        return result + "[build]" + newline + entry + newline
+    }
+
+    /// Marks lines diskcare doctor wrote; only such lines are ever removed again.
+    static let doctorMarker = "(added by diskcare doctor)"
+
+    /// Removes the `build.target-dir` / `build.build-dir` lines an older diskcare doctor added (their
+    /// comment carries `doctorMarker`), and a `[build]` table left empty by that. Lines without the
+    /// marker, and inline tables (`build = { … }`), are never touched.
+    /// - Returns: the new text and the removed dotted keys; nil when there is nothing to remove.
+    static func removingDoctorBuildDirs(_ text: String) -> (text: String, removedKeys: [String])? {
+        var lines = text.components(separatedBy: "\n")
+        var table = ""
+        var removed: [(index: Int, key: String)] = []
+        for (index, rawLine) in lines.enumerated() {
+            let line = content(rawLine)
+            if let header = tableHeader(line) {
+                table = header
+                continue
+            }
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = normalizeKey(String(line[..<equals]))
+            let fullKey = table.isEmpty ? key : table + "." + key
+            let comment = rawLine.dropFirst(stripComment(rawLine).count)
+            guard ["build.target-dir", "build.build-dir"].contains(fullKey), comment.contains(doctorMarker) else { continue }
+            removed.append((index, fullKey))
+        }
+        guard !removed.isEmpty else { return nil }
+        for index in removed.map(\.index).reversed() { lines.remove(at: index) }
+        dropEmptyBuildTable(&lines)
+        return (lines.joined(separator: "\n"), removed.map(\.key))
+    }
+
+    /// Removes a `[build]` header whose table has nothing but blank lines left, those blank lines
+    /// included: the blank line before it then separates the neighbouring tables.
+    private static func dropEmptyBuildTable(_ lines: inout [String]) {
+        guard let header = lines.firstIndex(where: { tableHeader(content($0)) == "build" }) else { return }
+        let next = lines[(header + 1)...].firstIndex { tableHeader(content($0)) != nil } ?? lines.endIndex
+        guard lines[(header + 1)..<next].allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return }
+        let endsWithNewline = lines.count > 1 && lines.last == ""
+        lines.removeSubrange(header..<next)
+        guard endsWithNewline, let last = lines.last else { return }
+        // A blank line that separated the tables now ends the file (a CRLF one is "\r").
+        if last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines[lines.count - 1] = "" } else { lines.append("") }
+    }
+
+    /// A line without its comment and surrounding whitespace, including the `\r` of CRLF line endings.
+    private static func content(_ line: String) -> String {
+        stripComment(line).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// `[build]` → "build"; array tables (`[[bin]]`) are returned too so their keys are not mistaken for top-level ones.

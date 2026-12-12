@@ -276,6 +276,11 @@ public final class HistoryStore: @unchecked Sendable {
         """
         ALTER TABLE scans ADD COLUMN project_bytes INTEGER;
         """,
+        // v6: the directory each cache entry measured. Entry ids of configured locations are positional
+        // (`cargo-target-shared`, `-2`), so growth of such a location is matched by path.
+        """
+        ALTER TABLE cache_sizes ADD COLUMN path TEXT;
+        """,
     ]
 
     func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -361,8 +366,8 @@ public final class HistoryStore: @unchecked Sendable {
                 try database.run("INSERT INTO cache_scans (time) VALUES (?)", [.double(report.scannedAt.timeIntervalSince1970)])
                 let id = database.lastInsertRowID
                 try database.run(
-                    "INSERT OR REPLACE INTO cache_sizes (scan_id, entry_id, bytes) VALUES (?, ?, ?)",
-                    report.entries.map { [.int(id), .text($0.id), .int($0.bytes)] }
+                    "INSERT OR REPLACE INTO cache_sizes (scan_id, entry_id, bytes, path) VALUES (?, ?, ?, ?)",
+                    report.entries.map { [.int(id), .text($0.id), .int($0.bytes), $0.paths.count == 1 ? .text($0.paths[0]) : .null] }
                 )
                 if let appData = report.entry(id: Self.appDataEntryID) {
                     try insertObjects(
@@ -541,6 +546,40 @@ public final class HistoryStore: @unchecked Sendable {
             .map { GrowthSource(origin: .cache, name: $0.key, kind: nil, bytesThen: then[$0.key] ?? 0, bytesNow: $0.value, since: baseline.date, until: latest.date) }
             .filter { $0.delta >= minimumBytes }
             .sorted { $0.delta != $1.delta ? $0.delta > $1.delta : $0.name < $1.name }
+    }
+
+    /// Growth of the cache entries that measured exactly one directory, matched by that path between the
+    /// cache scan closest to `since` (as in `cacheGrowth(since:)`) and the latest one; a path missing from
+    /// either scan has no growth. Growth back to a size measured within `refillLookback` before the
+    /// baseline is a refill after a clean, not new growth, and is left out. Keyed by path.
+    public func cacheGrowthByPath(since: Date, minimumBytes: Int64 = 1, refillLookback: TimeInterval = 7 * 86_400) throws -> [String: GrowthSource] {
+        let all = try cacheScans()
+        guard let latest = all.last else { return [:] }
+        let earlier = all.dropLast()
+        guard let baseline = earlier.last(where: { $0.date <= since }) ?? earlier.first else { return [:] }
+        func sizes(_ scanID: Int64) throws -> [String: (id: String, bytes: Int64)] {
+            let rows = try locked {
+                try database.query("SELECT path, entry_id, bytes FROM cache_sizes WHERE scan_id = ? AND path IS NOT NULL", [.int(scanID)]) {
+                    ($0.text(0), (id: $0.text(1), bytes: $0.int(2)))
+                }
+            }
+            return Dictionary(rows, uniquingKeysWith: { $1 })
+        }
+        let then = try sizes(baseline.id)
+        var result: [String: GrowthSource] = [:]
+        for (path, now) in try sizes(latest.id) {
+            guard let before = then[path], now.bytes - before.bytes >= minimumBytes else { continue }
+            let recentMax = try locked {
+                try database.query(
+                    "SELECT MAX(s.bytes) FROM cache_sizes s JOIN cache_scans c ON c.id = s.scan_id WHERE s.path = ? AND c.time >= ? AND c.time < ?",
+                    [.text(path), .double(baseline.date.timeIntervalSince1970 - refillLookback), .double(baseline.date.timeIntervalSince1970)]
+                ) { $0.optionalInt(0) }.first ?? nil
+            }
+            if let recentMax, recentMax >= now.bytes { continue }
+            result[path] = GrowthSource(origin: .cache, name: now.id, kind: nil, bytesThen: before.bytes, bytesNow: now.bytes,
+                                        since: baseline.date, until: latest.date)
+        }
+        return result
     }
 
     // MARK: Retention and maintenance

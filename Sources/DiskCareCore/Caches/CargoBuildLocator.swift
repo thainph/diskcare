@@ -12,6 +12,8 @@ public struct CargoBuildLocation: Sendable, Codable, Equatable {
     public let path: String
     /// 0 = `path` is itself a build dir; 2 = `{workspace-path-hash}` levels in between.
     public let buildDirDepth: Int
+    /// No configuration points here any more (`leftoverSharedTarget`): no build uses it.
+    public var isLeftover = false
 }
 
 /// Finds Cargo build directories the way Cargo resolves them. Read-only; never runs cargo.
@@ -46,8 +48,17 @@ public enum CargoBuildLocator {
                 found.append(location)
             }
         }
+        // Doctor versions before 0.2.0 set `build.target-dir` to this dir; with that line gone it is still
+        // on disk (often 100+ GB). Listed after the configured ones, so one still configured wins.
+        let leftover = ScanOptions.normalize(cargoHome + "/" + leftoverSharedTarget)
+        if let tag = try? String(contentsOfFile: leftover + "/CACHEDIR.TAG", encoding: .utf8), tag.hasPrefix(CargoBuildDirectory.cacheDirTagSignature) {
+            found.append(CargoBuildLocation(source: "left over: no Cargo config uses it", path: leftover, buildDirDepth: 0, isLeftover: true))
+        }
         return deduplicated(found)
     }
+
+    /// The shared target dir older diskcare doctors configured, relative to `CARGO_HOME`.
+    static let leftoverSharedTarget = "target-shared"
 
     /// `CARGO_HOME` from the environment, then shell rc files (GUI apps do not see them), else `~/.cargo`.
     public static func cargoHome(home: String, environment: [String: String]) -> String {

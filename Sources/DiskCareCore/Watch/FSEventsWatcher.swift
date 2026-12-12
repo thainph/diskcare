@@ -72,6 +72,50 @@ public final class FSEventsWatcher: @unchecked Sendable {
 
     public static var currentEventID: FSEventStreamEventId { FSEventsGetCurrentEventId() }
 
+    // MARK: DiskCare's own changes
+
+    /// How long after `ignoreOwnChanges` finishes its events are still dropped: they arrive after the
+    /// stream's latency, and a batch may wait a while longer.
+    static let ownChangesWindow: TimeInterval = 120
+
+    /// Subtrees DiskCare itself is changing metadata in (arming access times), with when that stops counting.
+    private static let ownChanges = OwnChanges()
+
+    private final class OwnChanges: @unchecked Sendable {
+        private var until: [String: Date] = [:]
+        private let lock = NSLock()
+
+        func set(_ paths: [String], until date: Date) {
+            lock.withLock { for path in paths { until[path] = date } }
+        }
+
+        func covers(_ path: String, now: Date) -> Bool {
+            lock.withLock {
+                until = until.filter { $0.value > now }
+                return until.keys.contains { path == $0 || path.hasPrefix($0 + "/") }
+            }
+        }
+    }
+
+    /// Runs `body`, which changes only metadata under `path` (no sizes): directory events from there are
+    /// dropped by every watcher in this process while it runs and for `ownChangesWindow` after, so that
+    /// DiskCare does not measure again what it merely touched. A real change in that window is still caught
+    /// by the next one or by the next scan.
+    public static func ignoreOwnChanges(under path: String, _ body: () -> Void) {
+        var spellings = [ScanOptions.normalize(path)]
+        if let real = realpath(path, nil) {
+            spellings.append(String(cString: real))
+            free(real)
+        }
+        ownChanges.set(spellings, until: .distantFuture)
+        defer { ownChanges.set(spellings, until: Date().addingTimeInterval(ownChangesWindow)) }
+        body()
+    }
+
+    static func isOwnChange(_ path: String, now: Date = Date()) -> Bool {
+        ownChanges.covers(path, now: now)
+    }
+
     /// The paths worth handing to FSEvents, in the caller's order of preference: inside a watched root and
     /// not nested in another candidate (it would add nothing); the first `maxExclusionPaths` of them.
     static func exclusions(from candidates: [String], under roots: [String]) -> [String] {
@@ -166,7 +210,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             let path = translate(event.path)
             if event.flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0 {
                 subtrees.insert(path)
-            } else {
+            } else if !Self.isOwnChange(event.path) && !Self.isOwnChange(path) {
                 directories.insert(path)
             }
         }

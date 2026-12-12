@@ -21,9 +21,12 @@ public struct CacheCleanTarget: Sendable, Codable, Identifiable {
     public let fallback: CacheFallback
     /// Lock held (flock) while an item is moved aside, so a concurrent build is never cut in half.
     public var lockFile: String? = nil
+    /// Item: remove only the Cargo units inside `paths` unused for this many days (`CargoStaleArtifacts`).
+    public var staleAfterDays: Int? = nil
 
     /// Human-readable plan for this target in the given mode.
     public func action(mode: CleanupMode, resolver: CommandResolver) -> String {
+        if let staleAfterDays { return (mode == .trash ? "trash" : "delete") + " artifacts unused \(staleAfterDays)d+" }
         if kind == .item { return mode == .trash ? "trash dir" : "delete dir" }
         if let command = CacheCleaner.nativeCommand(for: self, mode: mode), resolver.resolve(command) != nil {
             return "run: \(command.display)"
@@ -41,6 +44,9 @@ public struct CacheCleanOutcome: Sendable, Codable, Identifiable {
     public let action: String
     public let command: CommandResult?
     public let error: String?
+    /// What the cleanup measured it freed, when that differs from the plan (stale artifacts are measured
+    /// again right before they go).
+    public var freedBytes: Int64? = nil
 }
 
 public struct CacheCleanResult: Sendable, Codable {
@@ -92,18 +98,33 @@ public enum CacheCleaner {
                 targets.append(CacheCleanTarget(
                     id: item.id, kind: .item, title: "\(entry.title): \(item.name)", safety: entry.safety, paths: [item.path],
                     containers: entry.paths, bytes: item.estimatedFreedBytes, nativeCommand: nil, fallback: .deleteContents,
-                    lockFile: item.lockFile
+                    lockFile: item.lockFile, staleAfterDays: item.staleAfterDays
                 ))
             } else {
                 throw CacheCleanError.unknownID(id)
             }
         }
+        // A stale-artifacts target removes only some files of its profile: it encloses no other item, and
+        // goes when its profile is removed whole.
         let wholeEntries = Set(targets.filter { $0.kind == .entry }.map(\.id))
-        let itemPaths = targets.filter { $0.kind == .item }.compactMap(\.paths.first)
+        let itemPaths = targets.filter { $0.kind == .item && $0.staleAfterDays == nil }.compactMap(\.paths.first)
         return targets.filter { target in
             guard target.kind == .item, let path = target.paths.first else { return true }
             return !wholeEntries.contains(where: { target.id.hasPrefix($0 + "/") })
-                && !itemPaths.contains(where: { path.hasPrefix($0 + "/") })
+                && !itemPaths.contains(where: { path.hasPrefix($0 + "/") || (target.staleAfterDays != nil && path == $0) })
+        }.map { target in
+            // Folders of the profile removed whole by another target: their stale bytes are counted there.
+            guard target.staleAfterDays != nil, let path = target.paths.first, let item = report.item(id: target.id) else { return target }
+            let overlap = itemPaths.filter { ($0 as NSString).deletingLastPathComponent == path }
+                .reduce(Int64(0)) { $0 + (item.staleBytesByFolder[($1 as NSString).lastPathComponent] ?? 0) }
+            guard overlap > 0 else { return target }
+            var adjusted = CacheCleanTarget(
+                id: target.id, kind: target.kind, title: target.title, safety: target.safety, paths: target.paths,
+                containers: target.containers, bytes: max(0, target.bytes - overlap), nativeCommand: nil, fallback: target.fallback,
+                lockFile: target.lockFile
+            )
+            adjusted.staleAfterDays = target.staleAfterDays
+            return adjusted
         }
     }
 
@@ -133,7 +154,7 @@ public enum CacheCleaner {
             let outcome = clean(target, mode: mode, resolver: resolver, home: home)
             for path in outcome.target.paths {
                 log.append(DeletionRecord(
-                    path: path, bytes: outcome.target.paths.count == 1 ? outcome.target.bytes : 0, mode: outcome.action,
+                    path: path, bytes: outcome.target.paths.count == 1 ? outcome.freedBytes ?? outcome.target.bytes : 0, mode: outcome.action,
                     source: outcome.target.kind == .item ? "cache-item" : "cache-entry", result: outcome.error ?? "ok", phase: "result"
                 ))
             }
@@ -154,8 +175,8 @@ public enum CacheCleaner {
     }
 
     static func clean(_ target: CacheCleanTarget, mode: CleanupMode, resolver: CommandResolver, home: String) -> CacheCleanOutcome {
-        func outcome(_ action: String, _ command: CommandResult? = nil, error: String? = nil) -> CacheCleanOutcome {
-            CacheCleanOutcome(target: target, succeeded: error == nil, action: action, command: command, error: error)
+        func outcome(_ action: String, _ command: CommandResult? = nil, error: String? = nil, freedBytes: Int64? = nil) -> CacheCleanOutcome {
+            CacheCleanOutcome(target: target, succeeded: error == nil, action: action, command: command, error: error, freedBytes: freedBytes)
         }
         guard target.safety.isCleanable else {
             return outcome("skipped", error: CacheCleanError.userData(target.id).description)
@@ -173,6 +194,21 @@ public enum CacheCleaner {
                 return outcome("skipped", error: problem)
             }
             do {
+                if let days = target.staleAfterDays {
+                    // Units something runs or links are kept, not the whole profile. The lock is looked up again:
+                    // without one nothing would stop a build from using what is being removed.
+                    try Cleaner.verify(path, expected: verdict.identity)
+                    guard let lockFile = CargoStaleArtifacts.lockFile(of: path) else {
+                        return outcome("skipped", error: "no Cargo lock file in \(path.abbreviatingHome): cannot make sure no build runs")
+                    }
+                    let sweep = try CargoStaleArtifacts.sweep(
+                        profile: path, days: days, mode: mode, lockFile: lockFile,
+                        armedAt: CargoStaleArtifacts.ArmingRecords.load(home: home).profiles[path] ?? [:], inUse: InUseIndex.snapshot(home: home)
+                    )
+                    var action = "\(mode == .trash ? "trashed" : "deleted") \(sweep.units) unused units"
+                    if sweep.keptInUse > 0 { action += ", kept \(sweep.keptInUse) in use" }
+                    return outcome(action, freedBytes: sweep.freedBytes)
+                }
                 if let lockFile = target.lockFile {
                     // Re-checked now: the report may be hours old (or restored from disk).
                     if let reason = InUseIndex(runningExecutables: InUseIndex.runningExecutablePaths(), commandLinks: [], referencingFiles: [])

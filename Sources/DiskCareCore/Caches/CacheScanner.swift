@@ -17,6 +17,8 @@ public enum CacheScanner {
         public var terraformDirs: [String]?
         /// Project roots (for `.vscode/settings.json` references and protection of the roots).
         public var scanRoots: [String] = []
+        /// Cargo artifacts unused for this many days are offered per profile (`cargo sweep --time`).
+        public var cargoStaleDays = CargoStaleArtifacts.defaultDays
 
         public init(
             definitions: [CacheDefinition] = CacheCatalog.definitions(),
@@ -81,7 +83,7 @@ public enum CacheScanner {
                 nativeCommand: definition.nativeCommand, fallback: definition.fallback,
                 note: definition.note,
                 items: (items(for: definition, roots: roots, index: index, now: options.now, inUse: inUse, guardrail: guardrail,
-                              terraformVersions: terraformVersions)
+                              terraformVersions: terraformVersions, cargoStaleDays: options.cargoStaleDays, home: options.home)
                     + leftovers(for: definition, roots: roots, index: index)).sorted { $0.bytes > $1.bytes }
             )
         }
@@ -110,7 +112,8 @@ public enum CacheScanner {
 
     static func items(
         for definition: CacheDefinition, roots: [DirectoryNode], index: TreeIndex, now: Date,
-        inUse: InUseIndex = .empty, guardrail: DeletionGuard = DeletionGuard(roots: []), terraformVersions: Set<String>? = nil
+        inUse: InUseIndex = .empty, guardrail: DeletionGuard = DeletionGuard(roots: []), terraformVersions: Set<String>? = nil,
+        cargoStaleDays: Int = CargoStaleArtifacts.defaultDays, home: String = NSHomeDirectory()
     ) -> [CacheItem] {
         guard let rule = definition.itemRule else { return [] }
         let multipleRoots = roots.count > 1
@@ -123,7 +126,8 @@ public enum CacheScanner {
         case .largeChildren(let minimumBytes):
             return largeChildren(definition, minimumBytes: minimumBytes, roots: roots, index: index)
         case .cargoProfiles(let buildDirDepth):
-            return cargoItems(definition, buildDirDepth: buildDirDepth, roots: roots, index: index, inUse: inUse, guardrail: guardrail)
+            return cargoItems(definition, buildDirDepth: buildDirDepth, roots: roots, index: index, inUse: inUse, guardrail: guardrail,
+                              now: now, staleDays: cargoStaleDays, home: home)
         }
         for root in roots {
             for node in index.descendants(of: root, depth: depth) {
@@ -195,17 +199,26 @@ public enum CacheScanner {
         }
     }
 
-    /// Cargo build dirs: every profile's `incremental` dir is a pure cache (recommended); a whole
+    /// Cargo build dirs: every profile's `incremental` dir is a pure cache (recommended), and so are the
+    /// crates no project built or read for `staleDays` (`cargo sweep --time`): a shared dir keeps one copy
+    /// per worktree path and flag set, and never drops one. Telling them apart needs this scan to arm the
+    /// units (see `CargoStaleArtifacts`), so a profile is first watched for `staleDays`. A whole
     /// profile also drops `deps` and forces a full rebuild, so it is only ever picked by hand. A profile
     /// holding folders Cargo does not create (sidecars a build script copies in) is never emptied whole:
     /// its `deps`, `build`, `.fingerprint` and `examples` are offered instead, each checked to be Cargo's
     /// and each ticked only on its own, while the foreign folders and the binaries next to them stay.
     static func cargoItems(
         _ definition: CacheDefinition, buildDirDepth: Int, roots: [DirectoryNode], index: TreeIndex,
-        inUse: InUseIndex, guardrail: DeletionGuard
+        inUse: InUseIndex, guardrail: DeletionGuard, now: Date = Date(), staleDays: Int = CargoStaleArtifacts.defaultDays,
+        home: String = NSHomeDirectory()
     ) -> [CacheItem] {
         let multipleRoots = roots.count > 1
         var items: [CacheItem] = []
+        // Arming writes access times: never in a measurement run.
+        let mayArm = guardrail.refusal == nil
+        let arming = CargoStaleArtifacts.ArmingRecords.load(home: home)
+        var toArm: [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])] = [:]
+        defer { if mayArm { armProfiles(toArm, home: home) } }
         for root in roots {
             let buildDirs = buildDirDepth == 0 ? [root] : index.descendants(of: root, depth: buildDirDepth)
             for buildDir in buildDirs {
@@ -242,6 +255,12 @@ public enum CacheScanner {
                         }
                     }
 
+                    parts.append(staleItem(
+                        definition, profilePath: profilePath, relative: relative,
+                        blocker: dirProblem ?? CargoStaleArtifacts.folderProblem(profilePath),
+                        inUse: inUse, now: now, days: staleDays, records: arming.profiles[profilePath] ?? [:], toArm: &toArm
+                    ))
+
                     if let incremental = index.node(at: profilePath + "/incremental") {
                         let problem = dirProblem ?? CargoBuildDirectory.subfolderProblem(incremental.path)
                         parts.append(CacheItem(
@@ -253,12 +272,22 @@ public enum CacheScanner {
                         ))
                     }
 
-                    var notes = ["all of \(profile)'s output: full rebuild"]
+                    // No config DiskCare reads points to a leftover dir, but Cargo may still be sent there from
+                    // places it cannot see (IDE settings, launchctl setenv, direnv, mise, a project outside the
+                    // scan roots): only a profile no build wrote to for `leftoverIdleDays` is recommended.
+                    let lastWrite = date(profileNode.total.latestModification)
+                    let idleDays = lastWrite.map { Int(now.timeIntervalSince($0) / 86_400) }
+                    let leftoverIsIdle = definition.isLeftoverBuildDir && (idleDays ?? 0) >= leftoverIdleDays
+                    var notes = [!definition.isLeftoverBuildDir ? "all of \(profile)'s output: full rebuild"
+                        : leftoverIsIdle ? "all of \(profile)'s output: no config uses this dir and nothing was built into it for \(idleDays ?? 0)d"
+                        : "all of \(profile)'s output: no config DiskCare reads uses this dir, but something built into it "
+                            + (idleDays.map { "\($0)d ago" } ?? "recently") + " (IDE, direnv, launchctl?): not recommended"]
                     if let warning = hazard.warning { notes.append(warning) }
-                    notes += inUse.referenceReasons(under: profilePath)
+                    let references = inUse.referenceReasons(under: profilePath)
+                    notes += references
                     var blocker = hazard.blocker
                     if let base = blocker {
-                        let offered = parts.filter(\.isCleanable).map { ($0.path as NSString).lastPathComponent + "/" }
+                        let offered = parts.filter { $0.isCleanable && $0.staleAfterDays == nil }.map { ($0.path as NSString).lastPathComponent + "/" }
                         blocker = base + (offered.isEmpty
                             ? ": run `cargo clean` in the project instead"
                             : ": clean \(offered.joined(separator: ", ")) below, or run `cargo clean` in the project")
@@ -266,7 +295,11 @@ public enum CacheScanner {
                     items.append(CacheItem(
                         id: definition.id + "/" + relative, entryID: definition.id, name: relative, path: profilePath,
                         bytes: profileNode.total.bytes, hardlinkedBytes: profileNode.total.hardlinkedBytes,
-                        lastUsedAt: date(profileNode.total.latestModification), isRecommended: false, reason: notes.joined(separator: "; "),
+                        // An idle leftover profile goes whole (still blocked by running binaries, locks and foreign
+                        // folders; never preselected while something links into it).
+                        lastUsedAt: lastWrite, isRecommended: leftoverIsIdle,
+                        isPreselectable: leftoverIsIdle && references.isEmpty && hazard.warning == nil,
+                        reason: notes.joined(separator: "; "),
                         blockedReason: dirProblem ?? blocker ?? inUse.runningReason(under: profilePath), lockFile: lock,
                         foreignEntries: hazard.foreign
                     ))
@@ -275,6 +308,52 @@ public enum CacheScanner {
             }
         }
         return items
+    }
+
+    /// A profile's unused units (`<profile>/stale`). Queues the units for arming (`toArm`), so the next scans
+    /// see which ones Cargo still reads; until the profile has been watched for `days` nothing is suggested.
+    /// Needs the profile's own `.cargo-lock`: the one Cargo holds while building into it.
+    static func staleItem(
+        _ definition: CacheDefinition, profilePath: String, relative: String, blocker: String?, inUse: InUseIndex, now: Date, days: Int,
+        records: [String: Int64], toArm: inout [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])]
+    ) -> CacheItem {
+        let lock = CargoStaleArtifacts.lockFile(of: profilePath)
+        let blocker = blocker ?? (lock == nil ? "no .cargo-lock in the profile: cannot make sure no build runs while cleaning" : nil)
+        let units = CargoStaleArtifacts.survey(profile: profilePath)
+        let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
+        let plan = CargoStaleArtifacts.plan(units, armedAt: records, cutoff: cutoff, inUse: CargoStaleArtifacts.usage(inUse, profile: profilePath))
+        if blocker == nil {
+            toArm[profilePath] = (units, CargoStaleArtifacts.armingRecords(units, records: records, now: now))
+        }
+
+        var notes: [String]
+        if let first = records.values.min(), first <= Int64(cutoff.timeIntervalSince1970) {
+            notes = ["\(plan.units.count) crate builds unused for \(days)+ days: rebuilt only if a project needs them again"]
+        } else {
+            let since = records.values.min().map { Date(timeIntervalSince1970: TimeInterval($0)) } ?? now
+            let ready = since.addingTimeInterval(TimeInterval(days) * 86_400).formatted(date: .abbreviated, time: .omitted)
+            notes = ["watching which crate builds are still used: unused ones are offered from \(ready)"]
+        }
+        if plan.keptInUse > 0 { notes.append("\(plan.keptInUse) more kept: in use") }
+        return CacheItem(
+            id: definition.id + "/" + relative + "/stale", entryID: definition.id, name: relative + "/stale",
+            path: profilePath, bytes: plan.freedBytes, hardlinkedBytes: 0, lastUsedAt: plan.lastModifiedAt,
+            isRecommended: plan.freedBytes > 0, isPreselectable: true, reason: notes.joined(separator: "; "),
+            blockedReason: blocker, lockFile: lock, staleAfterDays: days, staleBytesByFolder: plan.freedBytesByFolder
+        )
+    }
+
+    /// Writes the new arming times first (merged with what other processes recorded), then arms the files
+    /// with the times now on disk; if the records cannot be written nothing is armed. FSEvents is told to
+    /// ignore the profiles meanwhile: only access times change there.
+    static func armProfiles(_ profiles: [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])], home: String) {
+        guard !profiles.isEmpty, let merged = CargoStaleArtifacts.ArmingRecords.merge(profiles.mapValues(\.records), home: home) else { return }
+        for (profile, entry) in profiles {
+            guard let records = merged[profile] else { continue }
+            FSEventsWatcher.ignoreOwnChanges(under: profile) {
+                CargoStaleArtifacts.arm(entry.units, records: records)
+            }
+        }
     }
 
     struct ItemCandidate {
@@ -291,6 +370,10 @@ public enum CacheScanner {
         let reason: String
         let recommended: Bool
     }
+
+    /// A leftover Cargo build dir's profile written to within this many days may still be used by a build
+    /// DiskCare cannot see (a binary in `release/` run through PATH, an IDE's own target dir): not recommended.
+    static let leftoverIdleDays = 14
 
     /// An old version touched this recently is probably still used by a pinned project.
     static let recentUseDays = 30

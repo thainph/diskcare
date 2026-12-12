@@ -2,6 +2,37 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `debug/deps`, left by a
+`target-dir` an old `doctor --fix` had added).
+
+### Added
+- **Unused Cargo artifacts** per profile of a shared build dir (`cargo-target-shared/<profile>/stale`, also
+  `<triple>/<profile>` and build-dir hash levels): like `cargo sweep --time 7`, crate units (`.fingerprint`,
+  `deps`, `build`, `examples` grouped by crate hash) not read or rebuilt for 7 days are removed whole,
+  fingerprint first, under Cargo's lock (refused without one). APFS stops updating access times after the
+  first read, so each scan "arms" units (access time set just below the modification time, contents and
+  mtime untouched) and only a unit armed 7+ days ago and not read since counts as unused: nothing is
+  offered during a profile's first 7 days. Recommended and preselected like `incremental`; whole-profile
+  parts stay manual. Arm times are saved (merged under a file lock) before any access time is touched and
+  also encoded in the access time, so any mismatch counts as used; only the profile's own `.cargo-lock` counts.
+- `~/.cargo/target-shared` left behind with no config pointing to it is still listed under Caches, marked
+  unused; a profile is recommended only when nothing was written to it for 14 days (something outside the
+  configs DiskCare reads, e.g. an IDE or direnv, may still build into it).
+- Doctor warns when a shared Cargo build dir grew more than 20 GB within about a day, matched by path in
+  the history (schema v6), besides the 15 GB size warning; a refill after a recent clean is not flagged.
+
+### Changed
+- `diskcare doctor --fix cargo-build-cache` removes a `build.target-dir` / `build-dir` line marked
+  `(added by diskcare doctor)` (backup and diff first), together with sccache as `rustc-wrapper` when it is
+  installed. A target dir you set yourself and `CARGO_TARGET_DIR` are never edited.
+- Cargo config edits handle CRLF files (no second `[build]` table when adding `rustc-wrapper`).
+
+### Fixed
+- Two clean targets sharing one `.cargo-lock` (e.g. `incremental` and `stale`) no longer refuse each other
+  when cleaned together.
+
 ## [0.3.1] - 2026-12-07
 
 Cargo targets shared with other build tools can be cleaned, the space breakdown adds up, and a tidier interface.

@@ -21,9 +21,12 @@ public enum CleanupError: Error, CustomStringConvertible {
     case changed(String)
     /// The owning tool holds its lock (a build is running).
     case locked(String)
+    /// Re-checked right before cleaning, the location no longer looks like the tool's own.
+    case refused(String)
 
     public var description: String {
         switch self {
+        case .refused(let reason): reason
         case .changed(let path): "\(path.abbreviatingHome) changed since it was checked"
         case .locked(let lockFile): "in use: \(lockFile.abbreviatingHome) is locked (build running?)"
         case .partiallyRemoved(let staging, let underlying):
@@ -173,26 +176,55 @@ public enum Cleaner {
     /// Like `removeTree`, but first takes the tool's lock without waiting (a running build holds it)
     /// and keeps it until the directory has been renamed away; the slow delete happens after.
     static func removeTree(_ path: String, mode: CleanupMode, expected: DeletionGuard.FileID?, holdingLock lockFile: String) throws {
+        let staging = try withLock(lockFile) { () -> String? in
+            if mode == .trash {
+                try trash(path, expected: expected)
+                return nil
+            }
+            return try moveAside(path, expected: expected)
+        }
+        if let staging { try removeStaged(staging, original: path) }
+    }
+
+    /// Runs `body` holding the tool's lock (flock), taken without waiting: a running build holds it. Targets
+    /// of one cleanup run in parallel and several may share a lock file (a profile's `incremental/` and its
+    /// stale artifacts), so inside this process they take turns instead of refusing each other. A missing lock
+    /// file means nothing builds there, unless `mustExist`: then it is refused.
+    static func withLock<T>(_ lockFile: String, mustExist: Bool = false, _ body: () throws -> T) throws -> T {
+        let turn = lockTurns.lock(for: lockFile)
+        turn.lock()
+        defer { turn.unlock() }
         let descriptor = open(lockFile, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         if descriptor >= 0 {
             guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
                 close(descriptor)
                 throw CleanupError.locked(lockFile)
             }
+        } else if errno == ENOENT, mustExist {
+            throw CleanupError.refused("no lock file at \(lockFile.abbreviatingHome): cannot make sure no build runs")
         } else if errno != ENOENT {
             // A lock that exists but cannot be opened (symlink, permissions) is not proof that no build runs.
             throw CleanupError.locked(lockFile)
         }
-        let staging: String
-        do {
-            defer { if descriptor >= 0 { close(descriptor) } }
-            if mode == .trash {
-                try trash(path, expected: expected)
-                return
+        defer { if descriptor >= 0 { close(descriptor) } }
+        return try body()
+    }
+
+    private static let lockTurns = LockTurns()
+
+    /// One in-process lock per lock file path.
+    private final class LockTurns: @unchecked Sendable {
+        private var locks: [String: NSLock] = [:]
+        private let guardLock = NSLock()
+
+        func lock(for path: String) -> NSLock {
+            guardLock.withLock {
+                if let lock = locks[path] { return lock }
+                let lock = NSLock()
+                locks[path] = lock
+                return lock
             }
-            staging = try moveAside(path, expected: expected)
         }
-        try removeStaged(staging, original: path)
     }
 
     /// Removes a directory that is already out of the way (renamed, or a leftover staging dir).

@@ -99,6 +99,8 @@ public struct CacheDefinition: Sendable, Codable, Identifiable {
     /// Child names (globs) never read at all: privacy-protected folders that would trigger a
     /// permission prompt, or that only Full Disk Access may open.
     public var excludedChildren: [String] = []
+    /// A Cargo build dir no build uses any more: whole profiles are recommended, not only `incremental`.
+    public var isLeftoverBuildDir = false
 
     public init(
         id: String, title: String, category: CacheCategory, safety: CacheSafety, paths: [String],

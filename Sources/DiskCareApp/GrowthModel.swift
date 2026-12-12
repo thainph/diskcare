@@ -35,7 +35,8 @@ final class GrowthModel {
         }
     }
 
-    @ObservationIgnored private let store: HistoryStore?
+    /// Shared with the doctor, which reads recent cache growth from it.
+    @ObservationIgnored let store: HistoryStore?
     @ObservationIgnored private var watcher: GrowthWatcher?
     /// New linked worktrees of every scanned repository (their `.git` directories, wherever they are).
     @ObservationIgnored private var worktreeWatcher: WorktreeWatcher? {
