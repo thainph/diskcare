@@ -84,7 +84,7 @@ enum CargoConfig {
         let (parent, leaf) = (parts[0], parts[1])
         var table = ""
         for rawLine in text.components(separatedBy: "\n") {
-            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            let line = content(rawLine)
             if let header = tableHeader(line) {
                 table = header
                 continue
@@ -106,16 +106,20 @@ enum CargoConfig {
     static func merged(_ text: String?, key: String, value: String, comment: String) -> String? {
         let original = text ?? ""
         guard self.value(of: "build." + key, in: original) == nil else { return nil }
+        // A file with Windows line endings keeps them.
+        // ("\r\n" is one Character in Swift: compare whole strings, never drop single characters.)
+        let crlf = original.contains("\r\n")
+        let newline = crlf ? "\r\n" : "\n"
         let entry = "\(key) = \"\(value)\"  # \(comment)"
         var lines = original.components(separatedBy: "\n")
-        if let header = lines.firstIndex(where: { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) == "build" }) {
-            lines.insert(entry, at: header + 1)
+        if let header = lines.firstIndex(where: { tableHeader(content($0)) == "build" }) {
+            lines.insert(entry + (crlf ? "\r" : ""), at: header + 1)
             return lines.joined(separator: "\n")
         }
         var result = original
-        if !result.isEmpty && !result.hasSuffix("\n") { result += "\n" }
-        if !result.isEmpty && !result.hasSuffix("\n\n") { result += "\n" }
-        return result + "[build]\n" + entry + "\n"
+        if !result.isEmpty && !result.hasSuffix(newline) { result += newline }
+        if !result.isEmpty && !result.hasSuffix(newline + newline) { result += newline }
+        return result + "[build]" + newline + entry + newline
     }
 
     /// Marks lines diskcare doctor wrote; only such lines are ever removed again.
@@ -130,7 +134,7 @@ enum CargoConfig {
         var table = ""
         var removed: [(index: Int, key: String)] = []
         for (index, rawLine) in lines.enumerated() {
-            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            let line = content(rawLine)
             if let header = tableHeader(line) {
                 table = header
                 continue
@@ -151,12 +155,19 @@ enum CargoConfig {
     /// Removes a `[build]` header whose table has nothing but blank lines left, those blank lines
     /// included: the blank line before it then separates the neighbouring tables.
     private static func dropEmptyBuildTable(_ lines: inout [String]) {
-        guard let header = lines.firstIndex(where: { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) == "build" }) else { return }
-        let next = lines[(header + 1)...].firstIndex { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) != nil } ?? lines.endIndex
-        guard lines[(header + 1)..<next].allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return }
+        guard let header = lines.firstIndex(where: { tableHeader(content($0)) == "build" }) else { return }
+        let next = lines[(header + 1)...].firstIndex { tableHeader(content($0)) != nil } ?? lines.endIndex
+        guard lines[(header + 1)..<next].allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return }
         let endsWithNewline = lines.count > 1 && lines.last == ""
         lines.removeSubrange(header..<next)
-        if endsWithNewline, let last = lines.last, !last.isEmpty { lines.append("") }
+        guard endsWithNewline, let last = lines.last else { return }
+        // A blank line that separated the tables now ends the file (a CRLF one is "\r").
+        if last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines[lines.count - 1] = "" } else { lines.append("") }
+    }
+
+    /// A line without its comment and surrounding whitespace, including the `\r` of CRLF line endings.
+    private static func content(_ line: String) -> String {
+        stripComment(line).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// `[build]` → "build"; array tables (`[[bin]]`) are returned too so their keys are not mistaken for top-level ones.

@@ -273,9 +273,11 @@ public enum CacheScanner {
                         ))
                     }
 
-                    var notes = ["all of \(profile)'s output: full rebuild"]
+                    var notes = [definition.isLeftoverBuildDir ? "all of \(profile)'s output: no build uses this dir any more"
+                                                               : "all of \(profile)'s output: full rebuild"]
                     if let warning = hazard.warning { notes.append(warning) }
-                    notes += inUse.referenceReasons(under: profilePath)
+                    let references = inUse.referenceReasons(under: profilePath)
+                    notes += references
                     var blocker = hazard.blocker
                     if let base = blocker {
                         let offered = parts.filter { $0.isCleanable && $0.staleAfterDays == nil }.map { ($0.path as NSString).lastPathComponent + "/" }
@@ -286,7 +288,11 @@ public enum CacheScanner {
                     items.append(CacheItem(
                         id: definition.id + "/" + relative, entryID: definition.id, name: relative, path: profilePath,
                         bytes: profileNode.total.bytes, hardlinkedBytes: profileNode.total.hardlinkedBytes,
-                        lastUsedAt: date(profileNode.total.latestModification), isRecommended: false, reason: notes.joined(separator: "; "),
+                        // A leftover dir is not rebuilt into: the whole profile goes (still blocked by running
+                        // binaries, locks and foreign folders; never preselected while something links into it).
+                        lastUsedAt: date(profileNode.total.latestModification), isRecommended: definition.isLeftoverBuildDir,
+                        isPreselectable: definition.isLeftoverBuildDir && references.isEmpty && hazard.warning == nil,
+                        reason: notes.joined(separator: "; "),
                         blockedReason: dirProblem ?? blocker ?? inUse.runningReason(under: profilePath), lockFile: lock,
                         foreignEntries: hazard.foreign
                     ))

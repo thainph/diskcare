@@ -204,8 +204,10 @@ public struct CargoBuildCacheCheck: DoctorCheck {
     public func evaluate(_ context: DoctorContext) -> CheckResult {
         let path = configPath(context)
         let wrapper = rustcWrapper(context)
-        let shared = CargoBuildLocator.locate(home: context.home, environment: context.environment, scanRoots: context.report?.roots ?? [])
+        let located = CargoBuildLocator.locate(home: context.home, environment: context.environment, scanRoots: context.report?.roots ?? [])
             .filter { context.fileExists($0.path) }
+        // A leftover dir no config uses is a cache matter only (measured and cleaned under Caches).
+        let shared = located.filter { !$0.isLeftover }
         let usage = Savings.duplicates(of: .cargoTarget, in: context.report, keepCopies: 1)
 
         var details: [String] = []
@@ -220,16 +222,17 @@ public struct CargoBuildCacheCheck: DoctorCheck {
                 ? FileSystemScanner.scan(ScanOptions(roots: [location.path], priority: .background)).stats.bytes : nil)
             details.append("shared build dir \(location.path.abbreviatingHome) (\(location.source))" + (bytes.map { ": \(ByteFormat.string($0))" } ?? ""))
             if let bytes, bytes > (largest?.bytes ?? -1) { largest = (location, bytes) }
-            // History keeps entry ids, not paths: a dir now smaller than before the growth was cleaned
-            // since, or is not the one measured then (the setting changed).
-            if !context.cacheGrowth.isEmpty, let entryID = cacheEntryID(for: location, context),
-               let growth = context.cacheGrowth.first(where: { $0.origin == .cache && $0.name == entryID }),
-               bytes.map({ $0 >= growth.bytesThen }) ?? true {
+            // A dir now smaller than before the growth was cleaned since.
+            if let growth = context.cacheGrowth[location.path], bytes.map({ $0 >= growth.bytesThen }) ?? true {
                 details.append("\(location.path.abbreviatingHome) grew \(ByteFormat.string(growth.delta)) in \(Self.duration(growth))")
                 if growth.delta > (fastest?.growth.delta ?? 0) { fastest = (location, growth) }
             }
         }
         // Also without the dir on disk: the next build would create it again.
+        for leftover in located where leftover.isLeftover {
+            details.append("\(leftover.path.abbreviatingHome) is left over (no Cargo config uses it): clean its profiles under Caches "
+                + "(`diskcare caches clean '\(cacheEntryID(for: leftover, context) ?? "cargo-target-shared")/debug' --apply`) or delete it")
+        }
         let reverted = revertedConfig(context)
         if let reverted {
             details.append("\(path.abbreviatingHome): \(reverted.removedKeys.joined(separator: ", ")) was added by an older diskcare doctor")
@@ -313,14 +316,30 @@ public struct CargoBuildCacheCheck: DoctorCheck {
             text = merged
         }
         if let reverted = CargoConfig.removingDoctorBuildDirs(text) {
-            let dirs = reverted.removedKeys.compactMap { CargoConfig.value(of: $0, in: text) }
+            let dirs = reverted.removedKeys.compactMap { key in CargoConfig.value(of: key, in: text).flatMap { resolvedBuildDir(key: key, value: $0, context) } }
             text = reverted.text
-            followUp.append("Delete the old shared build dir once no cargo build runs: "
-                + dirs.map { "`rm -rf '\($0)'`" }.joined(separator: ", ") + " (or clean it under Caches).")
+            // Only the well-known dir stays measured under Caches once no config points to it.
+            let leftover = ScanOptions.normalize(cargoHome(context) + "/" + CargoBuildLocator.leftoverSharedTarget)
+            followUp += dirs.map { dir in
+                "Delete the old shared build dir once no cargo build runs: `rm -rf '\(dir)'`"
+                    + (dir == leftover ? " (or clean its profiles under Caches)." : ".")
+            }
         }
         guard text != (original ?? "") else { return nil }
         followUp.append("Per-project target dirs of idle projects can go: `diskcare clean --kind cargo-target --idle-days 14` (review the plan first).")
         return ConfigChange(path: path, originalContents: original, newContents: text, followUp: followUp)
+    }
+
+    /// The absolute dir a `$CARGO_HOME` config value points to, as Cargo resolves it: relative to the
+    /// directory containing `CARGO_HOME` (`~` is not expanded, so `~/x` is relative too). nil for a
+    /// `build-dir` template that names no single dir.
+    func resolvedBuildDir(key: String, value: String, _ context: DoctorContext) -> String? {
+        let home = cargoHome(context)
+        let base = (home as NSString).deletingLastPathComponent
+        if key == "build.build-dir" {
+            return CargoBuildLocator.buildDir(value.hasPrefix("~") ? "./" + value : value, source: "", base: base, cargoHome: home)?.path
+        }
+        return CargoBuildLocator.resolve(value.hasPrefix("~") ? "./" + value : value, base: base)
     }
 
     /// "19 h", "2 d": the span a growth measurement covers.

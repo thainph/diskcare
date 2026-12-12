@@ -115,14 +115,19 @@ public enum CacheCatalog {
                 while !used.insert("\(id)-\(suffix)").inserted { suffix += 1 }
                 id += "-\(suffix)"
             }
-            return CacheDefinition(
-                id: id, title: (location.buildDirDepth == 0 ? "Cargo shared target dir" : "Cargo build dirs") + " (\(location.path.abbreviatingHome))",
+            var definition = CacheDefinition(
+                id: id, title: (location.buildDirDepth == 0 ? "Cargo shared target dir" : "Cargo build dirs")
+                    + (location.isLeftover ? ", unused" : "") + " (\(location.path.abbreviatingHome))",
                 category: .build, safety: problem == nil ? .regenerable : .userData,
                 paths: [location.path], fallback: .none,
                 itemRule: problem == nil ? .cargoProfiles(buildDirDepth: location.buildDirDepth) : nil,
                 note: problem.map { "report only: \($0) (from \(location.source))" }
-                    ?? "from \(location.source); shared by every project, so it never goes stale: clean incremental/ and unused artifacts regularly"
+                    ?? (location.isLeftover
+                        ? "\(location.source) (an older diskcare doctor set it up): no build uses it, its profiles can go"
+                        : "from \(location.source); shared by every project, so it never goes stale: clean incremental/ and unused artifacts regularly")
             )
+            definition.isLeftoverBuildDir = location.isLeftover
+            return definition
         }
     }
 
