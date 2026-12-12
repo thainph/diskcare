@@ -7,6 +7,13 @@ import Foundation
 /// fingerprint first, so Cargo never trusts a record whose output is gone: it rebuilds the unit when a
 /// project needs it again. Anything without such a hash (the binaries at the top of the profile, a
 /// `cdylib` copy in `deps/`) stays, and so does `incremental/`, which has an item of its own.
+///
+/// "Read" needs care: APFS sets a file's access time on read only while it is older than the
+/// modification time, so a fingerprint Cargo wrote once and reads on every no-op build keeps the time of
+/// its first read. Each scan therefore *arms* the unit's files (access time set just below the
+/// modification time, which stays) and records when; a later read by Cargo, rustc, the dynamic loader or
+/// an `exec` moves the access time past the modification time again. A unit is unused only when it was
+/// armed at least N days ago, none of its files was read since, and none was rewritten since.
 enum CargoStaleArtifacts {
     static let defaultDays = 7
 
@@ -21,26 +28,42 @@ enum CargoStaleArtifacts {
         var relative: String { folder + "/" + name }
     }
 
+    /// One regular file of a unit; times in nanoseconds since 1970.
+    struct File {
+        let path: String
+        let folder: String
+        let id: DeletionGuard.FileID
+        let links: Int
+        let bytes: Int64
+        let accessed: Int64
+        let modified: Int64
+
+        /// Read since it was last armed (or never armed).
+        var wasRead: Bool { accessed >= modified }
+    }
+
     struct Unit {
         let hash: String
         var members: [Member] = []
-        /// Latest access or modification of any file in the unit (seconds since 1970).
-        var lastUsed: Int64 = 0
-        /// Allocated bytes of files with a single link.
-        var bytes: Int64 = 0
-        /// Files with more links: freed only when every link goes.
-        var linkedFiles: [(id: DeletionGuard.FileID, links: Int, bytes: Int64)] = []
+        var files: [File] = []
+        /// Latest modification of any file or directory of the unit, in nanoseconds.
+        var latestModification: Int64 = 0
+
+        var wasRead: Bool { files.contains(where: \.wasRead) }
     }
 
     struct Plan {
         /// Units unused for the period, sorted by hash.
         let units: [Unit]
-        /// What removing them frees (a hard link kept elsewhere is not counted).
-        let freedBytes: Int64
+        /// What removing them frees (a hard link kept elsewhere is not counted), per profile folder.
+        let freedBytesByFolder: [String: Int64]
         /// Unused units kept because something runs or links a file of theirs.
         let keptInUse: Int
 
-        var lastUsedAt: Date? { units.map(\.lastUsed).max().flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0)) : nil } }
+        var freedBytes: Int64 { freedBytesByFolder.values.reduce(0, +) }
+        var lastModifiedAt: Date? {
+            units.map(\.latestModification).max().flatMap { $0 > 0 ? Date(timeIntervalSince1970: TimeInterval($0 / 1_000_000_000)) : nil }
+        }
     }
 
     /// The hash Cargo appends to a unit's name: 16 lowercase hex digits after the last dash of the name
@@ -53,10 +76,10 @@ enum CargoStaleArtifacts {
         return String(hash)
     }
 
-    /// The units of `profile` not used since `cutoff`. `inUse(relative)` tells whether something runs or
-    /// links `<folder>/<name>` (or a file inside it): such a unit is kept. Only stats files, so last-access
-    /// times stay as they are.
-    static func plan(profile: String, cutoff: Date, inUse: (String) -> Bool = { _ in false }) -> Plan {
+    // MARK: Survey
+
+    /// Every unit of `profile`, by hash. Only stats files, so access times stay as they are.
+    static func survey(profile: String) -> [String: Unit] {
         var units: [String: Unit] = [:]
         for folder in folders where CachePaths.isRealDirectory(profile + "/" + folder) {
             let names = ((try? FileManager.default.contentsOfDirectory(atPath: profile + "/" + folder)) ?? []).sorted()
@@ -64,51 +87,130 @@ enum CargoStaleArtifacts {
                 guard let hash = unitHash(name) else { continue }
                 var unit = units[hash] ?? Unit(hash: hash)
                 unit.members.append(Member(folder: folder, name: name))
-                measure(profile + "/" + folder + "/" + name, into: &unit)
                 units[hash] = unit
             }
         }
-        let limit = Int64(cutoff.timeIntervalSince1970)
-        let unused = units.values.filter { $0.lastUsed < limit }
-        let stale = unused.filter { !$0.members.contains { inUse($0.relative) } }.sorted { $0.hash < $1.hash }
+        for hash in units.keys { units[hash] = remeasured(units[hash]!, profile: profile) }
+        return units
+    }
 
-        var freed: Int64 = 0
-        var links: [DeletionGuard.FileID: (seen: Int, links: Int, bytes: Int64)] = [:]
-        for unit in stale {
-            freed += unit.bytes
-            for file in unit.linkedFiles {
-                let known = links[file.id] ?? (0, file.links, file.bytes)
-                links[file.id] = (known.seen + 1, known.links, known.bytes)
-            }
+    /// The unit with its files measured again (members that are gone are dropped).
+    static func remeasured(_ unit: Unit, profile: String) -> Unit {
+        var fresh = Unit(hash: unit.hash)
+        for member in unit.members {
+            var info = stat()
+            guard lstat(profile + "/" + member.relative, &info) == 0 else { continue }
+            fresh.members.append(member)
+            measure(profile + "/" + member.relative, folder: member.folder, into: &fresh)
         }
-        freed += links.values.filter { $0.seen >= $0.links }.reduce(0) { $0 + $1.bytes }
-        return Plan(units: stale, freedBytes: freed, keptInUse: unused.count - stale.count)
+        return fresh
     }
 
     /// Adds a file or tree to the unit. Directory access times are ignored: listing a directory (this
     /// scan, Spotlight) sets them; their modification time counts (Cargo adds and removes entries).
-    private static func measure(_ path: String, into unit: inout Unit) {
+    private static func measure(_ path: String, folder: String, into unit: inout Unit) {
         var info = stat()
         guard lstat(path, &info) == 0 else { return }
-        let modified = Int64(info.st_mtimespec.tv_sec)
+        let modified = nanoseconds(info.st_mtimespec)
+        unit.latestModification = max(unit.latestModification, modified)
         switch info.st_mode & S_IFMT {
         case S_IFDIR:
-            unit.lastUsed = max(unit.lastUsed, modified)
             for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
-                measure(path + "/" + name, into: &unit)
+                measure(path + "/" + name, folder: folder, into: &unit)
             }
         case S_IFREG:
-            unit.lastUsed = max(unit.lastUsed, modified, Int64(info.st_atimespec.tv_sec))
-            let bytes = Int64(info.st_blocks) * 512
-            if info.st_nlink > 1 {
-                unit.linkedFiles.append((DeletionGuard.FileID(info), Int(info.st_nlink), bytes))
-            } else {
-                unit.bytes += bytes
-            }
+            unit.files.append(File(
+                path: path, folder: folder, id: DeletionGuard.FileID(info), links: Int(info.st_nlink),
+                bytes: Int64(info.st_blocks) * 512, accessed: nanoseconds(info.st_atimespec), modified: modified
+            ))
         default:
-            unit.lastUsed = max(unit.lastUsed, modified)
+            break
         }
     }
+
+    private static func nanoseconds(_ time: timespec) -> Int64 {
+        Int64(time.tv_sec) * 1_000_000_000 + Int64(time.tv_nsec)
+    }
+
+    // MARK: Plan
+
+    /// Whether the unit, armed at `armedAt` (seconds since 1970), went unused since and that was before `cutoff`.
+    static func isUnused(_ unit: Unit, armedAt: Int64?, cutoff: Date) -> Bool {
+        guard let armedAt, armedAt <= Int64(cutoff.timeIntervalSince1970) else { return false }
+        return !unit.wasRead && unit.latestModification < armedAt * 1_000_000_000
+    }
+
+    /// The units unused since `cutoff`. `inUse(relative)` tells whether something runs or links
+    /// `<folder>/<name>` (or a file inside it): such a unit is kept.
+    static func plan(_ units: [String: Unit], armedAt: [String: Int64], cutoff: Date, inUse: (String) -> Bool = { _ in false }) -> Plan {
+        let unused = units.values.filter { isUnused($0, armedAt: armedAt[$0.hash], cutoff: cutoff) }
+        let stale = unused.filter { !$0.members.contains { inUse($0.relative) } }.sorted { $0.hash < $1.hash }
+
+        var freed: [String: Int64] = [:]
+        var links: [DeletionGuard.FileID: (seen: Int, file: File)] = [:]
+        for file in stale.flatMap(\.files) {
+            if file.links > 1 {
+                links[file.id] = ((links[file.id]?.seen ?? 0) + 1, file)
+            } else {
+                freed[file.folder, default: 0] += file.bytes
+            }
+        }
+        for (seen, file) in links.values where seen >= file.links {
+            freed[file.folder, default: 0] += file.bytes
+        }
+        return Plan(units: stale, freedBytesByFolder: freed, keptInUse: unused.count - stale.count)
+    }
+
+    // MARK: Arming
+
+    /// When each unit of each profile was last armed: `[profile: [hash: seconds since 1970]]`. Kept in
+    /// DiskCare's support directory; losing it only delays suggestions (units count as armed now).
+    struct ArmingRecords: Codable {
+        var profiles: [String: [String: Int64]] = [:]
+
+        static func path(home: String) -> String {
+            (SupportDirectory.isOverridden ? SupportDirectory.path : home + "/Library/Application Support/DiskCare") + "/cargo-arming.json"
+        }
+
+        static func load(home: String) -> ArmingRecords {
+            guard let data = FileManager.default.contents(atPath: path(home: home)),
+                  let records = try? JSONDecoder().decode(ArmingRecords.self, from: data) else { return ArmingRecords() }
+            return records
+        }
+
+        func save(home: String) {
+            let path = Self.path(home: home)
+            try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            guard let data = try? JSONEncoder().encode(self) else { return }
+            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    /// Arms every unit that is not unused yet and was read, rewritten or never armed: its files get an
+    /// access time just below their modification time (which stays). Returns the profile's new records;
+    /// units that are gone are forgotten.
+    static func arm(_ units: [String: Unit], records: [String: Int64], unused: Set<String>, now: Date) -> [String: Int64] {
+        let seconds = Int64(now.timeIntervalSince1970)
+        var armed: [String: Int64] = [:]
+        for unit in units.values {
+            if let armedAt = records[unit.hash], unused.contains(unit.hash)
+                || (!unit.wasRead && unit.latestModification < armedAt * 1_000_000_000) {
+                armed[unit.hash] = armedAt
+                continue
+            }
+            for file in unit.files where file.wasRead {
+                let below = file.modified - 1_000_000_000
+                var times = [timespec(tv_sec: Int(below / 1_000_000_000), tv_nsec: Int(below % 1_000_000_000)),
+                             timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT))]
+                // A file that cannot be armed keeps looking read: its unit is armed again next time, never removed.
+                _ = utimensat(AT_FDCWD, file.path, &times, AT_SYMLINK_NOFOLLOW)
+            }
+            armed[unit.hash] = seconds
+        }
+        return armed
+    }
+
+    // MARK: In use
 
     /// Whether `relative` (`deps/app-<hash>`) of the profile, or anything inside it, is run, linked from a
     /// bin directory, or named in a LaunchAgent / MCP config.
@@ -144,21 +246,30 @@ enum CargoStaleArtifacts {
             .compactMap(CargoBuildDirectory.subfolderProblem).first
     }
 
+    // MARK: Sweep
+
     struct Sweep {
         let units: Int
         let freedBytes: Int64
         let keptInUse: Int
     }
 
-    /// Moves the unused units of `profile` aside while holding Cargo's lock (so no build starts or runs
-    /// meanwhile, and what it last used is measured under that lock), then deletes or trashes them.
-    static func sweep(profile: String, days: Int, mode: CleanupMode, lockFile: String?, inUse: InUseIndex, now: Date = Date()) throws -> Sweep {
+    /// Finds the unused units of `profile` without holding Cargo's lock (the slow part), then, holding it
+    /// (so no build starts or runs meanwhile), measures just those again and moves the still unused ones
+    /// aside; deletes or trashes them after. Refuses without a lock file: nothing would stop a build.
+    static func sweep(
+        profile: String, days: Int, mode: CleanupMode, lockFile: String, armedAt: [String: Int64], inUse: InUseIndex, now: Date = Date()
+    ) throws -> Sweep {
         let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
         let isUsed = usage(inUse, profile: profile)
+        if let problem = folderProblem(profile) { throw CleanupError.refused(problem) }
+        let candidates = plan(survey(profile: profile), armedAt: armedAt, cutoff: cutoff, inUse: isUsed).units
+
         // A failure halfway stops the moves; what was already moved aside is still removed below.
-        let moveAside = { () throws -> (plan: Plan, staging: String?, error: (any Error)?) in
+        let moved = try Cleaner.withLock(lockFile, mustExist: true) { () throws -> (plan: Plan, staging: String?, error: (any Error)?) in
             if let problem = folderProblem(profile) { throw CleanupError.refused(problem) }
-            let plan = plan(profile: profile, cutoff: cutoff, inUse: isUsed)
+            let current = Dictionary(uniqueKeysWithValues: candidates.map { ($0.hash, remeasured($0, profile: profile)) })
+            let plan = plan(current, armedAt: armedAt, cutoff: cutoff, inUse: isUsed)
             guard !plan.units.isEmpty else { return (plan, nil, nil) }
             let staging = profile + "/" + Cleaner.stagingPrefix + UUID().uuidString
             guard mkdir(staging, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -183,15 +294,27 @@ enum CargoStaleArtifacts {
             }
             return (plan, staging, nil)
         }
-        let moved = try lockFile.map { try Cleaner.withLock($0, moveAside) } ?? moveAside()
         if let staging = moved.staging {
             if mode == .trash {
-                try FileManager.default.trashItem(at: URL(fileURLWithPath: staging), resultingItemURL: nil)
+                try trash(staging, profile: profile, days: days, now: now)
             } else {
                 try Cleaner.removeStaged(staging, original: profile)
             }
         }
         if let error = moved.error { throw error }
         return Sweep(units: moved.plan.units.count, freedBytes: moved.plan.freedBytes, keptInUse: moved.plan.keptInUse)
+    }
+
+    /// Moves the staging folder to the Trash under a name that says what it holds.
+    private static func trash(_ staging: String, profile: String, days: Int, now: Date) throws {
+        var trashed: NSURL?
+        try FileManager.default.trashItem(at: URL(fileURLWithPath: staging), resultingItemURL: &trashed)
+        guard let trashed = trashed as URL? else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let profileName = profile.split(separator: "/").suffix(2).joined(separator: " ")
+        let name = "Cargo artifacts unused \(days)d+ (\(profileName)) \(formatter.string(from: now))"
+        // The contents are in the Trash either way; only the name is cosmetic.
+        try? FileManager.default.moveItem(at: trashed, to: trashed.deletingLastPathComponent().appendingPathComponent(name))
     }
 }

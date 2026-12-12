@@ -38,6 +38,9 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     /// Set on a Cargo profile's stale-artifacts item: it removes, inside the profile at `path`, only the
     /// units unused for this many days, never the profile itself.
     public let staleAfterDays: Int?
+    /// Stale-artifacts item: what it frees in each profile folder (`deps`, `build`…), so a selection that
+    /// also removes one of those folders whole does not count its bytes twice.
+    public let staleBytesByFolder: [String: Int64]
 
     public var isCleanable: Bool { blockedReason == nil }
 
@@ -49,7 +52,7 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         id: String, entryID: String, name: String, path: String, bytes: Int64, hardlinkedBytes: Int64,
         lastUsedAt: Date?, isRecommended: Bool, isPreselectable: Bool = false, reason: String?,
         blockedReason: String? = nil, lockFile: String? = nil, foreignEntries: [String] = [],
-        isManualPick: Bool = false, staleAfterDays: Int? = nil
+        isManualPick: Bool = false, staleAfterDays: Int? = nil, staleBytesByFolder: [String: Int64] = [:]
     ) {
         self.id = id
         self.entryID = entryID
@@ -66,10 +69,11 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         self.foreignEntries = foreignEntries
         self.isManualPick = isManualPick
         self.staleAfterDays = staleAfterDays
+        self.staleBytesByFolder = staleBytesByFolder
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries, isManualPick, staleAfterDays
+        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries, isManualPick, staleAfterDays, staleBytesByFolder
     }
 
     /// Reports saved by older versions have no `isPreselectable` (treat it as false) nor `foreignEntries` / `isManualPick` / `staleAfterDays`.
@@ -90,7 +94,8 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
             lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile),
             foreignEntries: try container.decodeIfPresent([String].self, forKey: .foreignEntries) ?? [],
             isManualPick: try container.decodeIfPresent(Bool.self, forKey: .isManualPick) ?? false,
-            staleAfterDays: try container.decodeIfPresent(Int.self, forKey: .staleAfterDays)
+            staleAfterDays: try container.decodeIfPresent(Int.self, forKey: .staleAfterDays),
+            staleBytesByFolder: try container.decodeIfPresent([String: Int64].self, forKey: .staleBytesByFolder) ?? [:]
         )
     }
 
