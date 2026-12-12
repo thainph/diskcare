@@ -474,13 +474,53 @@ import Testing
         try read(file)  // read long after it was written: the access time no longer says anything
         let before = times(file)
         let units = CargoStaleArtifacts.survey(profile: profile)
-        _ = CargoStaleArtifacts.arm(units, records: [:], unused: [], now: Date())
+        let records = CargoStaleArtifacts.armingRecords(units, records: [:], now: Date())
+        let armedAt = try #require(records["1111111111111111"])
+        CargoStaleArtifacts.arm(units, records: records)
         let armed = times(file)
         #expect(armed.modified == before.modified && armed.accessed < armed.modified)
-        #expect(!CargoStaleArtifacts.survey(profile: profile)["1111111111111111"]!.wasRead)
+        #expect(CargoStaleArtifacts.survey(profile: profile)["1111111111111111"]!.isArmed(at: armedAt))
+        #expect(!CargoStaleArtifacts.survey(profile: profile)["1111111111111111"]!.isArmed(at: armedAt - 1), "the time is on the disk too")
         try read(file)
         #expect(times(file).accessed >= times(file).modified, "the read is visible again")
-        #expect(CargoStaleArtifacts.survey(profile: profile)["1111111111111111"]!.wasRead)
+        #expect(!CargoStaleArtifacts.survey(profile: profile)["1111111111111111"]!.isArmed(at: armedAt))
+    }
+
+    /// The record and the disk must agree: an arming time from an old copy of the records (or from a scan
+    /// that lost a race) reads as used, never as unused.
+    @Test func armingRecordsOutOfStepWithTheDiskFailSafe() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        let debug = target + "/debug"
+        try makeUnit(debug, "serde", hash: "1111111111111111")
+        let definition = CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                         fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))
+        _ = scan([definition], home: home, now: Self.tenDaysAgo)
+        let old = try Data(contentsOf: URL(fileURLWithPath: CargoStaleArtifacts.ArmingRecords.path(home: home)))
+        let offered = scan([definition], home: home)
+        #expect(offered.item(id: "t/debug/stale")?.isRecommended == true)
+
+        // Used, so a later scan arms it again (and records it first)…
+        try read(debug + "/.fingerprint/serde-1111111111111111/lib-serde")
+        _ = scan([definition], home: home)
+        let fresh = CargoStaleArtifacts.ArmingRecords.load(home: home).profiles[debug]?["1111111111111111"]
+        #expect(fresh.map { $0 > Int64(Self.tenDaysAgo.timeIntervalSince1970) } == true)
+        // …then the old records come back (a backup restored): the disk says otherwise, so nothing is offered.
+        try old.write(to: URL(fileURLWithPath: CargoStaleArtifacts.ArmingRecords.path(home: home)))
+        let units = CargoStaleArtifacts.survey(profile: debug)
+        let restored = CargoStaleArtifacts.ArmingRecords.load(home: home).profiles[debug] ?? [:]
+        #expect(CargoStaleArtifacts.plan(units, armedAt: restored, cutoff: Date().addingTimeInterval(-7 * 86_400)).units.isEmpty)
+        // A cleanup picked from the report taken before the read measures again and keeps it.
+        let targets = try CacheCleaner.targets(ids: ["t/debug/stale"], in: offered)
+        let result = CacheCleaner.clean(targets, resolver: CommandResolver(searchPaths: []), home: home, log: DeletionLog(path: home + "/log.jsonl"))
+        #expect(result.outcomes.first?.action.contains("0 unused units") == true)
+        #expect(fm.fileExists(atPath: debug + "/deps/libserde-1111111111111111.rlib"))
+
+        // Merging keeps the newest time per unit and forgets units the profile no longer has.
+        let merged = CargoStaleArtifacts.ArmingRecords.merge([debug: ["1111111111111111": 5, "2222222222222222": 7]], home: home)
+        #expect(merged?[debug]?["1111111111111111"].map { $0 > 5 } == true && merged?[debug]?["2222222222222222"] == 7)
     }
 
     @Test func nothingIsSuggestedBeforeAProfileWasWatched() throws {
@@ -624,8 +664,9 @@ import Testing
         #expect(locked.outcomes.first?.error?.contains("locked") == true)
         #expect(fm.fileExists(atPath: debug + "/deps/libserde-1111111111111111.rlib"))
 
-        // The lock file went away since the scan: refused, not run unlocked.
+        // The lock file went away since the scan: refused, not run unlocked, even with one in the dir above.
         try fm.removeItem(atPath: debug + "/.cargo-lock")
+        try write(target + "/.cargo-lock", "")
         #expect(try clean().outcomes.first?.error?.contains("no Cargo lock file") == true)
         #expect(fm.fileExists(atPath: debug + "/.fingerprint/serde-1111111111111111"))
 
@@ -650,9 +691,9 @@ import Testing
             runningExecutables: [], commandLinks: [(home + "/.local/bin/linked", debug + "/deps/liblinked-8888888888888888.rlib")],
             referencingFiles: [(home + "/.claude.json", "{\"command\":\"\(debug)/build/server-7777777777777777/out/generated.rs\"}")]
         )
-        _ = CargoStaleArtifacts.arm(CargoStaleArtifacts.survey(profile: debug), records: [:], unused: [], now: Date())
+        let armed = Dictionary(uniqueKeysWithValues: CargoStaleArtifacts.survey(profile: debug).keys.map { ($0, Int64(Self.tenDaysAgo.timeIntervalSince1970)) })
+        CargoStaleArtifacts.arm(CargoStaleArtifacts.survey(profile: debug), records: armed)
         let units = CargoStaleArtifacts.survey(profile: debug)
-        let armed = Dictionary(uniqueKeysWithValues: units.keys.map { ($0, Int64(Self.tenDaysAgo.timeIntervalSince1970)) })
         let plan = CargoStaleArtifacts.plan(units, armedAt: armed, cutoff: Date().addingTimeInterval(-7 * 86_400),
                                             inUse: CargoStaleArtifacts.usage(inUse, profile: debug))
         #expect(plan.units.map(\.hash) == ["9999999999999999"] && plan.keptInUse == 2)
@@ -681,6 +722,17 @@ import Testing
         #expect(result.outcomes.first?.succeeded == true, "\(result.outcomes.first?.error ?? "")")
         #expect(!fm.fileExists(atPath: buildDir + "/debug/deps/libserde-1111111111111111.rlib"))
         #expect(fm.fileExists(atPath: buildDir + "/debug/deps/libapp-1.rlib"))
+    }
+
+    @Test func armingIsNotTakenForAChange() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let profile = home + "/t/debug"
+        var during = false
+        FSEventsWatcher.ignoreOwnChanges(under: profile) { during = FSEventsWatcher.isOwnChange(profile + "/deps") }
+        #expect(during && FSEventsWatcher.isOwnChange(profile + "/.fingerprint/serde-1111111111111111"), "still dropped right after")
+        #expect(!FSEventsWatcher.isOwnChange(home + "/t/release/deps") && !FSEventsWatcher.isOwnChange(profile + "-other"))
+        #expect(!FSEventsWatcher.isOwnChange(profile + "/deps", now: Date().addingTimeInterval(FSEventsWatcher.ownChangesWindow + 1)))
     }
 
     @Test func itemsFromOlderReportsHaveNoStaleDays() throws {

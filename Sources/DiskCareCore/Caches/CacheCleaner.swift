@@ -198,7 +198,7 @@ public enum CacheCleaner {
                     // Units something runs or links are kept, not the whole profile. The lock is looked up again:
                     // without one nothing would stop a build from using what is being removed.
                     try Cleaner.verify(path, expected: verdict.identity)
-                    guard let lockFile = CargoBuildDirectory.lockFile(forItemAt: path) else {
+                    guard let lockFile = CargoStaleArtifacts.lockFile(of: path) else {
                         return outcome("skipped", error: "no Cargo lock file in \(path.abbreviatingHome): cannot make sure no build runs")
                     }
                     let sweep = try CargoStaleArtifacts.sweep(
