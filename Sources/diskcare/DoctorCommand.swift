@@ -30,7 +30,7 @@ struct DoctorCommand: ParsableCommand {
     @Flag(name: .long, help: "Print results as JSON.")
     var json = false
 
-    @Option(name: .long, help: "History database path (for the last-scan check).")
+    @Option(name: .long, help: "History database path (for the last-scan check and cache growth).")
     var database: String = HistoryStore.defaultPath
 
     func run() throws {
@@ -42,7 +42,7 @@ struct DoctorCommand: ParsableCommand {
         let options = scan.options
         // Worktree groups (no branch state needed) for the worktree duplication check.
         let report = noScan ? nil : scan.discoverWorktrees(DiskAnalyzer.analyze(options, inspectGit: false), inspectGit: false)
-        let results = Doctor.run(DoctorContext(report: report)) + [scanFreshness()]
+        let results = Doctor.run(DoctorContext(report: report, cacheGrowth: DoctorContext.recentCacheGrowth(existingHistory()))) + [scanFreshness()]
         if json {
             try printJSON(results)
             return
@@ -58,12 +58,14 @@ struct DoctorCommand: ParsableCommand {
             + (savings > 0 ? ", ~\(ByteFormat.string(savings)) avoidable" : ""))
     }
 
-    /// How old the latest recorded scan is. Never creates the history database.
+    /// The history database, when it exists (never created here).
+    private func existingHistory() -> HistoryStore? {
+        FileManager.default.fileExists(atPath: database) ? try? HistoryStore(path: database) : nil
+    }
+
+    /// How old the latest recorded scan is.
     private func scanFreshness() -> CheckResult {
-        let latest = FileManager.default.fileExists(atPath: database)
-            ? (try? HistoryStore(path: database).latestScan()) ?? nil
-            : nil
-        return ScanFreshness.checkResult(lastScan: latest)
+        ScanFreshness.checkResult(lastScan: (try? existingHistory()?.latestScan()) ?? nil)
     }
 
     private func printResult(_ result: CheckResult) {

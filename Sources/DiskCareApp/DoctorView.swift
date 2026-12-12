@@ -31,15 +31,18 @@ final class DoctorModel {
 
     private var lastReportDate: Date?
     private var lastCaches: CacheReport?
+    /// Recorded cache sizes, for growth-based findings (set by `AppModel`).
+    var history: HistoryStore?
 
     func run(report: ScanReport?, caches: CacheReport? = nil) {
         guard !isRunning else { return }
         isRunning = true
         lastReportDate = report?.scannedAt
         lastCaches = caches
+        let history = history
         Task {
             results = await Task.detached(priority: .utility) {
-                Doctor.run(DoctorContext(report: report, cacheReport: caches))
+                Doctor.run(DoctorContext(report: report, cacheReport: caches, cacheGrowth: DoctorContext.recentCacheGrowth(history)))
             }.value
             isRunning = false
         }

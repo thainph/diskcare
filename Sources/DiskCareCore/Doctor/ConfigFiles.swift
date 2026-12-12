@@ -118,6 +118,47 @@ enum CargoConfig {
         return result + "[build]\n" + entry + "\n"
     }
 
+    /// Marks lines diskcare doctor wrote; only such lines are ever removed again.
+    static let doctorMarker = "(added by diskcare doctor)"
+
+    /// Removes the `build.target-dir` / `build.build-dir` lines an older diskcare doctor added (their
+    /// comment carries `doctorMarker`), and a `[build]` table left empty by that. Lines without the
+    /// marker, and inline tables (`build = { … }`), are never touched.
+    /// - Returns: the new text and the removed dotted keys; nil when there is nothing to remove.
+    static func removingDoctorBuildDirs(_ text: String) -> (text: String, removedKeys: [String])? {
+        var lines = text.components(separatedBy: "\n")
+        var table = ""
+        var removed: [(index: Int, key: String)] = []
+        for (index, rawLine) in lines.enumerated() {
+            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            if let header = tableHeader(line) {
+                table = header
+                continue
+            }
+            guard let equals = line.firstIndex(of: "=") else { continue }
+            let key = normalizeKey(String(line[..<equals]))
+            let fullKey = table.isEmpty ? key : table + "." + key
+            let comment = rawLine.dropFirst(stripComment(rawLine).count)
+            guard ["build.target-dir", "build.build-dir"].contains(fullKey), comment.contains(doctorMarker) else { continue }
+            removed.append((index, fullKey))
+        }
+        guard !removed.isEmpty else { return nil }
+        for index in removed.map(\.index).reversed() { lines.remove(at: index) }
+        dropEmptyBuildTable(&lines)
+        return (lines.joined(separator: "\n"), removed.map(\.key))
+    }
+
+    /// Removes a `[build]` header whose table has nothing but blank lines left, those blank lines
+    /// included: the blank line before it then separates the neighbouring tables.
+    private static func dropEmptyBuildTable(_ lines: inout [String]) {
+        guard let header = lines.firstIndex(where: { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) == "build" }) else { return }
+        let next = lines[(header + 1)...].firstIndex { tableHeader(stripComment($0).trimmingCharacters(in: .whitespaces)) != nil } ?? lines.endIndex
+        guard lines[(header + 1)..<next].allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) else { return }
+        let endsWithNewline = lines.count > 1 && lines.last == ""
+        lines.removeSubrange(header..<next)
+        if endsWithNewline, let last = lines.last, !last.isEmpty { lines.append("") }
+    }
+
     /// `[build]` → "build"; array tables (`[[bin]]`) are returned too so their keys are not mistaken for top-level ones.
     private static func tableHeader(_ line: String) -> String? {
         guard line.hasPrefix("["), line.hasSuffix("]") else { return nil }

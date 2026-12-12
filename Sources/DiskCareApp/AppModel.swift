@@ -119,6 +119,7 @@ final class AppModel {
         self.settings = settings
         refreshFreeSpace()
         growth.sensitivity = settings.growthSensitivity
+        doctor.history = growth.store
         growth.feedInputs = { [weak self] in
             guard let self else { return (nil, []) }
             return (caches.report, await satisfiedChecks())

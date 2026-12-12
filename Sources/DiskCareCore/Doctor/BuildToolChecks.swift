@@ -137,6 +137,8 @@ public struct TerraformPluginCacheCheck: DoctorCheck {
 /// Rust builds: a shared `target-dir` saves compiling dependencies twice but never goes stale (every
 /// build touches it), so it grows until the disk is full. sccache shares compiled crates instead,
 /// under a size cap, while each project keeps a `target/` that idle-day cleanup can remove.
+/// Older versions of this check added a shared `target-dir` themselves: the auto-fix takes that line
+/// out again (only lines carrying the doctor's marker; never the user's own setting).
 public struct CargoBuildCacheCheck: DoctorCheck {
     public let id = "cargo-build-cache"
     public let title = "Cargo build cache"
@@ -146,6 +148,9 @@ public struct CargoBuildCacheCheck: DoctorCheck {
 
     /// A shared build dir above this is reported as a warning.
     public static let largeSharedDirBytes: Int64 = 15_000_000_000
+    /// A shared build dir that grew more than this within `DoctorContext.recentGrowthWindow` is reported
+    /// as a warning: every worktree path rebuilds its crates there and old copies never go away.
+    public static let fastGrowthBytes: Int64 = 20_000_000_000
 
     func cargoHome(_ context: DoctorContext) -> String {
         CargoBuildLocator.cargoHome(home: context.home, environment: context.environment)
@@ -162,6 +167,19 @@ public struct CargoBuildCacheCheck: DoctorCheck {
     func rustcWrapper(_ context: DoctorContext) -> String? {
         context.read(configPath(context)).flatMap { CargoConfig.value(of: "build.rustc-wrapper", in: $0) }
             ?? ShellRC.value(of: "RUSTC_WRAPPER", environment: context.environment, home: context.home)
+    }
+
+    /// The config file without the build dirs an older diskcare doctor added; nil when it has none.
+    func revertedConfig(_ context: DoctorContext) -> (text: String, removedKeys: [String])? {
+        context.read(configPath(context)).flatMap(CargoConfig.removingDoctorBuildDirs)
+    }
+
+    /// The cache entry measuring `location` (`cargo-target-shared`), from the cache report, else the catalog.
+    func cacheEntryID(for location: CargoBuildLocation, _ context: DoctorContext) -> String? {
+        if let entry = context.cacheReport?.entries.first(where: { $0.paths.contains(location.path) }) { return entry.id }
+        let roots = context.report.map { $0.roots + $0.workspaces.map(\.path) } ?? [context.home]
+        return CacheCatalog.cargoBuild(home: context.home, environment: context.environment, scanRoots: roots)
+            .first { $0.paths.contains(location.path) }?.id
     }
 
     func sccache(_ context: DoctorContext) -> String? {
@@ -194,6 +212,7 @@ public struct CargoBuildCacheCheck: DoctorCheck {
         details.append("\(path.abbreviatingHome): build.rustc-wrapper = \(wrapper.map { "\"\($0)\"" } ?? "(unset)")")
         if let usage, usage.count > 0 { details.append("\(usage.count) per-project target dirs use \(ByteFormat.string(usage.total))") }
         var largest: (location: CargoBuildLocation, bytes: Int64)?
+        var fastest: (location: CargoBuildLocation, growth: GrowthSource)?
         for location in shared {
             // A shared dir can hold hundreds of GB: reuse the cache scan, measure only when there is none.
             let measured = context.cacheReport?.entries.first { $0.paths.contains(location.path) }?.bytes
@@ -201,6 +220,19 @@ public struct CargoBuildCacheCheck: DoctorCheck {
                 ? FileSystemScanner.scan(ScanOptions(roots: [location.path], priority: .background)).stats.bytes : nil)
             details.append("shared build dir \(location.path.abbreviatingHome) (\(location.source))" + (bytes.map { ": \(ByteFormat.string($0))" } ?? ""))
             if let bytes, bytes > (largest?.bytes ?? -1) { largest = (location, bytes) }
+            // History keeps entry ids, not paths: a dir now smaller than before the growth was cleaned
+            // since, or is not the one measured then (the setting changed).
+            if !context.cacheGrowth.isEmpty, let entryID = cacheEntryID(for: location, context),
+               let growth = context.cacheGrowth.first(where: { $0.origin == .cache && $0.name == entryID }),
+               bytes.map({ $0 >= growth.bytesThen }) ?? true {
+                details.append("\(location.path.abbreviatingHome) grew \(ByteFormat.string(growth.delta)) in \(Self.duration(growth))")
+                if growth.delta > (fastest?.growth.delta ?? 0) { fastest = (location, growth) }
+            }
+        }
+        // Also without the dir on disk: the next build would create it again.
+        let reverted = revertedConfig(context)
+        if let reverted {
+            details.append("\(path.abbreviatingHome): \(reverted.removedKeys.joined(separator: ", ")) was added by an older diskcare doctor")
         }
 
         let sccache = self.sccache(context)
@@ -220,23 +252,41 @@ public struct CargoBuildCacheCheck: DoctorCheck {
             }
         }
 
-        if !shared.isEmpty {
-            let stale = "A shared build dir never goes stale: every build touches it, so idle-day cleanup never applies and it grows until cleaned. "
-                + "DiskCare measures it under Caches; clean its incremental/ dirs regularly "
-                + "(`diskcare caches clean 'cargo-target-shared/debug/incremental' --apply`), or remove the setting and use sccache."
-            if let largest, largest.bytes > Self.largeSharedDirBytes {
-                return CheckResult(
-                    id: id, title: title, status: .warning,
-                    finding: "Shared build dir \(largest.location.path.abbreviatingHome) holds \(ByteFormat.string(largest.bytes)).",
-                    details: details, fix: stale, isAutoFixable: false, fixTargetPath: path,
-                    actions: [.open(id: "reveal-shared-target", title: "Show shared build dir", target: largest.location.path),
-                              .open(id: "open-cargo-config", title: "Open Cargo config", target: path)]
-                )
+        if !shared.isEmpty || reverted != nil {
+            let primary = largest?.location ?? shared.first
+            let entryID = primary.flatMap { cacheEntryID(for: $0, context) } ?? "cargo-target-shared"
+            let stale = "A shared build dir never goes stale: every build touches it, so idle-day cleanup never applies and it grows until the disk is full. "
+            let fix: String
+            if let reverted {
+                let sccacheStep = wrapper != nil ? ""
+                    : sccache != nil ? " and sets sccache as `rustc-wrapper`"
+                    : " (after `brew install sccache` it also sets sccache as `rustc-wrapper`)"
+                fix = stale + "`diskcare doctor --fix \(id)` removes the \(reverted.removedKeys.joined(separator: "/")) line an older diskcare doctor added "
+                    + "to \(path.abbreviatingHome) (file backed up first)\(sccacheStep). Then delete the shared dir once no build runs; "
+                    + "projects build into their own target/ again."
+            } else {
+                fix = stale + "Remove the setting (\(shared.map(\.source).joined(separator: ", "))) and use sccache instead"
+                    + (usesSccache ? "" : " (`diskcare doctor --fix \(id)` adds it as `rustc-wrapper`\(sccache == nil ? " after `brew install sccache`" : ""))")
+                    + ". Until then, clean what it accumulates: stale build artifacts (`diskcare caches clean '\(entryID)/<profile>/stale' --apply`, "
+                    + "profile e.g. debug) and incremental/ dirs (`diskcare caches clean '\(entryID)/debug/incremental' --apply`)."
+            }
+            let reveal: [CheckAction] = primary.map { [.open(id: "reveal-shared-target", title: "Show shared build dir", target: $0.path)] } ?? []
+            let finding: String
+            if let fastest, fastest.growth.delta > Self.fastGrowthBytes {
+                finding = "Shared build dir \(fastest.location.path.abbreviatingHome) grew \(ByteFormat.string(fastest.growth.delta)) "
+                    + "in \(Self.duration(fastest.growth)) (now \(ByteFormat.string(fastest.growth.bytesNow)))."
+            } else if let largest, largest.bytes > Self.largeSharedDirBytes {
+                finding = "Shared build dir \(largest.location.path.abbreviatingHome) holds \(ByteFormat.string(largest.bytes))."
+            } else if reverted != nil {
+                finding = "An older diskcare doctor configured a shared Cargo build dir in \(path.abbreviatingHome); it is no longer recommended."
+            } else {
+                return CheckResult(id: id, title: title, status: .info, finding: "A shared Cargo build dir is configured.",
+                                   details: details, fix: fix, isAutoFixable: false, fixTargetPath: path, actions: reveal)
             }
             return CheckResult(
-                id: id, title: title, status: .info, finding: "A shared Cargo build dir is configured.",
-                details: details, fix: stale, isAutoFixable: false, fixTargetPath: path,
-                actions: shared.first.map { [.open(id: "reveal-shared-target", title: "Show shared build dir", target: $0.path)] } ?? []
+                id: id, title: title, status: .warning, finding: finding,
+                details: details, fix: fix, isAutoFixable: reverted != nil, fixTargetPath: path,
+                actions: reveal + [.open(id: "open-cargo-config", title: "Open Cargo config", target: path)] + (reverted != nil ? install : [])
             )
         }
         if usesSccache {
@@ -250,15 +300,32 @@ public struct CargoBuildCacheCheck: DoctorCheck {
         )
     }
 
+    /// Removes a shared build dir an older doctor added and/or sets sccache as `rustc-wrapper`, in one edit.
     public func proposedChange(_ context: DoctorContext) throws -> ConfigChange? {
-        guard rustcWrapper(context) == nil, let sccache = sccache(context) else { return nil }
         let path = configPath(context)
         let original = context.read(path)
-        guard let merged = CargoConfig.merged(original, key: "rustc-wrapper", value: sccache,
-                                              comment: "shared compiler cache with a size cap (added by diskcare doctor)") else { return nil }
-        return ConfigChange(
-            path: path, originalContents: original, newContents: merged,
-            followUp: ["Per-project target dirs of idle projects can go: `diskcare clean --kind cargo-target --idle-days 14` (review the plan first)."]
-        )
+        var text = original ?? ""
+        var followUp: [String] = []
+        // The wrapper goes in first so that it keeps an existing `[build]` table in place.
+        if rustcWrapper(context) == nil, let sccache = sccache(context),
+           let merged = CargoConfig.merged(original, key: "rustc-wrapper", value: sccache,
+                                           comment: "shared compiler cache with a size cap \(CargoConfig.doctorMarker)") {
+            text = merged
+        }
+        if let reverted = CargoConfig.removingDoctorBuildDirs(text) {
+            let dirs = reverted.removedKeys.compactMap { CargoConfig.value(of: $0, in: text) }
+            text = reverted.text
+            followUp.append("Delete the old shared build dir once no cargo build runs: "
+                + dirs.map { "`rm -rf '\($0)'`" }.joined(separator: ", ") + " (or clean it under Caches).")
+        }
+        guard text != (original ?? "") else { return nil }
+        followUp.append("Per-project target dirs of idle projects can go: `diskcare clean --kind cargo-target --idle-days 14` (review the plan first).")
+        return ConfigChange(path: path, originalContents: original, newContents: text, followUp: followUp)
+    }
+
+    /// "19 h", "2 d": the span a growth measurement covers.
+    static func duration(_ growth: GrowthSource) -> String {
+        let hours = max(1, Int((growth.until.timeIntervalSince(growth.since) / 3_600).rounded()))
+        return hours < 48 ? "\(hours) h" : "\(hours / 24) d"
     }
 }

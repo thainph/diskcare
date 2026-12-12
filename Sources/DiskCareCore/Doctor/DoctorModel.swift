@@ -86,6 +86,8 @@ public struct DoctorContext: Sendable {
     public var report: ScanReport?
     /// Latest cache measurement: sizes of shared build dirs come from here instead of a rescan.
     public var cacheReport: CacheReport?
+    /// Cache entries that grew recently (`DoctorContext.recentCacheGrowth`); empty without history.
+    public var cacheGrowth: [GrowthSource]
     public var runCommand: CommandRunner
     /// Measure directory sizes (e.g. the pnpm store); off in tests.
     public var measureSizes: Bool
@@ -95,6 +97,7 @@ public struct DoctorContext: Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         report: ScanReport? = nil,
         cacheReport: CacheReport? = nil,
+        cacheGrowth: [GrowthSource] = [],
         runCommand: @escaping CommandRunner = ProcessRunner.run,
         measureSizes: Bool = true
     ) {
@@ -102,8 +105,21 @@ public struct DoctorContext: Sendable {
         self.environment = environment
         self.report = report
         self.cacheReport = cacheReport
+        self.cacheGrowth = cacheGrowth
         self.runCommand = runCommand
         self.measureSizes = measureSizes
+    }
+
+    /// How far back `recentCacheGrowth` looks.
+    public static let recentGrowthWindow: TimeInterval = 86_400
+
+    /// Cache entries that grew by at least 1 GB over about the last day, from recorded cache scans.
+    /// Cache scans are not evenly spaced: the baseline may be up to 1.5 windows old, and growth whose
+    /// latest scan is older than a window is not recent any more.
+    public static func recentCacheGrowth(_ store: HistoryStore?, now: Date = Date()) -> [GrowthSource] {
+        let window = recentGrowthWindow
+        guard let store, let growth = try? store.cacheGrowth(since: now.addingTimeInterval(-window), minimumBytes: 1_000_000_000) else { return [] }
+        return growth.filter { now.timeIntervalSince($0.until) <= window && $0.until.timeIntervalSince($0.since) <= window * 1.5 }
     }
 
     /// Files exporting `name`, e.g. `~/.zshrc: TF_PLUGIN_CACHE_DIR=…`.
