@@ -21,9 +21,12 @@ public struct CacheCleanTarget: Sendable, Codable, Identifiable {
     public let fallback: CacheFallback
     /// Lock held (flock) while an item is moved aside, so a concurrent build is never cut in half.
     public var lockFile: String? = nil
+    /// Item: remove only the Cargo units inside `paths` unused for this many days (`CargoStaleArtifacts`).
+    public var staleAfterDays: Int? = nil
 
     /// Human-readable plan for this target in the given mode.
     public func action(mode: CleanupMode, resolver: CommandResolver) -> String {
+        if let staleAfterDays { return (mode == .trash ? "trash" : "delete") + " artifacts unused \(staleAfterDays)d+" }
         if kind == .item { return mode == .trash ? "trash dir" : "delete dir" }
         if let command = CacheCleaner.nativeCommand(for: self, mode: mode), resolver.resolve(command) != nil {
             return "run: \(command.display)"
@@ -92,18 +95,20 @@ public enum CacheCleaner {
                 targets.append(CacheCleanTarget(
                     id: item.id, kind: .item, title: "\(entry.title): \(item.name)", safety: entry.safety, paths: [item.path],
                     containers: entry.paths, bytes: item.estimatedFreedBytes, nativeCommand: nil, fallback: .deleteContents,
-                    lockFile: item.lockFile
+                    lockFile: item.lockFile, staleAfterDays: item.staleAfterDays
                 ))
             } else {
                 throw CacheCleanError.unknownID(id)
             }
         }
+        // A stale-artifacts target removes only some files of its profile: it encloses no other item, and
+        // goes when its profile is removed whole.
         let wholeEntries = Set(targets.filter { $0.kind == .entry }.map(\.id))
-        let itemPaths = targets.filter { $0.kind == .item }.compactMap(\.paths.first)
+        let itemPaths = targets.filter { $0.kind == .item && $0.staleAfterDays == nil }.compactMap(\.paths.first)
         return targets.filter { target in
             guard target.kind == .item, let path = target.paths.first else { return true }
             return !wholeEntries.contains(where: { target.id.hasPrefix($0 + "/") })
-                && !itemPaths.contains(where: { path.hasPrefix($0 + "/") })
+                && !itemPaths.contains(where: { path.hasPrefix($0 + "/") || (target.staleAfterDays != nil && path == $0) })
         }
     }
 
@@ -173,6 +178,16 @@ public enum CacheCleaner {
                 return outcome("skipped", error: problem)
             }
             do {
+                if let days = target.staleAfterDays {
+                    // Units something runs or links are kept, not the whole profile.
+                    try Cleaner.verify(path, expected: verdict.identity)
+                    let sweep = try CargoStaleArtifacts.sweep(
+                        profile: path, days: days, mode: mode, lockFile: target.lockFile, inUse: InUseIndex.snapshot(home: home)
+                    )
+                    var action = "\(mode == .trash ? "trashed" : "deleted") \(sweep.units) unused units"
+                    if sweep.keptInUse > 0 { action += ", kept \(sweep.keptInUse) in use" }
+                    return outcome(action)
+                }
                 if let lockFile = target.lockFile {
                     // Re-checked now: the report may be hours old (or restored from disk).
                     if let reason = InUseIndex(runningExecutables: InUseIndex.runningExecutablePaths(), commandLinks: [], referencingFiles: [])
