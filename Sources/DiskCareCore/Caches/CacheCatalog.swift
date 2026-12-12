@@ -121,7 +121,7 @@ public enum CacheCatalog {
                 paths: [location.path], fallback: .none,
                 itemRule: problem == nil ? .cargoProfiles(buildDirDepth: location.buildDirDepth) : nil,
                 note: problem.map { "report only: \($0) (from \(location.source))" }
-                    ?? "from \(location.source); shared by every project, so it never goes stale: clean incremental/ regularly"
+                    ?? "from \(location.source); shared by every project, so it never goes stale: clean incremental/ and unused artifacts regularly"
             )
         }
     }

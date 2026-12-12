@@ -413,6 +413,186 @@ import Testing
         #expect(bad.blockedReason?.contains("Cargo.toml") == true)
     }
 
+    // MARK: Stale artifacts
+
+    /// Sets access and modification time of a file or of every file and dir in a tree.
+    private func age(_ path: String, days: Double) throws {
+        let date = Date().addingTimeInterval(-days * 86_400)
+        var times = [timespec](repeating: timespec(tv_sec: Int(date.timeIntervalSince1970), tv_nsec: 0), count: 2)
+        let paths = [path] + ((try? fm.subpathsOfDirectory(atPath: path)) ?? []).map { path + "/" + $0 }
+        for item in paths.reversed() {
+            #expect(utimensat(AT_FDCWD, item, &times, AT_SYMLINK_NOFOLLOW) == 0, "\(item)")
+        }
+    }
+
+    /// One unit the way Cargo writes it: its fingerprint record, its compiled files and a build-script dir.
+    private func makeUnit(_ profile: String, _ name: String, hash: String, bytes: Int = 40_000, days: Double) throws {
+        try write("\(profile)/.fingerprint/\(name)-\(hash)/lib-\(name)", "fp")
+        try write("\(profile)/.fingerprint/\(name)-\(hash)/dep-lib-\(name)", bytes: 10)
+        try write("\(profile)/deps/lib\(name)-\(hash).rlib", bytes: bytes)
+        try write("\(profile)/deps/lib\(name)-\(hash).rmeta", bytes: 1_000)
+        try write("\(profile)/deps/\(name)-\(hash).d", "deps")
+        try write("\(profile)/build/\(name)-\(hash)/out/generated.rs", bytes: 2_000)
+        for path in ["/.fingerprint/\(name)-\(hash)", "/deps/lib\(name)-\(hash).rlib", "/deps/lib\(name)-\(hash).rmeta",
+                     "/deps/\(name)-\(hash).d", "/build/\(name)-\(hash)"] {
+            try age(profile + path, days: days)
+        }
+    }
+
+    @Test func unitHashIsCargosSixteenHexDigits() {
+        #expect(CargoStaleArtifacts.unitHash("libserde-1f2e3d4c5b6a7980.rlib") == "1f2e3d4c5b6a7980")
+        #expect(CargoStaleArtifacts.unitHash("bzip2-sys-a1f39a29c60d2c19") == "a1f39a29c60d2c19")
+        #expect(CargoStaleArtifacts.unitHash("app-0123456789abcdef.dSYM") == "0123456789abcdef")
+        for name in ["libapp.rlib", "app-1", "app-0123456789ABCDEF", "-0123456789abcdef", "app-0123456789abcdeg", "libapp-1.rlib"] {
+            #expect(CargoStaleArtifacts.unitHash(name) == nil, "\(name)")
+        }
+    }
+
+    @Test func staleUnitsAreOfferedAndSweptWithTheirFingerprints() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/.cargo/target-shared"
+        try makeTargetDir(target)
+        try write(home + "/.cargo/config.toml", "[build]\ntarget-dir = \"\(target)\"\n")
+        let debug = target + "/debug"
+        try makeUnit(debug, "serde", hash: "1111111111111111", days: 30)  // another worktree's old copy
+        try makeUnit(debug, "serde", hash: "2222222222222222", days: 1)   // built yesterday
+        try makeUnit(debug, "tokio", hash: "3333333333333333", days: 10)
+        // Built long ago but read today (a no-op build checks its fingerprint): in use.
+        try makeUnit(debug, "anyhow", hash: "4444444444444444", days: 60)
+        let now = Int(Date().timeIntervalSince1970)
+        var times = [timespec(tv_sec: now, tv_nsec: 0), timespec(tv_sec: now - 60 * 86_400, tv_nsec: 0)]
+        #expect(utimensat(AT_FDCWD, debug + "/.fingerprint/anyhow-4444444444444444/lib-anyhow", &times, 0) == 0)
+        // A unit's file hard-linked as the profile's binary: removing it frees nothing.
+        try write(debug + "/deps/tool-5555555555555555", bytes: 30_000)
+        try fm.linkItem(atPath: debug + "/deps/tool-5555555555555555", toPath: debug + "/tool")
+        try write(debug + "/.fingerprint/tool-5555555555555555/bin-tool", "fp")
+        try age(debug + "/deps/tool-5555555555555555", days: 30)
+        try age(debug + "/.fingerprint/tool-5555555555555555", days: 30)
+        // No hash: not Cargo's per-unit output, kept whatever its age.
+        try write(debug + "/deps/libapp_lib.dylib", bytes: 5_000)
+        try age(debug + "/deps/libapp_lib.dylib", days: 90)
+
+        let report = scan(CacheCatalog.cargoBuild(home: home, environment: [:], scanRoots: []), home: home)
+        let entry = try #require(report.entry(id: "cargo-target-shared"))
+        let stale = try #require(report.item(id: "cargo-target-shared/debug/stale"))
+        #expect(stale.isRecommended && stale.isPreselectable && stale.isCleanable && !stale.isManualPick)
+        #expect(stale.staleAfterDays == 7 && stale.lockFile == debug + "/.cargo-lock" && stale.path == debug)
+        #expect(stale.reason?.hasPrefix("3 crate builds unused for 7+ days") == true, "\(stale.reason ?? "")")
+        // serde-1111 and tokio: rlib + rmeta + build output + fingerprint, give or take block rounding.
+        #expect(stale.estimatedFreedBytes >= 2 * 43_000 && stale.estimatedFreedBytes < 2 * 43_000 + 40 * 4_096, "\(stale.estimatedFreedBytes)")
+        #expect(report.item(id: "cargo-target-shared/release/stale")?.isRecommended == false, "nothing old in release")
+        #expect(report.item(id: "cargo-target-shared/aarch64-apple-darwin/debug/stale") != nil)
+
+        // Picked by the row and by "all safe", next to incremental/ (not swallowed by its path).
+        #expect(entry.bulkSelectionIDs.contains("cargo-target-shared/debug/stale"))
+        #expect(report.allSafeIDs.contains("cargo-target-shared/debug/stale"))
+        #expect(report.allSafeIDs.contains("cargo-target-shared/debug/incremental"))
+        #expect(!report.item(id: "cargo-target-shared/debug")!.isRecommended, "the whole profile stays manual")
+        let pair = try CacheCleaner.targets(ids: ["cargo-target-shared/debug/stale", "cargo-target-shared/debug/incremental"], in: report)
+        #expect(pair.count == 2)
+        #expect(try CacheCleaner.targets(ids: ["cargo-target-shared/debug/stale", "cargo-target-shared/debug"], in: report).map(\.id)
+            == ["cargo-target-shared/debug"])
+
+        // Both share the profile's lock: run together, they take turns instead of refusing each other.
+        let log = DeletionLog(path: home + "/log.jsonl")
+        let result = CacheCleaner.clean(pair, resolver: CommandResolver(searchPaths: []), home: home, log: log)
+        let errors = result.outcomes.compactMap(\.error)
+        #expect(errors.isEmpty, "\(errors)")
+        #expect(result.outcomes.first { $0.id.hasSuffix("/stale") }?.action.contains("3 unused units") == true)
+        for gone in ["/.fingerprint/serde-1111111111111111", "/deps/libserde-1111111111111111.rlib", "/deps/serde-1111111111111111.d",
+                     "/build/serde-1111111111111111", "/.fingerprint/tokio-3333333333333333", "/deps/libtokio-3333333333333333.rmeta",
+                     "/deps/tool-5555555555555555", "/.fingerprint/tool-5555555555555555", "/incremental"] {
+            #expect(!fm.fileExists(atPath: debug + gone), "\(gone)")
+        }
+        for kept in ["/.fingerprint/serde-2222222222222222", "/deps/libserde-2222222222222222.rlib", "/build/serde-2222222222222222/out/generated.rs",
+                     "/.fingerprint/anyhow-4444444444444444", "/deps/libanyhow-4444444444444444.rlib", "/deps/libapp_lib.dylib",
+                     "/.cargo-lock", "/deps/libapp-1.rlib", "/.fingerprint/app-1/lib"] {
+            #expect(fm.fileExists(atPath: debug + kept), "\(kept)")
+        }
+        #expect((try? Data(contentsOf: URL(fileURLWithPath: debug + "/tool")))?.count == 30_000, "the hard-linked binary survives")
+        let leftovers = try fm.contentsOfDirectory(atPath: debug).filter { $0.hasPrefix(Cleaner.stagingPrefix) }
+        #expect(leftovers.isEmpty)
+        let records = try String(contentsOfFile: home + "/log.jsonl", encoding: .utf8).replacingOccurrences(of: "\\/", with: "/")
+        #expect(records.contains("\"path\":\"\(debug)\"") && records.contains("cache-item"), "audit log: \(records)")
+    }
+
+    @Test func staleSweepRespectsTheBuildLockAndBlockers() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        let debug = target + "/debug"
+        try makeUnit(debug, "serde", hash: "1111111111111111", days: 30)
+        try makeUnit(target + "/release", "serde", hash: "6666666666666666", days: 30)
+        try write(target + "/release/deps/notes/todo.txt")  // a folder Cargo never puts in deps/
+        let definition = CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                         fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))
+        let report = scan([definition], home: home)
+        #expect(report.item(id: "t/release/stale")?.blockedReason?.contains("notes/") == true)
+        #expect(throws: CacheCleanError.self) { try CacheCleaner.targets(ids: ["t/release/stale"], in: report) }
+
+        let held = open(debug + "/.cargo-lock", O_RDONLY)
+        #expect(flock(held, LOCK_EX | LOCK_NB) == 0)
+        let targets = try CacheCleaner.targets(ids: ["t/debug/stale"], in: report)
+        let result = CacheCleaner.clean(targets, resolver: CommandResolver(searchPaths: []), home: home, log: DeletionLog(path: home + "/log.jsonl"))
+        close(held)
+        #expect(result.outcomes.first?.error?.contains("locked") == true)
+        #expect(fm.fileExists(atPath: debug + "/.fingerprint/serde-1111111111111111"))
+        #expect(fm.fileExists(atPath: debug + "/deps/libserde-1111111111111111.rlib"))
+
+        // Used again since the scan (a build read it): kept when the sweep re-measures under the lock.
+        var times = [timespec(tv_sec: Int(Date().timeIntervalSince1970), tv_nsec: 0), timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT))]
+        #expect(utimensat(AT_FDCWD, debug + "/deps/libserde-1111111111111111.rlib", &times, 0) == 0)
+        let again = CacheCleaner.clean(targets, resolver: CommandResolver(searchPaths: []), home: home, log: DeletionLog(path: home + "/log.jsonl"))
+        #expect(again.outcomes.first?.succeeded == true && again.outcomes.first?.action.contains("0 unused units") == true)
+        #expect(fm.fileExists(atPath: debug + "/.fingerprint/serde-1111111111111111"))
+    }
+
+    @Test func staleUnitsInUseAreKept() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/shared"
+        try makeTargetDir(target)
+        let debug = target + "/debug"
+        try makeUnit(debug, "server", hash: "7777777777777777", days: 30)
+        try makeUnit(debug, "linked", hash: "8888888888888888", days: 30)
+        try makeUnit(debug, "old", hash: "9999999999999999", days: 30)
+        let inUse = InUseIndex(
+            runningExecutables: [], commandLinks: [(home + "/.local/bin/linked", debug + "/deps/liblinked-8888888888888888.rlib")],
+            referencingFiles: [(home + "/.claude.json", "{\"command\":\"\(debug)/build/server-7777777777777777/out/generated.rs\"}")]
+        )
+        let plan = CargoStaleArtifacts.plan(profile: debug, cutoff: Date().addingTimeInterval(-7 * 86_400),
+                                            inUse: CargoStaleArtifacts.usage(inUse, profile: debug))
+        #expect(plan.units.map(\.hash) == ["9999999999999999"] && plan.keptInUse == 2)
+        let report = scan([CacheDefinition(id: "t", title: "t", category: .build, safety: .regenerable, paths: [target],
+                                           fallback: .none, itemRule: .cargoProfiles(buildDirDepth: 0))], home: home, inUse: inUse)
+        #expect(report.item(id: "t/debug/stale")?.reason?.contains("2 more kept: in use") == true)
+    }
+
+    @Test func staleItemsCoverTemplatedBuildDirs() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let buildDir = home + "/.cargo/build/7b/07f560fc88d254"
+        try makeTargetDir(buildDir)
+        try makeUnit(buildDir + "/debug", "serde", hash: "1111111111111111", days: 30)
+        try write(home + "/.cargo/config.toml", "[build]\nbuild-dir = \"{cargo-cache-home}/build/{workspace-path-hash}\"\n")
+        let report = scan(CacheCatalog.cargoBuild(home: home, environment: [:], scanRoots: []), home: home)
+        let stale = try #require(report.item(id: "cargo-build-dir/7b/07f560fc88d254/debug/stale"))
+        #expect(stale.isPreselectable && report.allSafeIDs.contains(stale.id))
+        let targets = try CacheCleaner.targets(ids: [stale.id], in: report)
+        let result = CacheCleaner.clean(targets, mode: .delete, resolver: CommandResolver(searchPaths: []), home: home,
+                                        log: DeletionLog(path: home + "/log.jsonl"))
+        #expect(result.outcomes.first?.succeeded == true, "\(result.outcomes.first?.error ?? "")")
+        #expect(!fm.fileExists(atPath: buildDir + "/debug/deps/libserde-1111111111111111.rlib"))
+        #expect(fm.fileExists(atPath: buildDir + "/debug/deps/libapp-1.rlib"))
+    }
+
+    @Test func itemsFromOlderReportsHaveNoStaleDays() throws {
+        let json = #"{"id":"t/debug/incremental","entryID":"t","name":"debug/incremental","path":"/t/debug/incremental","bytes":10,"hardlinkedBytes":0,"isRecommended":true}"#
+        #expect(try JSONDecoder().decode(CacheItem.self, from: Data(json.utf8)).staleAfterDays == nil)
+    }
+
     // MARK: Lock & in use
 
     @Test func runningBuildLockSkipsTheItem() throws {

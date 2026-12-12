@@ -35,6 +35,9 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
     /// Offered only to be ticked on its own (a Cargo profile's `deps/`: a full rebuild): never recommended,
     /// so never part of a row, group, page or "all safe" selection.
     public let isManualPick: Bool
+    /// Set on a Cargo profile's stale-artifacts item: it removes, inside the profile at `path`, only the
+    /// units unused for this many days, never the profile itself.
+    public let staleAfterDays: Int?
 
     public var isCleanable: Bool { blockedReason == nil }
 
@@ -46,7 +49,7 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         id: String, entryID: String, name: String, path: String, bytes: Int64, hardlinkedBytes: Int64,
         lastUsedAt: Date?, isRecommended: Bool, isPreselectable: Bool = false, reason: String?,
         blockedReason: String? = nil, lockFile: String? = nil, foreignEntries: [String] = [],
-        isManualPick: Bool = false
+        isManualPick: Bool = false, staleAfterDays: Int? = nil
     ) {
         self.id = id
         self.entryID = entryID
@@ -62,13 +65,14 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
         self.lockFile = lockFile
         self.foreignEntries = foreignEntries
         self.isManualPick = isManualPick
+        self.staleAfterDays = staleAfterDays
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries, isManualPick
+        case id, entryID, name, path, bytes, hardlinkedBytes, lastUsedAt, isRecommended, isPreselectable, reason, blockedReason, lockFile, foreignEntries, isManualPick, staleAfterDays
     }
 
-    /// Reports saved by older versions have no `isPreselectable` (treat it as false) nor `foreignEntries` / `isManualPick`.
+    /// Reports saved by older versions have no `isPreselectable` (treat it as false) nor `foreignEntries` / `isManualPick` / `staleAfterDays`.
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -85,13 +89,15 @@ public struct CacheItem: Sendable, Codable, Identifiable, Equatable {
             blockedReason: try container.decodeIfPresent(String.self, forKey: .blockedReason),
             lockFile: try container.decodeIfPresent(String.self, forKey: .lockFile),
             foreignEntries: try container.decodeIfPresent([String].self, forKey: .foreignEntries) ?? [],
-            isManualPick: try container.decodeIfPresent(Bool.self, forKey: .isManualPick) ?? false
+            isManualPick: try container.decodeIfPresent(Bool.self, forKey: .isManualPick) ?? false,
+            staleAfterDays: try container.decodeIfPresent(Int.self, forKey: .staleAfterDays)
         )
     }
 
-    /// Whether this item lies inside `other` (a different, enclosing item).
+    /// Whether this item lies inside `other` (a different, enclosing item). A stale-artifacts item encloses
+    /// nothing: it removes only some files of its profile.
     func isNested(in other: CacheItem) -> Bool {
-        path.hasPrefix(other.path + "/")
+        other.staleAfterDays == nil && path.hasPrefix(other.path + "/")
     }
 }
 
