@@ -12,8 +12,11 @@ import Foundation
 /// modification time, so a fingerprint Cargo wrote once and reads on every no-op build keeps the time of
 /// its first read. Each scan therefore *arms* the unit's files (access time set just below the
 /// modification time, which stays) and records when; a later read by Cargo, rustc, the dynamic loader or
-/// an `exec` moves the access time past the modification time again. A unit is unused only when it was
-/// armed at least N days ago, none of its files was read since, and none was rewritten since.
+/// an `exec` moves the access time past the modification time again. The arming time is also written into
+/// the access time itself (its nanoseconds), so the record and the disk must agree: a unit is unused only
+/// when every file still carries exactly the access time it was armed with at the recorded time, that was
+/// at least N days ago, and nothing was rewritten since. Any disagreement (a record restored from an old
+/// copy, two scans arming at once) reads as used.
 enum CargoStaleArtifacts {
     static let defaultDays = 7
 
@@ -38,8 +41,15 @@ enum CargoStaleArtifacts {
         let accessed: Int64
         let modified: Int64
 
-        /// Read since it was last armed (or never armed).
-        var wasRead: Bool { accessed >= modified }
+        /// Still exactly as armed at `armedAt`: not read, not rewritten, armed at that very time.
+        func isArmed(at armedAt: Int64) -> Bool { accessed == CargoStaleArtifacts.armedAccessTime(modified: modified, armedAt: armedAt) }
+    }
+
+    /// The access time arming at `armedAt` (seconds) gives a file: one second below its modification
+    /// time, with the arming time in the nanoseconds. Always below the modification time, so the next
+    /// read moves it.
+    static func armedAccessTime(modified: Int64, armedAt: Int64) -> Int64 {
+        (modified / 1_000_000_000 - 1) * 1_000_000_000 + armedAt % 1_000_000_000
     }
 
     struct Unit {
@@ -49,7 +59,10 @@ enum CargoStaleArtifacts {
         /// Latest modification of any file or directory of the unit, in nanoseconds.
         var latestModification: Int64 = 0
 
-        var wasRead: Bool { files.contains(where: \.wasRead) }
+        /// Every file as armed at `armedAt`, and nothing of the unit modified since.
+        func isArmed(at armedAt: Int64) -> Bool {
+            latestModification < armedAt * 1_000_000_000 && files.allSatisfy { $0.isArmed(at: armedAt) }
+        }
     }
 
     struct Plan {
@@ -137,7 +150,7 @@ enum CargoStaleArtifacts {
     /// Whether the unit, armed at `armedAt` (seconds since 1970), went unused since and that was before `cutoff`.
     static func isUnused(_ unit: Unit, armedAt: Int64?, cutoff: Date) -> Bool {
         guard let armedAt, armedAt <= Int64(cutoff.timeIntervalSince1970) else { return false }
-        return !unit.wasRead && unit.latestModification < armedAt * 1_000_000_000
+        return unit.isArmed(at: armedAt)
     }
 
     /// The units unused since `cutoff`. `inUse(relative)` tells whether something runs or links
@@ -178,36 +191,57 @@ enum CargoStaleArtifacts {
             return records
         }
 
-        func save(home: String) {
-            let path = Self.path(home: home)
+        /// Writes `profiles` into the records on disk, holding an flock so concurrent scans (the app and the
+        /// CLI) do not lose each other's updates: per unit the newest arming time wins, units a profile no
+        /// longer has are forgotten. Returns the records now on disk for those profiles; nil when they could
+        /// not be written, and then nothing may be armed.
+        static func merge(_ profiles: [String: [String: Int64]], home: String) -> [String: [String: Int64]]? {
+            let path = path(home: home)
             try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-            guard let data = try? JSONEncoder().encode(self) else { return }
-            try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            let descriptor = open(path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard descriptor >= 0 else { return nil }
+            defer { close(descriptor) }
+            guard flock(descriptor, LOCK_EX) == 0 else { return nil }
+            var records = load(home: home)
+            var merged: [String: [String: Int64]] = [:]
+            for (profile, units) in profiles {
+                let onDisk = records.profiles[profile] ?? [:]
+                merged[profile] = units.reduce(into: [:]) { result, unit in result[unit.key] = max(unit.value, onDisk[unit.key] ?? 0) }
+                records.profiles[profile] = merged[profile]
+            }
+            guard let data = try? JSONEncoder().encode(records),
+                  (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil else { return nil }
+            return merged
         }
     }
 
-    /// Arms every unit that is not unused yet and was read, rewritten or never armed: its files get an
-    /// access time just below their modification time (which stays). Returns the profile's new records;
-    /// units that are gone are forgotten.
-    static func arm(_ units: [String: Unit], records: [String: Int64], unused: Set<String>, now: Date) -> [String: Int64] {
+    /// The arming records for a profile after this scan: units still exactly as armed keep their time,
+    /// the others (read, rewritten, new, or out of step with the record) are armed `now`. Units that are gone
+    /// are forgotten. Nothing is written here.
+    static func armingRecords(_ units: [String: Unit], records: [String: Int64], now: Date) -> [String: Int64] {
         let seconds = Int64(now.timeIntervalSince1970)
-        var armed: [String: Int64] = [:]
-        for unit in units.values {
-            if let armedAt = records[unit.hash], unused.contains(unit.hash)
-                || (!unit.wasRead && unit.latestModification < armedAt * 1_000_000_000) {
-                armed[unit.hash] = armedAt
-                continue
+        return units.values.reduce(into: [:]) { result, unit in
+            if let armedAt = records[unit.hash], unit.isArmed(at: armedAt) {
+                result[unit.hash] = armedAt
+            } else {
+                result[unit.hash] = seconds
             }
-            for file in unit.files where file.wasRead {
-                let below = file.modified - 1_000_000_000
-                var times = [timespec(tv_sec: Int(below / 1_000_000_000), tv_nsec: Int(below % 1_000_000_000)),
+        }
+    }
+
+    /// Arms the files of every unit not already armed at its recorded time. Call only once `records` are
+    /// on disk: a file armed for a time the records do not hold would read as used, never as unused.
+    static func arm(_ units: [String: Unit], records: [String: Int64]) {
+        for unit in units.values {
+            guard let armedAt = records[unit.hash], !unit.isArmed(at: armedAt) else { continue }
+            for file in unit.files where !file.isArmed(at: armedAt) {
+                let accessed = armedAccessTime(modified: file.modified, armedAt: armedAt)
+                var times = [timespec(tv_sec: Int(accessed / 1_000_000_000), tv_nsec: Int(accessed % 1_000_000_000)),
                              timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT))]
-                // A file that cannot be armed keeps looking read: its unit is armed again next time, never removed.
+                // A file that cannot be armed reads as used: its unit is armed again next time, never removed.
                 _ = utimensat(AT_FDCWD, file.path, &times, AT_SYMLINK_NOFOLLOW)
             }
-            armed[unit.hash] = seconds
         }
-        return armed
     }
 
     // MARK: In use
@@ -238,6 +272,14 @@ enum CargoStaleArtifacts {
     /// `deps/app-1/x/y` → `deps/app-1`.
     private static func unitPath(_ relative: String) -> String {
         relative.split(separator: "/", maxSplits: 2, omittingEmptySubsequences: false).prefix(2).joined(separator: "/")
+    }
+
+    /// The profile's own `.cargo-lock` (a regular file, not a link), which Cargo holds while building into
+    /// it; never a lock of the directory above.
+    static func lockFile(of profile: String) -> String? {
+        var info = stat()
+        let path = profile + "/.cargo-lock"
+        return lstat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG ? path : nil
     }
 
     /// What the profile's folders say about being Cargo's own; nil when every present one is.

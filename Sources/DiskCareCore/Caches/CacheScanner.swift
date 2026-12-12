@@ -216,8 +216,9 @@ public enum CacheScanner {
         var items: [CacheItem] = []
         // Arming writes access times: never in a measurement run.
         let mayArm = guardrail.refusal == nil
-        var arming = CargoStaleArtifacts.ArmingRecords.load(home: home)
-        defer { if mayArm { arming.save(home: home) } }
+        let arming = CargoStaleArtifacts.ArmingRecords.load(home: home)
+        var toArm: [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])] = [:]
+        defer { if mayArm { armProfiles(toArm, home: home) } }
         for root in roots {
             let buildDirs = buildDirDepth == 0 ? [root] : index.descendants(of: root, depth: buildDirDepth)
             for buildDir in buildDirs {
@@ -255,9 +256,9 @@ public enum CacheScanner {
                     }
 
                     parts.append(staleItem(
-                        definition, profilePath: profilePath, relative: relative, lock: lock,
+                        definition, profilePath: profilePath, relative: relative,
                         blocker: dirProblem ?? CargoStaleArtifacts.folderProblem(profilePath),
-                        inUse: inUse, now: now, days: staleDays, arming: &arming, mayArm: mayArm
+                        inUse: inUse, now: now, days: staleDays, records: arming.profiles[profilePath] ?? [:], toArm: &toArm
                     ))
 
                     if let incremental = index.node(at: profilePath + "/incremental") {
@@ -295,20 +296,20 @@ public enum CacheScanner {
         return items
     }
 
-    /// A profile's unused units (`<profile>/stale`). Arms the units after measuring them, so the next scans
+    /// A profile's unused units (`<profile>/stale`). Queues the units for arming (`toArm`), so the next scans
     /// see which ones Cargo still reads; until the profile has been watched for `days` nothing is suggested.
+    /// Needs the profile's own `.cargo-lock`: the one Cargo holds while building into it.
     static func staleItem(
-        _ definition: CacheDefinition, profilePath: String, relative: String, lock: String?, blocker: String?,
-        inUse: InUseIndex, now: Date, days: Int, arming: inout CargoStaleArtifacts.ArmingRecords, mayArm: Bool
+        _ definition: CacheDefinition, profilePath: String, relative: String, blocker: String?, inUse: InUseIndex, now: Date, days: Int,
+        records: [String: Int64], toArm: inout [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])]
     ) -> CacheItem {
-        let blocker = blocker ?? (lock == nil ? "no .cargo-lock: cannot make sure no build runs while cleaning" : nil)
+        let lock = CargoStaleArtifacts.lockFile(of: profilePath)
+        let blocker = blocker ?? (lock == nil ? "no .cargo-lock in the profile: cannot make sure no build runs while cleaning" : nil)
         let units = CargoStaleArtifacts.survey(profile: profilePath)
-        let records = arming.profiles[profilePath] ?? [:]
         let cutoff = now.addingTimeInterval(-TimeInterval(days) * 86_400)
         let plan = CargoStaleArtifacts.plan(units, armedAt: records, cutoff: cutoff, inUse: CargoStaleArtifacts.usage(inUse, profile: profilePath))
-        if mayArm && blocker == nil {
-            let unused = Set(units.values.filter { CargoStaleArtifacts.isUnused($0, armedAt: records[$0.hash], cutoff: cutoff) }.map(\.hash))
-            arming.profiles[profilePath] = CargoStaleArtifacts.arm(units, records: records, unused: unused, now: now)
+        if blocker == nil {
+            toArm[profilePath] = (units, CargoStaleArtifacts.armingRecords(units, records: records, now: now))
         }
 
         var notes: [String]
@@ -326,6 +327,19 @@ public enum CacheScanner {
             isRecommended: plan.freedBytes > 0, isPreselectable: true, reason: notes.joined(separator: "; "),
             blockedReason: blocker, lockFile: lock, staleAfterDays: days, staleBytesByFolder: plan.freedBytesByFolder
         )
+    }
+
+    /// Writes the new arming times first (merged with what other processes recorded), then arms the files
+    /// with the times now on disk; if the records cannot be written nothing is armed. FSEvents is told to
+    /// ignore the profiles meanwhile: only access times change there.
+    static func armProfiles(_ profiles: [String: (units: [String: CargoStaleArtifacts.Unit], records: [String: Int64])], home: String) {
+        guard !profiles.isEmpty, let merged = CargoStaleArtifacts.ArmingRecords.merge(profiles.mapValues(\.records), home: home) else { return }
+        for (profile, entry) in profiles {
+            guard let records = merged[profile] else { continue }
+            FSEventsWatcher.ignoreOwnChanges(under: profile) {
+                CargoStaleArtifacts.arm(entry.units, records: records)
+            }
+        }
     }
 
     struct ItemCandidate {
