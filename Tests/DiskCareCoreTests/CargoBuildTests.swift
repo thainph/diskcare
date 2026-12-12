@@ -513,6 +513,34 @@ import Testing
         #expect(known.allSafeIDs.isEmpty, "re-downloads are never preselected")
     }
 
+    @Test func leftoverSharedTargetStaysMeasuredAndWholeProfilesAreRecommended() throws {
+        let home = try makeHome()
+        defer { try? fm.removeItem(atPath: home) }
+        let target = home + "/.cargo/target-shared"
+        try makeTargetDir(target)
+        // Still configured (doctor's line not reverted yet): a regular shared dir.
+        try write(home + "/.cargo/config.toml", "[build]\ntarget-dir = \"\(target)\"  # shared by all projects (added by diskcare doctor)\n")
+        #expect(CargoBuildLocator.locate(home: home, environment: [:]).map(\.isLeftover) == [false])
+
+        try write(home + "/.cargo/config.toml", "[net]\nretry = 3\n")
+        let locations = CargoBuildLocator.locate(home: home, environment: [:])
+        #expect(locations.map(\.path) == [target] && locations.first?.isLeftover == true)
+        let definition = try #require(CacheCatalog.definitions(environment: [:], home: home).first { $0.paths == [target] })
+        #expect(definition.id == "cargo-target-shared" && definition.isLeftoverBuildDir)
+        let report = scan([definition], home: home)
+        let debug = try #require(report.item(id: "cargo-target-shared/debug"))
+        #expect(debug.isRecommended && debug.isPreselectable)
+        #expect(debug.reason?.contains("no build uses this dir") == true)
+
+        // The doctor reports it as a leftover, not as a configured shared dir.
+        let result = CargoBuildCacheCheck().evaluate(DoctorContext(home: home, environment: [:], runCommand: { _, _, _ in nil }, measureSizes: false))
+        #expect(result.status == .info && result.details.contains { $0.contains("left over") })
+
+        // Without Cargo's CACHEDIR.TAG the path is not taken for a build dir.
+        try fm.removeItem(atPath: target + "/CACHEDIR.TAG")
+        #expect(CargoBuildLocator.locate(home: home, environment: [:]).isEmpty)
+    }
+
     // MARK: Doctor configures it → DiskCare measures it
 
     @Test func everyLocationDoctorConfiguresIsCatalogued() throws {

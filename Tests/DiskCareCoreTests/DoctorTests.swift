@@ -279,6 +279,34 @@ import Testing
         #expect(CargoConfig.removingDoctorBuildDirs("[build]\n# mine\ntarget-dir = \"/t\" \(marker)\n")?.text == "[build]\n# mine\n")
     }
 
+    @Test func cargoConfigHandlesCRLFLineEndings() throws {
+        let marker = "# (added by diskcare doctor)"
+        #expect(CargoConfig.targetDir(in: "[build]\r\ntarget-dir = \"/t\"\r\n") == "/t")
+        let reverted = try #require(CargoConfig.removingDoctorBuildDirs("[net]\r\nretry = 3\r\n\r\n[build]\r\ntarget-dir = \"/t\" \(marker)\r\n"))
+        #expect(reverted.text == "[net]\r\nretry = 3\r\n")
+        // The wrapper joins the existing table instead of adding a second `[build]` Cargo would reject.
+        #expect(CargoConfig.merged("[build]\r\njobs = 8\r\n", key: "rustc-wrapper", value: "/s", comment: "c")
+                == "[build]\r\nrustc-wrapper = \"/s\"  # c\r\njobs = 8\r\n")
+        #expect(CargoConfig.merged("[net]\r\nretry = 3\r\n", key: "rustc-wrapper", value: "/s", comment: "c")
+                == "[net]\r\nretry = 3\r\n\r\n[build]\r\nrustc-wrapper = \"/s\"  # c\r\n")
+    }
+
+    @Test func cargoRevertFollowUpNamesTheResolvedDir() throws {
+        let home = try TempHome()
+        let check = CargoBuildCacheCheck()
+        try home.write(".cargo/config.toml", "[build]\n\(doctorAddedTargetDir("rel/shared"))\n")
+        let relative = try #require(try check.proposedChange(context(home)))
+        #expect(relative.followUp.first?.contains("rm -rf '\(home.path)/rel/shared'") == true)
+        #expect(relative.followUp.first?.contains("under Caches") == false, "only the well-known dir stays measured")
+
+        // Cargo does not expand `~`: the dir really is named `~`, below the dir containing CARGO_HOME.
+        try home.write(".cargo/config.toml", "[build]\n\(doctorAddedTargetDir("~/shared"))\n")
+        #expect(try check.proposedChange(context(home))?.followUp.first?.contains("rm -rf '\(home.path)/~/shared'") == true)
+
+        try home.write(".cargo/config.toml", "[build]\n\(doctorAddedTargetDir(home.path + "/.cargo/target-shared"))\n")
+        #expect(try check.proposedChange(context(home))?.followUp.first?.contains("under Caches") == true)
+    }
+
     @Test func cargoWarnsWhenTheSharedDirGrowsFast() throws {
         let home = try TempHome()
         let target = home.path + "/shared"
@@ -286,57 +314,86 @@ import Testing
         try home.write(".cargo/config.toml", "[build]\ntarget-dir = \"\(target)\"\n")
         let gb: Int64 = 1_000_000_000
         let now = Date()
-        func growth(_ delta: Int64, _ id: String = "cargo-target-shared") -> GrowthSource {
-            GrowthSource(origin: .cache, name: id, kind: nil, bytesThen: 10 * gb, bytesNow: 10 * gb + delta,
+        func growth(_ delta: Int64) -> GrowthSource {
+            GrowthSource(origin: .cache, name: "cargo-target-shared", kind: nil, bytesThen: 10 * gb, bytesNow: 10 * gb + delta,
                          since: now.addingTimeInterval(-19 * 3_600), until: now)
         }
-        func evaluate(_ growth: [GrowthSource]) -> CheckResult {
+        func evaluate(_ growth: [String: GrowthSource]) -> CheckResult {
             var withGrowth = context(home)
             withGrowth.cacheGrowth = growth
             return CargoBuildCacheCheck().evaluate(withGrowth)
         }
 
-        #expect(evaluate([]).status == .info)
-        #expect(evaluate([growth(5 * gb)]).status == .info, "below the threshold")
-        #expect(evaluate([growth(30 * gb, "npm")]).status == .info, "another cache")
-        let fast = evaluate([growth(30 * gb)])
+        #expect(evaluate([:]).status == .info)
+        #expect(evaluate([target: growth(5 * gb)]).status == .info, "below the threshold")
+        #expect(evaluate([home.path + "/other": growth(30 * gb)]).status == .info, "another dir")
+        let fast = evaluate([target: growth(30 * gb)])
         #expect(fast.status == .warning && !fast.isAutoFixable)
         #expect(fast.finding.contains("grew 30") && fast.finding.contains("in 19 h"))
         #expect(fast.details.contains { $0.contains("grew 30") })
 
-        // Measured smaller than before the growth: cleaned since, or another dir under the same id.
+        // Measured smaller than before the growth: cleaned since.
         var measured = context(home)
-        measured.cacheGrowth = [growth(30 * gb)]
-        measured.cacheReport = CacheReport(scannedAt: now, durationSeconds: 0, entries: [CacheEntry(
-            id: "cargo-target-shared", title: "t", category: .build, safety: .regenerable, paths: [target], bytes: gb,
-            hardlinkedBytes: 0, files: 1, lastModifiedAt: nil, method: .deleteContents, command: nil, nativeCommand: nil,
-            fallback: .deleteContents, note: nil, items: []
-        )])
+        measured.cacheGrowth = [target: growth(30 * gb)]
+        measured.cacheReport = CacheReport(scannedAt: now, durationSeconds: 0, entries: [cacheEntry("cargo-target-shared", path: target, bytes: gb)])
         #expect(CargoBuildCacheCheck().evaluate(measured).status == .info)
     }
 
-    @Test func recentCacheGrowthComesFromCacheScansOfTheLastDay() throws {
+    private func cacheEntry(_ id: String, path: String, bytes: Int64) -> CacheEntry {
+        CacheEntry(
+            id: id, title: id, category: .build, safety: .regenerable, paths: [path], bytes: bytes,
+            hardlinkedBytes: 0, files: 1, lastModifiedAt: nil, method: .deleteContents, command: nil, nativeCommand: nil,
+            fallback: .deleteContents, note: nil, items: []
+        )
+    }
+
+    private func historyStore() throws -> (store: HistoryStore, directory: String) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("diskcare-doctor-history-\(UUID().uuidString)").path
+        return (try HistoryStore(path: directory + "/history.sqlite"), directory)
+    }
+
+    @Test func recentCacheGrowthComesFromCacheScansOfTheLastDay() throws {
+        let (store, directory) = try historyStore()
         defer { try? FileManager.default.removeItem(atPath: directory) }
-        let store = try HistoryStore(path: directory + "/history.sqlite")
         let gb: Int64 = 1_000_000_000
         let now = Date()
         func record(hoursAgo: Double, _ bytes: Int64) throws {
-            let entry = CacheEntry(
-                id: "cargo-target-shared", title: "t", category: .build, safety: .regenerable, paths: ["/t"], bytes: bytes,
-                hardlinkedBytes: 0, files: 1, lastModifiedAt: nil, method: .deleteContents, command: nil, nativeCommand: nil,
-                fallback: .deleteContents, note: nil, items: []
-            )
-            _ = try store.record(caches: CacheReport(scannedAt: now.addingTimeInterval(-hoursAgo * 3_600), durationSeconds: 0, entries: [entry]))
+            try store.record(caches: CacheReport(scannedAt: now.addingTimeInterval(-hoursAgo * 3_600), durationSeconds: 0,
+                                                 entries: [cacheEntry("cargo-target-shared", path: "/t", bytes: bytes)]))
         }
         #expect(DoctorContext.recentCacheGrowth(nil).isEmpty)
         try record(hoursAgo: 24 * 10, 10 * gb)
         try record(hoursAgo: 1, 150 * gb)
         #expect(DoctorContext.recentCacheGrowth(store, now: now).isEmpty, "ten days of growth is not sudden")
         try record(hoursAgo: 30, 120 * gb)
-        let growth = try #require(DoctorContext.recentCacheGrowth(store, now: now).first)
+        let growth = try #require(DoctorContext.recentCacheGrowth(store, now: now)["/t"])
         #expect(growth.name == "cargo-target-shared" && growth.delta == 30 * gb)
         #expect(DoctorContext.recentCacheGrowth(store, now: now.addingTimeInterval(3 * 86_400)).isEmpty, "measured too long ago")
+    }
+
+    @Test func recentCacheGrowthMatchesPathsAndSkipsRefills() throws {
+        let (store, directory) = try historyStore()
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let gb: Int64 = 1_000_000_000
+        let now = Date()
+        func record(hoursAgo: Double, _ entries: [CacheEntry]) throws {
+            try store.record(caches: CacheReport(scannedAt: now.addingTimeInterval(-hoursAgo * 3_600), durationSeconds: 0, entries: entries))
+        }
+        try record(hoursAgo: 50, [cacheEntry("cargo-target-shared", path: "/t", bytes: 200 * gb)])
+        // Cleaned; `-2` measures /a for now.
+        try record(hoursAgo: 30, [
+            cacheEntry("cargo-target-shared", path: "/t", bytes: 10 * gb), cacheEntry("cargo-target-shared-2", path: "/a", bytes: 5 * gb),
+            cacheEntry("cargo-target-shared-3", path: "/c", bytes: 1 * gb),
+        ])
+        try record(hoursAgo: 1, [
+            cacheEntry("cargo-target-shared", path: "/t", bytes: 40 * gb),      // refill after the clean
+            cacheEntry("cargo-target-shared-2", path: "/b", bytes: 40 * gb),    // same id, another dir
+            cacheEntry("cargo-target-shared-4", path: "/new", bytes: 30 * gb),  // not measured before
+            cacheEntry("cargo-target-shared-3", path: "/c", bytes: 31 * gb),
+        ])
+        let growth = DoctorContext.recentCacheGrowth(store, now: now)
+        #expect(Array(growth.keys) == ["/c"])
+        #expect(growth["/c"]?.delta == 30 * gb)
     }
 
     // MARK: Node / system
