@@ -15,9 +15,11 @@ Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `deb
   first read, so each scan "arms" units (access time set just below the modification time, contents and
   mtime untouched) and only a unit armed 7+ days ago and not read since counts as unused: nothing is
   offered during a profile's first 7 days. Recommended and preselected like `incremental`; whole-profile
-  parts stay manual.
+  parts stay manual. Arm times are saved (merged under a file lock) before any access time is touched and
+  also encoded in the access time, so any mismatch counts as used; only the profile's own `.cargo-lock` counts.
 - `~/.cargo/target-shared` left behind with no config pointing to it is still listed under Caches, marked
-  unused, with its whole profiles recommended.
+  unused; a profile is recommended only when nothing was written to it for 14 days (something outside the
+  configs DiskCare reads, e.g. an IDE or direnv, may still build into it).
 - Doctor warns when a shared Cargo build dir grew more than 20 GB within about a day, matched by path in
   the history (schema v6), besides the 15 GB size warning; a refill after a recent clean is not flagged.
 
