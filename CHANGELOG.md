@@ -2,7 +2,7 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-12
 
 Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `debug/deps`, left by a
 `target-dir` an old `doctor --fix` had added).
