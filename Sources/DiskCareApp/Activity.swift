@@ -82,7 +82,14 @@ final class ActivityCenter {
     /// Newest first.
     private(set) var notices: [ActivityNotice] = []
     /// The notice whose details sheet is open.
-    var shownDetails: ActivityNotice?
+    var shownDetails: ActivityNotice? {
+        didSet {
+            // Its hide timer may have fired while the details were open: give it a fresh one on close.
+            guard let closed = oldValue, closed.id != shownDetails?.id, closed.autoHides,
+                  notices.contains(where: { $0.id == closed.id }) else { return }
+            scheduleHide(closed.id)
+        }
+    }
 
     // MARK: Running
 
@@ -118,11 +125,13 @@ final class ActivityCenter {
                 notices.removeLast()
             }
         }
-        guard notice.autoHides else { return }
-        let id = notice.id
+        if notice.autoHides { scheduleHide(notice.id) }
+    }
+
+    /// Hides a success after `successLifetime`, unless its details are open then (closing them reschedules).
+    private func scheduleHide(_ id: UUID) {
         Task { [weak self] in
             try? await Task.sleep(for: Self.successLifetime)
-            // Not while its details are being read.
             guard let self, shownDetails?.id != id else { return }
             dismiss(id)
         }
@@ -361,26 +370,46 @@ struct ActionSheetLayout<Content: View, Footer: View, Buttons: View>: View {
     }
 }
 
-/// Monospaced text that scrolls with the sheet and can be selected.
+/// Monospaced text that scrolls with the sheet and can be selected. Up to 256 KB of command output: only the
+/// last `maxLines` lines are shown (Copy in the details sheet copies everything), rendered lazily, and a
+/// single huge line is cut.
 struct MonospacedBlock: View {
-    let text: String
-    var diff = false
+    static let maxLineLength = 2_000
+
+    let diff: Bool
+    private let lines: [Substring]
+    private let hiddenLines: Int
+
+    init(text: String, diff: Bool = false, maxLines: Int = 500) {
+        self.diff = diff
+        let all = text.split(separator: "\n", omittingEmptySubsequences: false)
+        lines = Array(all.suffix(maxLines))
+        hiddenLines = all.count - lines.count
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                Text(line.isEmpty ? " " : String(line))
-                    .font(Theme.mono(11))
-                    .foregroundStyle(color(line))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .lineLimit(nil)
+        VStack(alignment: .leading, spacing: 6) {
+            if hiddenLines > 0 {
+                Text(L("Showing the last \(lines.count) lines; \(hiddenLines) earlier lines are left out (Copy copies everything).",
+                       "Chỉ hiện \(lines.count) dòng cuối; bỏ qua \(hiddenLines) dòng trước đó (Sao chép sẽ chép đủ)."))
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(lines.indices, id: \.self) { index in
+                    let line = lines[index]
+                    Text(line.isEmpty ? " " : line.count > Self.maxLineLength ? String(line.prefix(Self.maxLineLength)) + " …" : String(line))
+                        .font(Theme.mono(11))
+                        .foregroundStyle(color(line))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .textSelection(.enabled)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentSurface(cornerRadius: 10)
         }
-        .textSelection(.enabled)
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentSurface(cornerRadius: 10)
     }
 
     private func color(_ line: Substring) -> Color {
