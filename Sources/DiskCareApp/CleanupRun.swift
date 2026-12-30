@@ -101,7 +101,8 @@ extension AppModel {
     /// Cleans what the review listed: Docker, then projects, then caches, off the main thread. Progress is
     /// shown live; "Stop" skips what has not started. Afterwards the reports are updated locally and only
     /// what was cleaned is measured again (no full rescan: the schedule keeps doing those).
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil) {
+    /// - Parameter title: names a run the user did not review (e.g. "Auto-clean") in its notice (`CleanupResult.title`).
+    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil, title: String? = nil) {
         let socketPath = dockerReport?.socketPath
         let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
         // Never while a scan runs: it would replace the report with what it measured before the deletions.
@@ -146,7 +147,7 @@ extension AppModel {
                 return (projects, caches, docker)
             }.value
             events.flush()
-            await finishCleanup(projects: outcomes, caches: cacheResult.outcomes, docker: dockerOutcomes, total: items.count, mode: mode, freeBefore: before)
+            await finishCleanup(projects: outcomes, caches: cacheResult.outcomes, docker: dockerOutcomes, total: items.count, mode: mode, freeBefore: before, title: title)
         }
     }
 
@@ -157,7 +158,7 @@ extension AppModel {
     }
 
     private func finishCleanup(
-        projects: [CleanupOutcome], caches: [CacheCleanOutcome], docker: [DockerCleanupOutcome], total: Int, mode: CleanupMode, freeBefore: Int64?
+        projects: [CleanupOutcome], caches: [CacheCleanOutcome], docker: [DockerCleanupOutcome], total: Int, mode: CleanupMode, freeBefore: Int64?, title: String?
     ) async {
         // Show the cleaned state right away: drop what is gone from the reports, measure free space.
         if !projects.isEmpty {
@@ -178,7 +179,7 @@ extension AppModel {
         let freed = freeBefore.flatMap { before in space.map { $0.availableBytes - before } }
         cleanupResult = CleanupResult(
             cleaned: attempted - failures.count, total: total, skipped: total - attempted, freedBytes: freed,
-            movedToTrash: mode == .trash, failures: failures.map { (title: $0.0, error: $0.1) }
+            movedToTrash: mode == .trash, failures: failures.map { (title: $0.0, error: $0.1) }, title: title
         )
         cleanupProgress = nil
         cleanupControls = []

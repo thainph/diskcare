@@ -140,6 +140,16 @@ final class ActivityCenter {
         shownDetails = notice
     }
 
+    /// At most `limit` notices for the bottom bar, newest on top. When some must wait, those asking for the
+    /// user (errors, warnings, next steps) are kept before successes that hide on their own anyway.
+    func visibleNotices(limit: Int) -> [ActivityNotice] {
+        guard notices.count > limit else { return notices }
+        let kept = Set(notices.indices.sorted { a, b in
+            (notices[a].autoHides ? 1 : 0, a) < (notices[b].autoHides ? 1 : 0, b)
+        }.prefix(limit))
+        return notices.indices.filter(kept.contains).map { notices[$0] }
+    }
+
     /// The newest notice, for one-line places.
     var latest: ActivityNotice? { notices.first }
 }
@@ -154,17 +164,24 @@ extension ActivityNotice {
 
 // MARK: Bottom bar
 
-/// The bottom of the window, top to bottom: notices (newest on top, at most three), running actions
-/// (cleanup progress with Stop, commands with their latest output line), then the page's selection bar.
-/// A running cleanup replaces the selection bar: nothing can be picked while it runs.
+/// The bottom of the window, top to bottom: notices (newest on top), running actions (cleanup progress
+/// with Stop, commands with their latest output line), then the page's selection bar. Three notices show,
+/// two above a selection bar so the page keeps its room; the others wait (`visibleNotices`). A running cleanup
+/// replaces the selection bar: nothing can be picked while it runs.
 struct ActivityStack<Selection: View>: View {
+    static var noticesAboveSelection: Int { 2 }
+
     let model: AppModel
+    /// The page has a selection bar to show (`selection` renders it).
+    let showsSelection: Bool
     @ViewBuilder let selection: () -> Selection
 
     var body: some View {
         let activity = model.activity
+        let selectionShown = showsSelection && model.cleanupProgress == nil
+        let limit = selectionShown ? Self.noticesAboveSelection : ActivityCenter.maxNotices
         VStack(spacing: 8) {
-            ForEach(activity.notices) { notice in
+            ForEach(activity.visibleNotices(limit: limit)) { notice in
                 NoticeRow(activity: activity, notice: notice)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }

@@ -195,7 +195,27 @@ enum SnapshotDebug {
         model.reviewRequest = nil
         try? await Task.sleep(for: .seconds(1))
 
-        // (b) The bottom bar: a running command, three notices and the Caches selection under them.
+        // (a') A large Smart Clean review: the same projects plus the real Safe caches and Docker items without
+        // named volumes, grouped by source with subtotals.
+        var smart = ReviewRequest(title: L("Smart Clean · \(projects.count) items and more", "Dọn thông minh · \(projects.count) mục và hơn nữa"),
+                                  projects: projects, cacheTargets: SmartCleanPlanner.safeCacheTargets(model.caches.report),
+                                  note: L("Only what comes back by itself. Named Docker volumes are never included.",
+                                          "Chỉ những gì tự có lại. Không bao giờ gồm volume Docker có tên."))
+        let unusedImages = (0..<8).map { index in
+            DockerCleanupItem(action: .removeImage, target: "sha256:\(index)", label: "registry.example.com/team/service-\(index):2026-12-0\(index)",
+                              estimatedBytes: Int64(700_000_000 + index * 50_000_000))
+        }
+        let smartDocker = (try? JSONEncoder().encode([dockerItems[0]] + unusedImages)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
+        smart.docker = fake(["items": smartDocker, "skipped": [String: String]()])
+        smart.groupsBySource = true
+        model.reviewRequest = smart
+        try? await Task.sleep(for: .seconds(3))
+        if let sheet = window()?.attachedSheet { save(window: sheet, to: "\(prefix)-review-smart-large.png") }
+        model.reviewRequest = nil
+        try? await Task.sleep(for: .seconds(1))
+
+        // (b) The bottom bar: a running command, three notices (two shown above the Caches selection), then the
+        // same without a selection.
         model.activity.dismissAll()
         let task = model.activity.begin(L("Running: Install sccache", "Đang chạy: Cài sccache"), detail: "/opt/homebrew/bin/brew install sccache")
         model.activity.update(task, latestLine: "==> Pouring sccache--0.10.0.arm64_sequoia.bottle.tar.gz")
@@ -206,7 +226,8 @@ enum SnapshotDebug {
                                      details: ActivityDetails(title: L("Upgrade pnpm failed (exit 1)", "Nâng cấp pnpm không thành công (mã 1)"),
                                                               summary: "$ ~/Library/pnpm/pnpm self-update", output: output))
         model.activity.post(failure)
-        model.cleanupResult = CleanupResult(cleaned: 14, total: 14, skipped: 0, freedBytes: 6_300_000_000, movedToTrash: false, failures: [])
+        model.cleanupResult = CleanupResult(cleaned: 14, total: 14, skipped: 0, freedBytes: 6_300_000_000, movedToTrash: false, failures: [],
+                                            title: L("Auto-clean", "Tự động dọn"))
         var installed = ActivityNotice(style: .success, title: L("Done: Install sccache", "Đã xong: Cài sccache"),
                                        message: L("Next: turn it on for Cargo (build.rustc-wrapper).", "Bước tiếp: bật cho Cargo (build.rustc-wrapper)."))
         installed.action = ActivityNotice.Action(title: L("Turn on for Cargo", "Bật cho Cargo")) {}
@@ -216,6 +237,9 @@ enum SnapshotDebug {
         model.selectedSection = .caches
         try? await Task.sleep(for: .seconds(2))
         save(window: window(), to: "\(prefix)-activity-bar.png")
+        model.caches.selection = []
+        try? await Task.sleep(for: .seconds(1.5))
+        save(window: window(), to: "\(prefix)-activity-bar-no-selection.png")
         model.caches.selection = previous
 
         // (c) Details of the failure.

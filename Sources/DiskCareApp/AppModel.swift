@@ -559,7 +559,7 @@ final class AppModel {
     /// After an automatic scan, with "Automatically clean Safe items" on: cleans Safe caches and the Docker
     /// build cache through `cleanReviewed`, without a review (nothing else: no build folders, worktrees,
     /// images or volumes). Only when idle, at least `autoCleanMinimumBytes` and once a day; follows
-    /// Move to Trash. Ends with a notification and a log line.
+    /// Move to Trash. Ends with a notification, an "Auto-clean" notice in the activity center and a log line.
     func autoCleanSafeIfDue(now: Date = Date()) {
         guard settings.autoCleanSafe, !isCleaning, !isScanning, reviewRequest == nil,
               SnapshotDebug.directory == nil, !MeasureDebug.isEnabled else { return }
@@ -571,7 +571,8 @@ final class AppModel {
             DiskCareLog.cleanup.info("Auto-clean skipped: \(planned, privacy: .public) bytes of Safe items")
             return
         }
-        cleanReviewed(projects: [], caches: plan.cacheTargets, docker: plan.docker)
+        // Also a notice in the window (bottom bar, Overview, menu), titled so it is not taken for a reviewed cleanup.
+        cleanReviewed(projects: [], caches: plan.cacheTargets, docker: plan.docker, title: L("Auto-clean", "Tự động dọn"))
         guard isCleaning else { return }  // refused (destructive actions off, Docker gone…)
         UserDefaults.standard.set(now, forKey: Self.lastAutoClean)
         let items = plan.cacheTargets.count + (plan.docker?.items.count ?? 0)

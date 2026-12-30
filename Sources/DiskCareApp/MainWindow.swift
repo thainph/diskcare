@@ -268,8 +268,9 @@ private struct BottomBar: View {
     let section: MainSection
 
     var body: some View {
-        ActivityStack(model: model) {
-            if model.reviewRequest == nil, let selection = model.pageSelection(section) {
+        let selection = model.reviewRequest == nil ? model.pageSelection(section) : nil
+        ActivityStack(model: model, showsSelection: selection != nil) {
+            if let selection {
                 SelectionBar(model: model, section: section, selection: selection)
             }
         }
