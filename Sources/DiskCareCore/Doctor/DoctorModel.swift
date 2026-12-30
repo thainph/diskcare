@@ -92,6 +92,9 @@ public struct DoctorContext: Sendable {
     public var runCommand: CommandRunner
     /// Measure directory sizes (e.g. the pnpm store); off in tests.
     public var measureSizes: Bool
+    /// Look for tools (sccache, brew, pnpm, docker) in the usual install locations too, not only on
+    /// `environment`'s PATH; off in tests, so what is installed on the machine does not change results.
+    public var searchesStandardLocations: Bool
 
     public init(
         home: String = NSHomeDirectory(),
@@ -100,7 +103,8 @@ public struct DoctorContext: Sendable {
         cacheReport: CacheReport? = nil,
         cacheGrowth: [String: GrowthSource] = [:],
         runCommand: @escaping CommandRunner = ProcessRunner.run,
-        measureSizes: Bool = true
+        measureSizes: Bool = true,
+        searchesStandardLocations: Bool = true
     ) {
         self.home = home
         self.environment = environment
@@ -109,6 +113,12 @@ public struct DoctorContext: Sendable {
         self.cacheGrowth = cacheGrowth
         self.runCommand = runCommand
         self.measureSizes = measureSizes
+        self.searchesStandardLocations = searchesStandardLocations
+    }
+
+    /// First executable named `name` (`ProcessRunner.locate`).
+    func locate(_ name: String) -> String? {
+        ProcessRunner.locate(name, environment: environment, home: home, standardLocations: searchesStandardLocations)
     }
 
     /// How far back `recentCacheGrowth` looks.

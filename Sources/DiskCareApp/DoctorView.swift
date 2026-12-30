@@ -4,30 +4,29 @@ import Observation
 import SwiftUI
 
 /// Runs doctor checks off the main thread, applies auto-fixes and runs check actions after confirmation.
+/// Outcomes are posted to the app's `ActivityCenter`.
 @MainActor
 @Observable
 final class DoctorModel {
+    /// A fix or command waiting for the user in the doctor sheet (`DoctorConfirmationSheet`).
+    enum Confirmation: Identifiable {
+        case fix(checkID: String, change: ConfigChange)
+        case command(checkID: String, action: CheckAction)
+
+        var id: String {
+            switch self {
+            case .fix(let checkID, let change): "fix:\(checkID):\(change.path)"
+            case .command(let checkID, let action): "command:\(checkID):\(action.id)"
+            }
+        }
+    }
+
     private(set) var results: [CheckResult] = []
     private(set) var isRunning = false
-    private(set) var message: String?
-    private(set) var messageIsError = false
-    /// Fix awaiting confirmation.
-    var pendingChange: (checkID: String, change: ConfigChange)?
-    /// Command awaiting confirmation.
-    var pendingCommand: CheckAction?
-    /// Action currently running (its id), shown as a spinner on its button.
+    /// What the doctor sheet asks to confirm now.
+    var confirmation: Confirmation?
+    /// Action currently running (its id): its button is disabled, its progress is in the bottom bar.
     private(set) var runningActionID: String?
-
-    /// Drive the confirmation dialogs through key paths (see `AppModel` on closure bindings).
-    var isConfirmingFix: Bool {
-        get { pendingChange != nil }
-        set { if !newValue { pendingChange = nil } }
-    }
-
-    var isConfirmingCommand: Bool {
-        get { pendingCommand != nil }
-        set { if !newValue { pendingCommand = nil } }
-    }
 
     private var lastReportDate: Date?
     private var lastCaches: CacheReport?
@@ -54,62 +53,94 @@ final class DoctorModel {
         run(report: report, caches: caches)
     }
 
-    func proposeFix(_ checkID: String) {
+    func proposeFix(_ checkID: String, activity: ActivityCenter) {
         do {
             if let change = try Doctor.proposedChange(for: checkID) {
-                pendingChange = (checkID, change)
+                confirmation = .fix(checkID: checkID, change: change)
             } else {
-                show(L("Already configured.", "Đã được cấu hình."))
+                activity.post(ActivityNotice(style: .success, title: L("Already configured.", "Đã được cấu hình.")))
             }
         } catch {
-            show("\(error)", isError: true)
+            activity.post(ActivityNotice(style: .error, title: L("Cannot propose a fix", "Không đề xuất được cách sửa"), message: "\(error)",
+                                         details: ActivityDetails(title: L("Cannot propose a fix", "Không đề xuất được cách sửa"), output: "\(error)")))
         }
     }
 
-    func applyPendingFix(report: ScanReport?) {
-        guard let pending = pendingChange else { return }
-        pendingChange = nil
+    func applyFix(_ change: ConfigChange, report: ScanReport?, activity: ActivityCenter) {
+        confirmation = nil
         do {
-            let applied = try pending.change.apply()
-            show(L("Updated \(applied.path.abbreviatingHome)", "Đã cập nhật \(applied.path.abbreviatingHome)")
-                + (applied.backupPath.map { L(" (backup: \(URL(fileURLWithPath: $0).lastPathComponent))", " (bản sao lưu: \(URL(fileURLWithPath: $0).lastPathComponent))") } ?? "")
-                + (applied.followUp.first.map { L(". Next: \($0)", ". Bước tiếp: \($0)") } ?? ""))
+            let applied = try change.apply()
+            var parts: [String] = []
+            if let backup = applied.backupPath {
+                parts.append(L("Backup: \(URL(fileURLWithPath: backup).lastPathComponent)", "Bản sao lưu: \(URL(fileURLWithPath: backup).lastPathComponent)"))
+            }
+            if let next = applied.followUp.first { parts.append(L("Next: \(next)", "Bước tiếp: \(next)")) }
+            var notice = ActivityNotice(style: .success, title: L("Updated \(applied.path.abbreviatingHome)", "Đã cập nhật \(applied.path.abbreviatingHome)"),
+                                        message: parts.isEmpty ? nil : parts.joined(separator: " · "))
+            if !applied.followUp.isEmpty {
+                // A step left for the user: it stays, with every step under Details.
+                notice.keepsOpen = true
+                notice.details = ActivityDetails(title: notice.title, summary: applied.backupPath.map { L("Backup: \($0.abbreviatingHome)", "Bản sao lưu: \($0.abbreviatingHome)") },
+                                                 rows: applied.followUp.enumerated().map { (title: L("Step \($0.offset + 1)", "Bước \($0.offset + 1)"), detail: $0.element) })
+            }
+            activity.post(notice)
         } catch {
-            show(L("Fix failed: \(error)", "Sửa không thành công: \(error)"), isError: true)
+            let title = L("Fix failed: \(change.path.abbreviatingHome)", "Sửa không thành công: \(change.path.abbreviatingHome)")
+            activity.post(ActivityNotice(style: .error, title: title, message: "\(error)",
+                                         details: ActivityDetails(title: title, output: "\(error)")))
         }
         run(report: report, caches: lastCaches)
     }
 
-    /// Runs the confirmed command in the background, reports its outcome and re-checks.
-    func runPendingCommand(report: ScanReport?) {
-        guard let action = pendingCommand, case .run(let id, _, let executable, let arguments) = action else { return }
-        pendingCommand = nil
+    /// Runs a confirmed command in the background with its output streamed to the bottom bar, reports its
+    /// outcome (full output under Details) and re-checks. After "Install sccache" it offers turning it on.
+    func runCommand(_ action: CheckAction, checkID: String, report: ScanReport?, activity: ActivityCenter) {
+        confirmation = nil
+        guard runningActionID == nil, case .run(let id, _, let executable, let arguments) = action else { return }
         runningActionID = id
-        message = nil
+        let title = action.label
+        let task = activity.begin(L("Running: \(title)", "Đang chạy: \(title)"), detail: action.commandLine)
+        let onLine: @Sendable (String) -> Void = { line in
+            Task { @MainActor in activity.update(task, latestLine: line) }
+        }
         Task {
             let result = await Task.detached(priority: .userInitiated) {
-                ProcessRunner.execute(executable, arguments, timeout: 900)
+                ProcessRunner.execute(executable, arguments, timeout: 900, onLine: onLine)
             }.value
             runningActionID = nil
-            let title = action.label
-            switch result {
-            case .some((0, _)):
-                show(L("Done: \(title).", "Đã xong: \(title)."))
-            case .some((let status, let output)):
-                show(L("\(title) failed (exit \(status))", "\(title) không thành công (mã \(status))")
-                     + (output.isEmpty ? "" : ": " + (output.split(separator: "\n").last.map(String.init) ?? "")), isError: true)
-            case .none:
-                show(L("\(title) could not run or timed out.", "\(title) không chạy được hoặc quá thời gian."), isError: true)
-            }
+            activity.end(task, with: Self.notice(for: result, action: action, checkID: checkID, activity: activity, doctor: self))
             run(report: report, caches: lastCaches)
         }
     }
 
-    func dismissMessage() { message = nil }
-
-    func show(_ text: String, isError: Bool = false) {
-        message = text
-        messageIsError = isError
+    private static func notice(
+        for result: (status: Int32, output: String)?, action: CheckAction, checkID: String, activity: ActivityCenter, doctor: DoctorModel
+    ) -> ActivityNotice {
+        let title = action.label
+        let lastLine = result.flatMap { CommandOutputBuffer.latestLine(in: Data($0.output.utf8)) }
+        func details(_ heading: String) -> ActivityDetails {
+            ActivityDetails(title: heading, summary: action.commandLine.map { "$ " + $0 },
+                            output: result?.output.isEmpty == false ? result?.output : L("(no output)", "(không có output)"))
+        }
+        switch result {
+        case .some((0, _)):
+            let heading = L("Done: \(title)", "Đã xong: \(title)")
+            var notice = ActivityNotice(style: .success, title: heading, message: lastLine, details: details(heading))
+            if action.id == "install-sccache" {
+                // The next step right on the notice instead of "find Fix config… yourself".
+                notice.message = L("Next: turn it on for Cargo (build.rustc-wrapper).", "Bước tiếp: bật cho Cargo (build.rustc-wrapper).")
+                notice.action = ActivityNotice.Action(title: L("Turn on for Cargo", "Bật cho Cargo")) { [weak doctor] in
+                    doctor?.proposeFix(checkID, activity: activity)
+                }
+            }
+            return notice
+        case .some((let status, _)):
+            let heading = L("\(title) failed (exit \(status))", "\(title) không thành công (mã \(status))")
+            return ActivityNotice(style: .error, title: heading, message: lastLine, details: details(heading))
+        case .none:
+            let heading = L("\(title) could not run or timed out", "\(title) không chạy được hoặc quá thời gian")
+            return ActivityNotice(style: .error, title: heading, message: action.commandLine, details: details(heading))
+        }
     }
 }
 
@@ -143,8 +174,8 @@ extension CheckAction {
         guard case .run(let id, _, _, _) = self else { return "" }
         switch id {
         case "install-sccache":
-            return L("Installs sccache with Homebrew. Afterwards use Fix config… to turn it on for Cargo.",
-                     "Cài sccache bằng Homebrew. Sau đó bấm Sửa cấu hình… để bật cho Cargo.")
+            return L("Installs sccache with Homebrew. When it is done, DiskCare offers to turn it on for Cargo.",
+                     "Cài sccache bằng Homebrew. Cài xong, DiskCare sẽ đề nghị bật nó cho Cargo.")
         case "pnpm-self-update":
             return L("Updates pnpm to the latest version.", "Cập nhật pnpm lên bản mới nhất.")
         case "pnpm-enable-gvs":
@@ -163,7 +194,7 @@ extension CheckAction {
 }
 
 /// A prevention check shown where it helps (a repository card, the Caches or Docker page): what to change
-/// and the check's first action (fix config, install, open a guide), confirmed by `doctorDialogs`.
+/// and the check's first action (fix config, install, open a guide), confirmed in the doctor sheet.
 struct PreventionHint: View {
     let model: AppModel
     let text: String
@@ -258,13 +289,13 @@ extension PreventionHint {
 }
 
 extension DoctorModel {
-    /// Runs a check's action: config fixes and commands are confirmed first (`doctorDialogs`).
+    /// Runs a check's action: config fixes and commands are confirmed first (`DoctorConfirmationSheet`).
     func perform(_ action: CheckAction, checkID: String, model: AppModel) {
         switch action {
         case .applyFix:
-            proposeFix(checkID)
+            proposeFix(checkID, activity: model.activity)
         case .run:
-            pendingCommand = action
+            confirmation = .command(checkID: checkID, action: action)
         case .recheck:
             run(report: model.report, caches: model.caches.report)
         case .open(_, _, let target):
@@ -285,51 +316,89 @@ extension DoctorModel {
             model.reviewProjectBuilds(builds.filter { seen.insert($0.path).inserted })
         }
     }
-
-    var confirmMessage: String {
-        guard let change = pendingChange?.change else { return "" }
-        let backup = change.originalContents == nil
-            ? L("The file will be created.", "File sẽ được tạo mới.")
-            : L("The current file is backed up first.", "File hiện tại sẽ được sao lưu trước.")
-        let added = change.newContents.split(separator: "\n").map(String.init)
-            .filter { !(change.originalContents ?? "").split(separator: "\n").map(String.init).contains($0) }
-        return backup + L("\n\nAdds:\n", "\n\nThêm:\n") + added.joined(separator: "\n")
-    }
 }
 
 extension View {
-    /// Confirmations for prevention fixes and commands, attached once to the window.
-    /// - Parameter report: read when a fix is confirmed, so the window does not re-render with every report.
-    func doctorDialogs(_ doctor: DoctorModel, report: @escaping @MainActor () -> ScanReport?) -> some View {
-        modifier(DoctorDialogs(doctor: doctor, report: report))
+    /// The doctor sheet (fix or command confirmation), attached once to the window.
+    func doctorDialogs(_ model: AppModel) -> some View {
+        background {
+            // Its own view: one sheet per view (the window also presents the review and details sheets).
+            DoctorSheetHost(model: model)
+        }
     }
 }
 
-private struct DoctorDialogs: ViewModifier {
-    @Bindable var doctor: DoctorModel
-    let report: @MainActor () -> ScanReport?
+private struct DoctorSheetHost: View {
+    let model: AppModel
 
-    func body(content: Content) -> some View {
-        content
-            .confirmationDialog(
-                L("Edit \(doctor.pendingChange?.change.path.abbreviatingHome ?? "config")?",
-                  "Sửa \(doctor.pendingChange?.change.path.abbreviatingHome ?? "cấu hình")?"),
-                isPresented: $doctor.isConfirmingFix
+    var body: some View {
+        @Bindable var doctor = model.doctor
+        Color.clear.sheet(item: $doctor.confirmation) { DoctorConfirmationSheet(model: model, confirmation: $0) }
+    }
+}
+
+/// Confirms a config fix (the full diff, scrollable) or a command (what it does and its exact command line),
+/// in the same layout as the review sheet.
+struct DoctorConfirmationSheet: View {
+    let model: AppModel
+    let confirmation: DoctorModel.Confirmation
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        switch confirmation {
+        case .fix(_, let change):
+            ActionSheetLayout(
+                title: L("Edit \(change.path.abbreviatingHome)?", "Sửa \(change.path.abbreviatingHome)?"),
+                subtitle: change.originalContents == nil
+                    ? L("The file will be created.", "File sẽ được tạo mới.")
+                    : L("The current file is backed up first.", "File hiện tại sẽ được sao lưu trước.")
             ) {
-                Button(L("Write config", "Ghi cấu hình")) { doctor.applyPendingFix(report: report()) }
-            } message: {
-                Text(doctor.confirmMessage)
-            }
-            .confirmationDialog(doctor.pendingCommand?.label ?? "", isPresented: $doctor.isConfirmingCommand) {
-                Button(L("Run", "Chạy")) { doctor.runPendingCommand(report: report()) }
-            } message: {
-                Text((doctor.pendingCommand?.explanation ?? "") + "\n\n" + (doctor.pendingCommand?.commandLine ?? ""))
-            }
-            .overlay(alignment: .top) {
-                if let message = doctor.message {
-                    StatusBanner(message: message, isError: doctor.messageIsError) { doctor.dismissMessage() }
-                        .padding(.horizontal, Metrics.pagePadding).padding(.top, 8)
+                MonospacedBlock(text: change.diff, diff: true)
+                if !change.directoriesToCreate.isEmpty {
+                    Text(L("Also creates: ", "Tạo thêm: ") + change.directoriesToCreate.map(\.abbreviatingHome).joined(separator: ", "))
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+            } footer: {
+                if !change.followUp.isEmpty {
+                    Text(L("Afterwards: ", "Sau đó: ") + change.followUp.joined(separator: " "))
+                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                        .lineLimit(3)
+                }
+            } buttons: {
+                cancel
+                Button(L("Write config", "Ghi cấu hình")) {
+                    model.doctor.applyFix(change, report: model.report, activity: model.activity)
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(ThemeButtonStyle(kind: .primary))
             }
+        case .command(let checkID, let action):
+            ActionSheetLayout(title: action.label, subtitle: nil) {
+                if !action.explanation.isEmpty {
+                    Text(action.explanation).font(Theme.font(13)).fixedSize(horizontal: false, vertical: true)
+                }
+                MonospacedBlock(text: "$ " + (action.commandLine ?? ""))
+            } footer: {
+                Text(L("Runs in the background; its progress and output show at the bottom of the window.",
+                       "Chạy nền; tiến trình và output hiện ở cuối cửa sổ."))
+                    .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                    .fixedSize(horizontal: false, vertical: true)
+            } buttons: {
+                cancel
+                Button(L("Run", "Chạy")) {
+                    model.doctor.runCommand(action, checkID: checkID, report: model.report, activity: model.activity)
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(ThemeButtonStyle(kind: .primary))
+                .disabled(model.doctor.runningActionID != nil)
+            }
+        }
+    }
+
+    private var cancel: some View {
+        Button(L("Cancel", "Huỷ")) { dismiss() }
+            .keyboardShortcut(.cancelAction)
+            .secondaryActionStyle()
     }
 }

@@ -83,6 +83,11 @@ public struct WorktreeRemovalPlan: Sendable, Equatable {
         self.entries = entries
     }
 
+    /// A plan of entries already decided (a subset of another plan).
+    public init(entries: [Entry]) {
+        self.entries = entries
+    }
+
     /// What the cleaner runs, without duplicates.
     public var candidates: [CleanupCandidate] {
         var seen: Set<String> = []

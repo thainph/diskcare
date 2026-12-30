@@ -33,7 +33,7 @@ public struct NpmToPnpmCheck: DoctorCheck {
     }
 
     func storePath(_ context: DoctorContext) -> (path: String, fromPnpm: Bool) {
-        if let pnpm = ProcessRunner.locate("pnpm", environment: context.environment, home: context.home),
+        if let pnpm = context.locate("pnpm"),
            let path = context.runCommand(pnpm, ["store", "path"], 5)?.split(separator: "\n").last.map(String.init),
            path.hasPrefix("/") {
             return (path, true)
@@ -114,7 +114,7 @@ public struct PnpmGlobalVirtualStoreCheck: DoctorCheck {
         if let enabledIn {
             return CheckResult(id: id, title: title, status: .ok, finding: "\(Self.setting) is enabled in \(enabledIn.abbreviatingHome).")
         }
-        guard let pnpm = ProcessRunner.locate("pnpm", environment: context.environment, home: context.home) else {
+        guard let pnpm = context.locate("pnpm") else {
             return CheckResult(id: id, title: title, status: .info, finding: "pnpm not found on PATH; nothing to configure.")
         }
         // nvm/corepack shims can take several seconds on a cold start.

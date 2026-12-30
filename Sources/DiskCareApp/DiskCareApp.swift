@@ -68,6 +68,8 @@ extension Notification.Name {
     static let showOverview = Notification.Name("DiskCare.showOverview")
     /// The "free space went somewhere new" notification was clicked: show Everything else.
     static let showRest = Notification.Name("DiskCare.showRest")
+    /// A low-space alert was clicked: show the Overview with the Smart Clean review open.
+    static let showSmartClean = Notification.Name("DiskCare.showSmartClean")
 }
 
 /// Menu bar label. It is always alive, so it also hosts app-level window opening.
@@ -99,6 +101,12 @@ private struct MenuBarLabel: View {
                 model.selectedSection = .overview
                 openWindow.show(MainWindow.windowID)
                 NSApp.activate()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .showSmartClean)) { _ in
+                model.selectedSection = .overview
+                openWindow.show(MainWindow.windowID)
+                NSApp.activate()
+                model.reviewSmartClean()
             }
             .onReceive(NotificationCenter.default.publisher(for: .showRest)) { _ in
                 model.selectedSection = .rest
@@ -156,9 +164,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if hasWindow { NSApp.activate() }
     }
 
-    /// DiskCare notifications open the Overview; "free space went somewhere new" opens Everything else.
+    /// DiskCare notifications open the Overview; "free space went somewhere new" opens Everything else; a
+    /// low-space alert opens the Smart Clean review.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let name: Notification.Name = response.notification.request.identifier == "explain" ? .showRest : .showOverview
+        let request = response.notification.request
+        let action = request.content.userInfo[AppModel.notificationAction] as? String
+        let name: Notification.Name = request.identifier == "explain" ? .showRest
+            : action == AppModel.smartCleanAction ? .showSmartClean : .showOverview
         await MainActor.run { NotificationCenter.default.post(name: name, object: nil) }
     }
 

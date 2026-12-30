@@ -10,7 +10,15 @@ import SwiftUI
 
 extension EnvironmentValues {
     /// Ambient animations may run (window visible, app active, Reduce Motion off).
-    @Entry var ambientMotion = false
+    // A plain key rather than `@Entry`: builds without the SwiftUI macro plugin (Command Line Tools only).
+    var ambientMotion: Bool {
+        get { self[AmbientMotionKey.self] }
+        set { self[AmbientMotionKey.self] = newValue }
+    }
+}
+
+private struct AmbientMotionKey: EnvironmentKey {
+    static let defaultValue = false
 }
 
 /// What an ambient layer does over time.

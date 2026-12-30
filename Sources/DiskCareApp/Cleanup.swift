@@ -4,7 +4,12 @@ import SwiftUI
 
 /// What one review sheet cleans, fixed when it opens: what it lists is exactly what gets removed.
 struct ReviewRequest: Identifiable {
-    let id = UUID()
+    /// The sheet's identity: kept when a Smart Clean review is rebuilt in place (`refreshSmartCleanReview`).
+    var id = UUID()
+    /// This version of the list (rows are worded once per version, `ReviewContent`).
+    let contentID = UUID()
+    /// The reports the list was built from (`AppModel.reviewSource`), stamped by `review(_:)`.
+    var source: ReviewSource?
     var title: String
     var projects: [CleanupCandidate] = []
     var cacheTargets: [CacheCleanTarget] = []
@@ -13,6 +18,8 @@ struct ReviewRequest: Identifiable {
     var note: String
     /// "Remove worktrees + builds": what happens to each picked item (the list is grouped by outcome).
     var removalPlan: WorktreeRemovalPlan?
+    /// Smart Clean: the list is grouped by source (Worktrees, Build folders, Caches, Docker) with subtotals.
+    var groupsBySource = false
 
     var dockerBytes: Int64 { docker?.items.reduce(0) { $0 + ($1.estimatedBytes ?? 0) } ?? 0 }
     var bytes: Int64 { projects.reduce(0) { $0 + $1.bytes } + cacheTargets.reduce(0) { $0 + $1.bytes } + dockerBytes }
@@ -21,6 +28,36 @@ struct ReviewRequest: Identifiable {
     var removesWorktrees: Bool { projects.contains { $0.action == .removeWorktree } }
     /// Named Docker volumes in this request: deleted for good, there is no backup.
     var namedVolumes: [DockerCleanupItem] { (docker?.items ?? []).filter { $0.action == .removeVolume && !$0.isAnonymousVolume } }
+}
+
+extension ReviewRequest {
+    /// Smart Clean review lines (in the order of `projects`, `cacheTargets`, Docker items) regrouped as
+    /// Worktrees, Build folders, Caches, Docker, each group headed by its count and subtotal.
+    func groupedBySource(projectLines: [ReviewLine], cacheLines: [ReviewLine], dockerLines: [ReviewLine]) -> [ReviewLine] {
+        let removals = projects.indices.filter { projects[$0].action != .deleteArtifact }
+        let builds = projects.indices.filter { projects[$0].action == .deleteArtifact }
+        func bytes(_ indices: [Int]) -> Int64 { indices.reduce(0) { $0 + projects[$1].bytes } }
+        let groups: [(title: String, bytes: Int64, lines: [ReviewLine])] = [
+            (L("Worktrees", "Worktree"), bytes(removals), removals.map { projectLines[$0] }),
+            (L("Build folders", "Thư mục build"), bytes(builds), builds.map { projectLines[$0] }),
+            (L("Caches", "Cache"), cacheTargets.reduce(0) { $0 + $1.bytes }, cacheLines),
+            ("Docker", dockerBytes, dockerLines),
+        ]
+        return groups.filter { !$0.lines.isEmpty }.flatMap { group in
+            group.lines.enumerated().map { index, line in
+                ReviewLine(id: line.id, name: line.name, what: line.what, size: line.size,
+                           group: index == 0 ? "\(group.title) (\(group.lines.count)) · \(ByteFormat.string(group.bytes))" : nil)
+            }
+        }
+    }
+}
+
+/// The reports a review list was built from (`AppModel.reviewSource`).
+struct ReviewSource: Equatable {
+    var report: Int
+    var projects: Int
+    var caches: Date?
+    var docker: Date?
 }
 
 /// The selection on one page, for the bar pinned to the bottom of the window.
@@ -40,17 +77,91 @@ extension AppModel {
     func review(_ request: ReviewRequest) {
         guard !request.isEmpty, !isCleaning else { return }
         if let refusal = SupportDirectory.destructiveActionsRefusal() {
-            cleanupResult = CleanupResult(cleaned: 0, total: 0, skipped: 0, freedBytes: nil, movedToTrash: false,
-                                          failures: [(title: "DiskCare", error: refusal)])
+            activity.post(.refusal(refusal))
             return
         }
+        var request = request
+        request.source = reviewSource
         reviewRequest = request
     }
 
-    /// Overview "Quick clean": only Safe items (safe caches and the Docker build cache).
+    /// Which reports a review list comes from. Observed: reading it re-renders on a new scan, projects
+    /// snapshot, cache measurement or Docker report.
+    var reviewSource: ReviewSource {
+        _ = report  // `reportRevision` itself is not observed
+        return ReviewSource(report: reportRevision, projects: projects.key.revision,
+                            caches: caches.report?.scannedAt, docker: dockerReport?.scannedAt)
+    }
+
+    /// The open review still lists what the current reports say (`false` after a scan finished under it).
+    func isCurrent(_ request: ReviewRequest) -> Bool {
+        request.source.map { $0 == reviewSource } ?? true
+    }
+
+    /// A Smart Clean review whose reports changed while open is rebuilt in place (same sheet), once the
+    /// projects snapshot caught up with the new scan; with nothing left, it closes with a notice.
+    func refreshSmartCleanReview() {
+        guard let current = reviewRequest, current.groupsBySource, !isCurrent(current),
+              !isScanning, !isCleaning, projects.key == projectsKey else { return }
+        var fresh = smartCleanRequest()
+        guard !fresh.isEmpty else {
+            reviewRequest = nil
+            activity.post(ActivityNotice(style: .success, title: L("Smart Clean: nothing left to clean", "Dọn thông minh: không còn gì để dọn")))
+            return
+        }
+        fresh.id = current.id
+        fresh.source = reviewSource
+        reviewRequest = fresh
+    }
+
+    /// Everything Smart Clean would take now: the projects part from the snapshot (built off the main thread),
+    /// Safe caches and Docker from the latest reports.
+    var smartCleanPlan: SmartCleanPlan {
+        var plan = projects.smartProjects.excluding(folders: settings.excludedFolders)
+        plan.cacheTargets = SmartCleanPlanner.safeCacheTargets(caches.report)
+        plan.docker = SmartCleanPlanner.dockerPlan(dockerReport)
+        return plan
+    }
+
+    /// What the Smart Clean buttons show, without building cache targets on every render.
+    var smartCleanBytes: Int64 {
+        let projectsPart = projects.smartProjects.excluding(folders: settings.excludedFolders)
+        return projectsPart.bytes + (caches.report?.safeReclaimableBytes ?? 0) + (SmartCleanPlanner.dockerPlan(dockerReport)?.estimatedBytes ?? 0)
+    }
+
+    /// Smart Clean: one review of everything safe enough by the existing rules, grouped by source. When the
+    /// projects snapshot is behind (e.g. a low-space notification clicked right after a scan), it waits for
+    /// the background build instead of building it on the main thread.
+    func reviewSmartClean() {
+        guard projects.key != projectsKey else { return review(smartCleanRequest()) }
+        refreshProjects()
+        Task { [weak self] in
+            for _ in 0..<600 {
+                guard let self else { return }
+                if projects.key == projectsKey { return review(smartCleanRequest()) }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private func smartCleanRequest() -> ReviewRequest {
+        let plan = smartCleanPlan
+        var request = ReviewRequest(
+            title: L("Smart Clean · \(ByteFormat.string(plan.bytes))", "Dọn thông minh · \(ByteFormat.string(plan.bytes))"),
+            projects: plan.projectCandidates,
+            cacheTargets: plan.cacheTargets,
+            docker: plan.docker,
+            note: L("Only what comes back by itself: caches, unused Docker images and build cache, build folders of projects idle for \(settings.idleDays)+ days without uncommitted changes\(plan.worktrees == nil ? "" : ", and merged worktrees without changes (branches stay)"). Docker containers and volumes are never included.",
+                    "Chỉ những gì tự có lại: cache, image và build cache Docker không dùng, thư mục build của dự án không đụng \(settings.idleDays)+ ngày và không có thay đổi chưa commit\(plan.worktrees == nil ? "" : ", và worktree đã merge không có thay đổi (nhánh vẫn giữ)"). Không bao giờ gồm container hay volume Docker.")
+        )
+        request.groupsBySource = true
+        return request
+    }
+
+    /// Overview "Safe caches only": only Safe items (safe caches and the Docker build cache).
     func reviewQuickClean() {
         var request = ReviewRequest(
-            title: L("Quick clean: Safe items only", "Dọn nhanh: chỉ mục An toàn"),
+            title: L("Safe items only", "Chỉ mục An toàn"),
             note: L("Only caches that are re-created automatically. Your code, projects and data are not touched.",
                     "Chỉ cache tự tạo lại. Không đụng tới code, dự án hay dữ liệu của bạn.")
         )
@@ -342,139 +453,66 @@ struct SelectionBar: View {
 
 // MARK: Review sheet
 
-/// One confirmation for one request: the list, warnings, a note, Cancel and the action.
-struct ReviewSheet: View {
-    @Bindable var model: AppModel
-    let request: ReviewRequest
-    @Environment(\.dismiss) private var dismiss
-    /// Ignored files beyond build folders in each worktree to remove, read again when the sheet opens
-    /// (worktree name → files, nil = git could not tell); nil while reading.
-    @State private var ignoredNow: [(name: String, files: [String]?)]?
+/// One row of the review list.
+struct ReviewLine: Identifiable {
+    let id: String
+    let name: String
+    let what: String
+    let size: String
+    /// Title above the first row of a group: an outcome of "Remove worktrees + builds", or a Smart Clean source.
+    let group: String?
+}
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(request.title).font(Theme.font(15, .bold))
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        if index > 0 { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
-                        if let group = line.group {
-                            // An outcome of "Remove worktrees + builds": its title, count and space.
-                            SectionHeader(group)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
-                                .background(Theme.muted.opacity(0.35))
-                        }
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(line.name).font(Theme.font(13, .semibold)).lineLimit(1).truncationMode(.middle)
-                                Text(line.what).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(2).truncationMode(.middle)
-                            }
-                            Spacer(minLength: 8)
-                            Text(line.size).font(Theme.mono(12, .semibold))
-                        }
-                        .font(Theme.font(13))
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 12)
-                    }
-                }
-            }
-            .frame(maxHeight: 320)
-            .fixedSize(horizontal: false, vertical: lines.count < 7)
-            .contentSurface(cornerRadius: 12)
-            ForEach(volumeWarnings, id: \.self) { warning in
-                // Permanent data loss: red, above everything else.
-                Label(warning, systemImage: "exclamationmark.octagon.fill")
-                    .font(Theme.font(13, .semibold))
-                    .foregroundStyle(Theme.destructive)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.destructiveSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.destructive.opacity(0.45), lineWidth: 1))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            ForEach(warnings + ignoredWarnings, id: \.self) { warning in
-                Text(warning)
-                    .font(Theme.font(13))
-                    .foregroundStyle(Theme.abnormalText)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Theme.abnormalSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if removedWorktrees.count > 0, ignoredNow == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L("Listing ignored files in the worktrees…", "Đang liệt kê file bị ignore trong worktree…"))
-                        .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
-                }
-            }
-            Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button(L("Cancel", "Huỷ")) { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .secondaryActionStyle()
-                Button(confirmTitle, role: .destructive) {
-                    model.cleanReviewed(projects: request.projects, caches: request.cacheTargets, docker: request.docker)
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-                .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees || !request.namedVolumes.isEmpty ? .destructive : .primary))
-                // Like the selection bar: nothing is cleaned while a scan is changing what is listed.
-                .disabled(model.isScanning || model.isCleaning)
-            }
-            .controlSize(.large)
-        }
-        .padding(22)
-        .frame(width: 560)
-        .foregroundStyle(Theme.foreground)
-        .background(AuroraBackground(drifts: false))
-        .task { await readIgnoredFiles() }
-    }
+/// What the review sheet shows, worded once when it opens: a list of thousands of rows is not rebuilt on
+/// every render (the request is fixed for the sheet's lifetime).
+@MainActor
+final class ReviewContent {
+    private(set) var lines: [ReviewLine] = []
+    private(set) var unmergedWarning: String?
+    private var resolvedID: UUID?
 
-    private var confirmTitle: String {
-        if let plan = request.removalPlan {
-            let removed = plan.removals.count, forgotten = plan.forgotten.count
-            let builds = plan.buildsOnly.contains { !$0.candidates.isEmpty }
-            if removed > 0 {
-                return builds ? L("Remove \(removed) worktrees + clean builds", "Xoá \(removed) worktree + dọn build") : L("Remove \(removed) worktrees", "Xoá \(removed) worktree")
-            }
-            if forgotten > 0 {
-                return builds ? L("Forget \(forgotten) missing + clean builds", "Gỡ \(forgotten) worktree đã mất + dọn build") : L("Forget \(forgotten) missing worktrees", "Gỡ \(forgotten) worktree đã mất")
-            }
-        }
-        if request.removesWorktrees { return L("Remove \(request.projects.count) worktrees", "Xoá \(request.projects.count) worktree") }
-        if !request.namedVolumes.isEmpty {
-            return L("Delete for good · \(ByteFormat.string(request.bytes))", "Xoá vĩnh viễn · \(ByteFormat.string(request.bytes))")
-        }
-        return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
-    }
-
-    private var lines: [(name: String, what: String, size: String, group: String?)] {
-        if let plan = request.removalPlan { return planLines(plan) }
+    func resolve(_ request: ReviewRequest, model: AppModel) -> ReviewContent {
+        guard resolvedID != request.contentID else { return self }
+        resolvedID = request.contentID
+        unmergedWarning = nil
         let worktrees = model.projects.linkedByPath
-        let projectLines = request.projects.map { candidate -> (String, String, String) in
+        lines = request.removalPlan.map { Self.planLines($0, worktrees: worktrees) }
+            ?? Self.lines(request, worktrees: worktrees, safeCaches: Set(model.caches.report?.allSafeIDs ?? []))
+        let unmerged = request.projects.filter { $0.action == .removeWorktree }.compactMap { worktrees[$0.path] }.filter { !$0.isFinished }
+        if !unmerged.isEmpty {
+            let names = unmerged.prefix(3).map { "\(($0.path as NSString).lastPathComponent) (\($0.branch ?? "?"))" }.joined(separator: ", ")
+                + (unmerged.count > 3 ? L(" and \(unmerged.count - 3) more", " và \(unmerged.count - 3) worktree khác") : "")
+            unmergedWarning = L("\(unmerged.count) worktrees have an unmerged branch: \(names). Their commits stay on the branch; only the working folder is deleted.",
+                                "\(unmerged.count) worktree có nhánh chưa merge: \(names). Commit vẫn còn trên nhánh, chỉ thư mục làm việc bị xoá.")
+        }
+        return self
+    }
+
+    private static func lines(_ request: ReviewRequest, worktrees: [String: WorktreeInfo], safeCaches: Set<String>) -> [ReviewLine] {
+        let projectLines = request.projects.map { candidate -> ReviewLine in
             let owner = URL(fileURLWithPath: candidate.workspacePath ?? candidate.path).lastPathComponent
+            let id = "project:" + candidate.path + ":\(candidate.action)"
             switch candidate.action {
             case .removeWorktree:
                 let branch = worktrees[candidate.path]?.branch ?? "?"
-                return (owner, L("git worktree remove · keeps branch \(branch)", "git worktree remove · giữ nhánh \(branch)"), ByteFormat.string(candidate.bytes))
+                return ReviewLine(id: id, name: owner, what: L("git worktree remove · keeps branch \(branch)", "git worktree remove · giữ nhánh \(branch)"),
+                                  size: ByteFormat.string(candidate.bytes), group: nil)
             case .pruneWorktrees:
-                return (owner, "git worktree prune", "—")
+                return ReviewLine(id: id, name: owner, what: "git worktree prune", size: "—", group: nil)
             case .deleteArtifact:
                 let name = candidate.kind?.displayName ?? URL(fileURLWithPath: candidate.path).lastPathComponent
                 let relative = candidate.workspacePath.map { String(candidate.path.dropFirst($0.count + 1)) } ?? candidate.path.abbreviatingHome
-                return ("\(owner): \(name)", relative + (candidate.kind.map { L(" · restore: \($0.restoreHint)", " · khôi phục: \($0.restoreHint)") } ?? ""),
-                        ByteFormat.string(candidate.bytes))
+                return ReviewLine(id: id, name: "\(owner): \(name)",
+                                  what: relative + (candidate.kind.map { L(" · restore: \($0.restoreHint)", " · khôi phục: \($0.restoreHint)") } ?? ""),
+                                  size: ByteFormat.string(candidate.bytes), group: nil)
             }
         }
-        let cacheLines = request.cacheTargets.map { target -> (String, String, String) in
-            let safe = Set(model.caches.report?.allSafeIDs ?? []).contains(target.id)
-            return (target.title, safe ? L("Cache · re-created automatically", "Cache · tự tạo lại") : L("Cache · downloaded again when needed", "Cache · tải lại khi cần"),
-                    ByteFormat.string(target.bytes))
+        let cacheLines = request.cacheTargets.map { target in
+            ReviewLine(id: "cache:" + target.id, name: target.title,
+                       what: safeCaches.contains(target.id) ? L("Cache · re-created automatically", "Cache · tự tạo lại") : L("Cache · downloaded again when needed", "Cache · tải lại khi cần"),
+                       size: ByteFormat.string(target.bytes), group: nil)
         }
-        let dockerLines = (request.docker?.items ?? []).map { item -> (String, String, String) in
+        let dockerLines = (request.docker?.items ?? []).map { item -> ReviewLine in
             let what = switch item.action {
             case .pruneBuildCache: L("Build cache · re-created on the next build", "Build cache · tạo lại ở lần build sau")
             case .removeImage: L("Image · pulled again when needed", "Image · tải lại khi cần")
@@ -482,30 +520,30 @@ struct ReviewSheet: View {
             case .removeVolume: item.isAnonymousVolume ? L("Anonymous volume · scratch data", "Volume ẩn danh · dữ liệu tạm")
                 : L("Named volume · deleted for good, no backup", "Volume có tên · xoá vĩnh viễn, không sao lưu")
             }
-            return (item.label, what, item.estimatedBytes.map(ByteFormat.string) ?? "—")
+            return ReviewLine(id: "docker:" + item.id, name: item.label, what: what, size: item.estimatedBytes.map(ByteFormat.string) ?? "—", group: nil)
         }
-        return (projectLines + cacheLines + dockerLines).map { (name: $0.0, what: $0.1, size: $0.2, group: nil) }
+        guard request.groupsBySource else { return unique(projectLines + cacheLines + dockerLines) }
+        return unique(request.groupedBySource(projectLines: projectLines, cacheLines: cacheLines, dockerLines: dockerLines))
     }
 
     /// "Remove worktrees + builds", grouped by outcome, each item with why it ends that way.
-    private func planLines(_ plan: WorktreeRemovalPlan) -> [(name: String, what: String, size: String, group: String?)] {
-        let worktrees = model.projects.linkedByPath
+    private static func planLines(_ plan: WorktreeRemovalPlan, worktrees: [String: WorktreeInfo]) -> [ReviewLine] {
         func name(_ path: String) -> String { (path as NSString).lastPathComponent }
-        var lines: [(name: String, what: String, size: String, group: String?)] = []
-        func add(_ entries: [WorktreeRemovalPlan.Entry], title: String, what: (WorktreeRemovalPlan.Entry) -> String, size: (WorktreeRemovalPlan.Entry) -> String) {
+        var lines: [ReviewLine] = []
+        func add(_ entries: [WorktreeRemovalPlan.Entry], key: String, title: String, what: (WorktreeRemovalPlan.Entry) -> String, size: (WorktreeRemovalPlan.Entry) -> String) {
             for (index, entry) in entries.enumerated() {
-                lines.append((name: name(entry.path), what: what(entry), size: size(entry), group: index == 0 ? title : nil))
+                lines.append(ReviewLine(id: key + ":" + entry.path, name: name(entry.path), what: what(entry), size: size(entry), group: index == 0 ? title : nil))
             }
         }
         let removals = plan.removals, forgotten = plan.forgotten, buildsOnly = plan.buildsOnly
-        add(removals, title: L("Remove worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))",
-                               "Xoá worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))"),
+        add(removals, key: "remove", title: L("Remove worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))",
+                                              "Xoá worktree (\(removals.count)) · \(ByteFormat.string(removals.reduce(0) { $0 + $1.bytes }))"),
             what: { L("git worktree remove · keeps branch \(worktrees[$0.path]?.branch ?? "?")", "git worktree remove · giữ nhánh \(worktrees[$0.path]?.branch ?? "?")") },
             size: { ByteFormat.string($0.bytes) })
-        add(forgotten, title: L("Forget missing worktrees (\(forgotten.count)) · frees no space", "Gỡ worktree đã mất thư mục (\(forgotten.count)) · không tốn chỗ"),
+        add(forgotten, key: "forget", title: L("Forget missing worktrees (\(forgotten.count)) · frees no space", "Gỡ worktree đã mất thư mục (\(forgotten.count)) · không tốn chỗ"),
             what: { _ in L("git worktree prune · the folder is already gone", "git worktree prune · thư mục đã không còn") }, size: { _ in "—" })
-        add(buildsOnly, title: L("Builds only (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))",
-                                 "Chỉ dọn build (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))"),
+        add(buildsOnly, key: "builds", title: L("Builds only (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))",
+                                                "Chỉ dọn build (\(buildsOnly.count)) · \(ByteFormat.string(buildsOnly.reduce(0) { $0 + $1.bytes }))"),
             what: { entry in
                 guard case .buildsOnly(let reason) = entry.outcome else { return "" }
                 let why: String = switch reason {
@@ -523,28 +561,178 @@ struct ReviewSheet: View {
                 return why + " · " + what
             },
             size: { $0.candidates.isEmpty ? "—" : ByteFormat.string($0.bytes) })
-        return lines
+        return unique(lines)
     }
 
-    private var warnings: [String] {
-        var warnings: [String] = []
-        let worktrees = model.projects.linkedByPath
-        let removed = request.projects.filter { $0.action == .removeWorktree }.compactMap { worktrees[$0.path] }
-        let unmerged = removed.filter { !$0.isFinished }
-        if !unmerged.isEmpty {
-            let names = unmerged.prefix(3).map { "\(($0.path as NSString).lastPathComponent) (\($0.branch ?? "?"))" }.joined(separator: ", ")
-            warnings.append(L("\(unmerged.count) worktrees have an unmerged branch: \(names). Their commits stay on the branch; only the working folder is deleted.",
-                              "\(unmerged.count) worktree có nhánh chưa merge: \(names). Commit vẫn còn trên nhánh, chỉ thư mục làm việc bị xoá."))
+    /// Ids stay unique even if a path is listed twice (ForEach needs it).
+    private static func unique(_ lines: [ReviewLine]) -> [ReviewLine] {
+        var seen: [String: Int] = [:]
+        return lines.map { line in
+            let count = seen[line.id, default: 0]
+            seen[line.id] = count + 1
+            return count == 0 ? line : ReviewLine(id: line.id + "#\(count)", name: line.name, what: line.what, size: line.size, group: line.group)
         }
-        return warnings
+    }
+}
+
+/// One confirmation for one request: the title and the buttons always show; warnings (red first) and the
+/// list scroll between them, and the sheet never grows past the window.
+struct ReviewSheet: View {
+    @Bindable var model: AppModel
+    let request: ReviewRequest
+    @Environment(\.dismiss) private var dismiss
+    /// Ignored files beyond build folders in each worktree to remove, read again when the sheet opens
+    /// (worktree name → files, nil = git could not tell); nil while reading.
+    @State private var ignoredNow: [(name: String, files: [String]?)]?
+    @State private var content = ReviewContent()
+    @State private var showsVolumes = false
+
+    var body: some View {
+        let content = content.resolve(request, model: model)
+        ActionSheetLayout(title: request.title, subtitle: subtitle) {
+            volumeWarning
+            ForEach([content.unmergedWarning].compactMap { $0 } + ignoredWarnings, id: \.self) { warning in
+                Text(warning)
+                    .font(Theme.font(13))
+                    .foregroundStyle(Theme.abnormalText)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Theme.abnormalSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !removedWorktrees.isEmpty, ignoredNow == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L("Listing ignored files in the worktrees…", "Đang liệt kê file bị ignore trong worktree…"))
+                        .font(Theme.font(13)).foregroundStyle(Theme.mutedForeground)
+                }
+            }
+            LazyVStack(spacing: 0) {
+                ForEach(content.lines) { line in
+                    ReviewLineRow(line: line, isFirst: line.id == content.lines.first?.id)
+                }
+            }
+            .contentSurface(cornerRadius: 12)
+        } footer: {
+            let current = model.isCurrent(request)
+            VStack(alignment: .leading, spacing: 6) {
+                if !current {
+                    // A scan (or cache or Docker measurement) finished under the open review.
+                    HStack(spacing: 6) {
+                        if request.groupsBySource {
+                            ProgressView().controlSize(.small)
+                            Text(L("New scan results: updating the list…", "Có kết quả quét mới: đang cập nhật danh sách…"))
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text(L("The list changed since this review opened. Close it and open it again.",
+                                   "Danh sách đã thay đổi kể từ lúc mở. Đóng và mở lại để xem bản mới."))
+                        }
+                    }
+                    .font(Theme.font(11, .semibold))
+                    .foregroundStyle(Theme.abnormalText)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } buttons: {
+            Button(L("Cancel", "Huỷ")) { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .secondaryActionStyle()
+            Button(confirmTitle, role: .destructive) {
+                model.cleanReviewed(projects: request.projects, caches: request.cacheTargets, docker: request.docker)
+                dismiss()
+            }
+            .keyboardShortcut(.defaultAction)
+            .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees || !request.namedVolumes.isEmpty ? .destructive : .primary))
+            .lineLimit(1)
+            // Like the selection bar: nothing is cleaned while a scan is changing what is listed, nor from a
+            // list older than the reports.
+            .disabled(model.isScanning || model.isCleaning || !model.isCurrent(request))
+        }
+        // Read again for each version of the list (a Smart Clean review rebuilt in place).
+        .task(id: request.contentID) {
+            ignoredNow = nil
+            await readIgnoredFiles()
+        }
+        .onChange(of: model.reviewSource) { model.refreshSmartCleanReview() }
+        .onChange(of: model.isScanning) { model.refreshSmartCleanReview() }
     }
 
-    /// One red line per named volume: its data is deleted for good.
-    private var volumeWarnings: [String] {
-        request.namedVolumes.map { item in
-            let size = item.estimatedBytes.map(ByteFormat.string) ?? "?"
-            return L("Permanently deletes the data in volume \(item.label) (\(size)). It cannot be recovered.",
-                     "Xoá vĩnh viễn dữ liệu trong volume \(item.label) (\(size)), không khôi phục được.")
+    /// "214 items · 38.2 GB".
+    private var subtitle: String {
+        let count = request.projects.count + request.cacheTargets.count + (request.docker?.items.count ?? 0)
+        return L("\(count) items · \(ByteFormat.string(request.bytes))", "\(count) mục · \(ByteFormat.string(request.bytes))")
+    }
+
+    private var confirmTitle: String {
+        if let plan = request.removalPlan {
+            let removed = plan.removals.count, forgotten = plan.forgotten.count
+            let builds = plan.buildsOnly.contains { !$0.candidates.isEmpty }
+            if removed > 0 {
+                return builds ? L("Remove \(removed) worktrees + clean builds", "Xoá \(removed) worktree + dọn build") : L("Remove \(removed) worktrees", "Xoá \(removed) worktree")
+            }
+            if forgotten > 0 {
+                return builds ? L("Forget \(forgotten) missing + clean builds", "Gỡ \(forgotten) worktree đã mất + dọn build") : L("Forget \(forgotten) missing worktrees", "Gỡ \(forgotten) worktree đã mất")
+            }
+        }
+        // Smart Clean: a mix of sources, only what comes back by itself.
+        if request.groupsBySource {
+            return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
+        }
+        if request.removesWorktrees { return L("Remove \(removedWorktrees.count) worktrees", "Xoá \(removedWorktrees.count) worktree") }
+        if !request.namedVolumes.isEmpty {
+            return L("Delete for good · \(ByteFormat.string(request.bytes))", "Xoá vĩnh viễn · \(ByteFormat.string(request.bytes))")
+        }
+        return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
+    }
+
+    /// Permanent data loss: one red box above everything else, however many named volumes; with several,
+    /// their names and sizes fold out.
+    @ViewBuilder
+    private var volumeWarning: some View {
+        let volumes = request.namedVolumes
+        if !volumes.isEmpty {
+            let total = volumes.reduce(Int64(0)) { $0 + ($1.estimatedBytes ?? 0) }
+            VStack(alignment: .leading, spacing: 8) {
+                Label(volumes.count == 1
+                      ? L("Permanently deletes the data in volume \(volumes[0].label) (\(volumes[0].estimatedBytes.map(ByteFormat.string) ?? "?")). It cannot be recovered.",
+                          "Xoá vĩnh viễn dữ liệu trong volume \(volumes[0].label) (\(volumes[0].estimatedBytes.map(ByteFormat.string) ?? "?")), không khôi phục được.")
+                      : L("Permanently deletes the data in \(volumes.count) named volumes (\(ByteFormat.string(total))). It cannot be recovered.",
+                          "Xoá vĩnh viễn dữ liệu trong \(volumes.count) volume có tên (\(ByteFormat.string(total))), không khôi phục được."),
+                      systemImage: "exclamationmark.octagon.fill")
+                    .font(Theme.font(13, .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                if volumes.count > 1 {
+                    Button {
+                        showsVolumes.toggle()
+                    } label: {
+                        Label(showsVolumes ? L("Hide volumes", "Ẩn danh sách volume") : L("Show \(volumes.count) volumes", "Xem \(volumes.count) volume"),
+                              systemImage: showsVolumes ? "chevron.down" : "chevron.right")
+                            .font(Theme.font(11, .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    if showsVolumes {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(volumes, id: \.id) { volume in
+                                HStack {
+                                    Text(volume.label).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 8)
+                                    Text(volume.estimatedBytes.map(ByteFormat.string) ?? "?").font(Theme.mono(11, .semibold))
+                                }
+                                .font(Theme.font(11))
+                            }
+                        }
+                        .padding(.leading, 22)
+                    }
+                }
+            }
+            .foregroundStyle(Theme.destructive)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.destructiveSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.destructive.opacity(0.45), lineWidth: 1))
         }
     }
 
@@ -568,8 +756,9 @@ struct ReviewSheet: View {
                 + listed.prefix(4).joined(separator: "; ") + (listed.count > 4 ? L("; and \(listed.count - 4) more worktrees", "; và \(listed.count - 4) worktree khác") : ""))
         }
         if !unknown.isEmpty {
-            warnings.append(L("Could not list ignored files (\(unknown.joined(separator: ", "))): everything in the folder will be deleted.",
-                              "Không liệt kê được file bị ignore (\(unknown.joined(separator: ", "))): mọi thứ trong thư mục sẽ bị xoá."))
+            let names = unknown.prefix(3).joined(separator: ", ") + (unknown.count > 3 ? L(" and \(unknown.count - 3) more", " và \(unknown.count - 3) worktree khác") : "")
+            warnings.append(L("Could not list ignored files (\(names)): everything in the folder will be deleted.",
+                              "Không liệt kê được file bị ignore (\(names)): mọi thứ trong thư mục sẽ bị xoá."))
         }
         return warnings
     }
@@ -594,5 +783,35 @@ struct ReviewSheet: View {
             text += L(" Moved to the Trash: space returns when you empty it.", " Chuyển vào Thùng rác: chỉ lấy lại chỗ khi dọn Thùng rác.")
         }
         return text
+    }
+}
+
+/// One review row: name and what happens on the left (truncated, never widening the sheet), size right.
+private struct ReviewLineRow: View {
+    let line: ReviewLine
+    let isFirst: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !isFirst { Rectangle().fill(Theme.glassBorder).frame(height: 1) }
+            if let group = line.group {
+                // An outcome of "Remove worktrees + builds": its title, count and space.
+                SectionHeader(group)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
+                    .background(Theme.muted.opacity(0.35))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(line.name).font(Theme.font(13, .semibold)).lineLimit(1).truncationMode(.middle)
+                    Text(line.what).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(2).truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(line.size).font(Theme.mono(12, .semibold)).fixedSize()
+            }
+            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+        }
     }
 }

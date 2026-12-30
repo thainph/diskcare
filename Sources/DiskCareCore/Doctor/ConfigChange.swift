@@ -147,9 +147,12 @@ public enum ProcessRunner {
         return String(decoding: data[0], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Runs a user-confirmed action command: exit status and combined stdout/stderr (tail), or nil
-    /// when it could not start or timed out.
-    public static func execute(_ executable: String, _ arguments: [String], timeout: TimeInterval) -> (status: Int32, output: String)? {
+    /// Runs a user-confirmed action command: exit status and combined stdout/stderr (the last 256 KB), or
+    /// nil when it could not start or timed out. `onLine` receives the latest non-empty output line as it
+    /// arrives (at most ten times a second, from a background thread).
+    public static func execute(
+        _ executable: String, _ arguments: [String], timeout: TimeInterval, onLine: (@Sendable (String) -> Void)? = nil
+    ) -> (status: Int32, output: String)? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -164,26 +167,39 @@ public enum ProcessRunner {
         process.standardInput = FileHandle.nullDevice
         let finished = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in finished.signal() }
-        do { try process.run() } catch { return nil }
-        let data = LockedArray<Data>(repeating: Data(), count: 1)
+        let buffer = CommandOutputBuffer(onLine: onLine)
         let reader = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
-            data[0] = output.fileHandleForReading.readDataToEndOfFile()
-            reader.signal()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                reader.signal()
+            } else {
+                buffer.append(chunk)
+            }
+        }
+        do { try process.run() } catch {
+            output.fileHandleForReading.readabilityHandler = nil
+            return nil
         }
         if finished.wait(timeout: .now() + timeout) == .timedOut {
             Subprocess.stop(process)
+            output.fileHandleForReading.readabilityHandler = nil
             DiskCareLog.process.error("\(process.executableURL?.lastPathComponent ?? "", privacy: .public) timed out and was stopped")
             return nil
         }
-        _ = reader.wait(timeout: .now() + 1)
-        let text = String(decoding: data[0], as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (process.terminationStatus, String(text.suffix(600)))
+        // A grandchild may keep the pipe open: give the reader a moment, then stop reading.
+        if reader.wait(timeout: .now() + 1) == .timedOut { output.fileHandleForReading.readabilityHandler = nil }
+        return (process.terminationStatus, buffer.text)
     }
 
     /// First executable named `name` on PATH or in the usual install locations (GUI apps get a minimal PATH).
-    public static func locate(_ name: String, environment: [String: String], home: String) -> String? {
+    /// `standardLocations: false` searches PATH only.
+    public static func locate(_ name: String, environment: [String: String], home: String, standardLocations: Bool = true) -> String? {
         var directories = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        guard standardLocations else {
+            return directories.lazy.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
+        }
         directories += [
             home + "/Library/pnpm", home + "/.local/share/pnpm", home + "/.volta/bin",
             "/opt/homebrew/bin", "/usr/local/bin",
@@ -194,5 +210,44 @@ public enum ProcessRunner {
             directories += versions.sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(nvm)/\($0)/bin" }
         }
         return directories.lazy.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+}
+
+/// Output of a running command: the last 256 KB, and its latest line for a live progress line.
+public final class CommandOutputBuffer: @unchecked Sendable {
+    static let limit = 256 * 1024
+
+    private let lock = NSLock()
+    private var data = Data()
+    private var lastReport = Date.distantPast
+    private let onLine: (@Sendable (String) -> Void)?
+
+    init(onLine: (@Sendable (String) -> Void)?) {
+        self.onLine = onLine
+    }
+
+    func append(_ chunk: Data) {
+        let line: String? = lock.withLock {
+            data.append(chunk)
+            if data.count > Self.limit { data.removeFirst(data.count - Self.limit) }
+            guard onLine != nil, Date().timeIntervalSince(lastReport) >= 0.1 else { return nil }
+            lastReport = Date()
+            return Self.latestLine(in: data.suffix(4096))
+        }
+        if let line { onLine?(line) }
+    }
+
+    /// Everything kept, trimmed.
+    var text: String {
+        lock.withLock { String(decoding: data, as: UTF8.self) }.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The last non-empty line; `\r` counts as a line break (progress bars redraw with it).
+    public static func latestLine(in data: Data) -> String? {
+        String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .lazy.reversed()
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
     }
 }

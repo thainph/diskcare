@@ -2,6 +2,43 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- **Smart Clean** replaces Quick clean on the Overview and in the menu: one review of everything safe enough
+  by the existing rules, grouped by source with subtotals: Safe caches, the Docker build cache and unused
+  images (never containers or volumes, not even anonymous ones), build folders of projects idle for the
+  stale setting without uncommitted changes, and, with the new Settings toggle, clean, merged, unlocked
+  worktrees (`git worktree remove`, never `--force`). "Safe caches only" stays as a link next to it.
+  A worktree is never removed when an excluded folder or ignored project lies inside it. A Smart Clean
+  review open while a scan finishes is rebuilt from the new results; other reviews ask to be reopened.
+  CLI: `diskcare clean --smart` (dry run unless `--apply`), which also honours the app's excluded folders
+  and ignored projects (`--no-app-settings` to skip) and takes `--ignore <path>`.
+- **Auto-clean Safe items** (Settings › Cleanup, off by default): after a scheduled scan, Safe caches and the
+  Docker build cache are cleaned without a review when they add up to 500 MB or more, at most once a day,
+  following Move to Trash, with a notification of the result (a failure when nothing could be cleaned;
+  the Docker build cache only counts when Docker can be reached).
+- Low and critical space alerts say how much Smart Clean would free; clicking one opens its review.
+- **One activity bar for every long action.** Cleanups, auto-clean, doctor commands (Install sccache,
+  Upgrade pnpm, Docker build-cache trim…) and config fixes report at the bottom of the window: running
+  actions with progress (cleanup counter and Stop; commands with their latest output line), then up to three
+  notices, newest on top, two when a selection bar is shown. Successes hide after 6 seconds; errors, warnings
+  and notices with a next step stay until dismissed. **Details** opens the full failure list or command
+  output. The Overview and the menu show the same activity in one line; auto-clean results appear there as
+  "Auto-clean" besides their notification.
+- After **Install sccache** succeeds, its notice offers **Turn on for Cargo**, which opens the config fix.
+
+### Changed
+- Review sheets fit the window: the title and buttons always show, warnings and the list scroll between
+  them, named Docker volumes are summed up in one red warning with a foldable list, and long names are cut
+  instead of widening the sheet. Lists of thousands of items scroll smoothly.
+- Doctor fixes and commands are confirmed in a sheet with the scrollable diff or command line instead of a
+  system dialog; their outcome goes to the activity bar instead of a banner at the top of the window.
+- A refused cleanup (DiskCare running from a folder where deleting is turned off) shows an error notice.
+- Builds without Xcode: with only the Command Line Tools selected, `scripts/bundle-app.sh` uses the newest
+  installed SDK whose SwiftUI needs no macro plugin (`scripts/swiftui-sdk.sh`); README, Build from source,
+  has the `swift build` / `swift test` commands for such Macs.
+
 ## [0.4.0] - 2026-12-12
 
 Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `debug/deps`, left by a
