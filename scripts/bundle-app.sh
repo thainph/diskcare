@@ -8,6 +8,8 @@
 #   SIGN_IDENTITY  "Developer ID Application: …" to sign with hardened runtime; otherwise the local
 #                  "DiskCare Local" identity (scripts/make-local-signing-identity.sh) or ad-hoc
 #   OUTPUT_DIR     where DiskCare.app is written (default: .build)
+#   SDKROOT        macOS SDK (default: the SDK's own, or with only the Command Line Tools selected, the newest
+#                  one whose SwiftUI needs no macro plugin: scripts/swiftui-sdk.sh)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -15,6 +17,16 @@ VERSION="${VERSION:-$(sed -n 's/.*current = "\(.*\)".*/\1/p' Sources/DiskCareCor
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 ARCH="${ARCH:-arm64}"
 OUTPUT_DIR="${OUTPUT_DIR:-.build}"
+
+# Command Line Tools only: build against an SDK whose SwiftUI needs no macro plugin (scripts/swiftui-sdk.sh).
+# Unchanged with Xcode selected or SDKROOT set.
+SDKROOT="${SDKROOT:-$(./scripts/swiftui-sdk.sh)}"
+if [[ -n "$SDKROOT" ]]; then
+    export SDKROOT
+    echo "Using SDK $SDKROOT"
+else
+    unset SDKROOT
+fi
 
 swift build -c release --arch "$ARCH" --product DiskCareApp
 swift build -c release --arch "$ARCH" --product diskcare

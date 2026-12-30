@@ -129,7 +129,18 @@ open .build/DiskCare.app
 ./scripts/package-release.sh                 # → dist/ (dmg, zip, CLI tarball, SHA256SUMS)
 ```
 
-Requires Xcode 16+ (Swift 6). Project layout:
+Requires Xcode 16+ (Swift 6), or only the Command Line Tools. These ship no SwiftUI macro plugin, and from
+the macOS 27 SDK on SwiftUI's `@State` needs it, so `bundle-app.sh` then builds against the newest installed
+SDK that works (`scripts/swiftui-sdk.sh`, e.g. `MacOSX26.5.sdk`). For `swift build` and `swift test` on such a
+Mac, set the SDK yourself and point swift-testing at its macro plugins:
+
+```bash
+export SDKROOT="$(./scripts/swiftui-sdk.sh)"   # empty with Xcode selected
+swift build
+swift test -Xswiftc -plugin-path -Xswiftc "$(xcode-select -p)/usr/lib/swift/host/plugins/testing"
+```
+
+Project layout:
 
 ```
 Sources/DiskCareCore   engine: scanner, artifact rules, git, cleanup, caches, Docker, history, watcher, doctor
@@ -137,7 +148,7 @@ Sources/diskcare       CLI (swift-argument-parser)
 Sources/DiskCareApp    SwiftUI menu bar app
 Tests/                 swift-testing suites
 Resources/             AppIcon.icns + 1024 px PNG (rendered by scripts/make-icon.swift)
-scripts/               bundle-app.sh, package-release.sh, make-icon.sh
+scripts/               bundle-app.sh, package-release.sh, make-icon.sh, swiftui-sdk.sh
 ```
 
 ## CI/CD
