@@ -4,7 +4,12 @@ import SwiftUI
 
 /// What one review sheet cleans, fixed when it opens: what it lists is exactly what gets removed.
 struct ReviewRequest: Identifiable {
-    let id = UUID()
+    /// The sheet's identity: kept when a Smart Clean review is rebuilt in place (`refreshSmartCleanReview`).
+    var id = UUID()
+    /// This version of the list (rows are worded once per version, `ReviewContent`).
+    let contentID = UUID()
+    /// The reports the list was built from (`AppModel.reviewSource`), stamped by `review(_:)`.
+    var source: ReviewSource?
     var title: String
     var projects: [CleanupCandidate] = []
     var cacheTargets: [CacheCleanTarget] = []
@@ -47,6 +52,14 @@ extension ReviewRequest {
     }
 }
 
+/// The reports a review list was built from (`AppModel.reviewSource`).
+struct ReviewSource: Equatable {
+    var report: Int
+    var projects: Int
+    var caches: Date?
+    var docker: Date?
+}
+
 /// The selection on one page, for the bar pinned to the bottom of the window.
 struct PageSelection {
     var title: String
@@ -67,7 +80,38 @@ extension AppModel {
             activity.post(.refusal(refusal))
             return
         }
+        var request = request
+        request.source = reviewSource
         reviewRequest = request
+    }
+
+    /// Which reports a review list comes from. Observed: reading it re-renders on a new scan, projects
+    /// snapshot, cache measurement or Docker report.
+    var reviewSource: ReviewSource {
+        _ = report  // `reportRevision` itself is not observed
+        return ReviewSource(report: reportRevision, projects: projects.key.revision,
+                            caches: caches.report?.scannedAt, docker: dockerReport?.scannedAt)
+    }
+
+    /// The open review still lists what the current reports say (`false` after a scan finished under it).
+    func isCurrent(_ request: ReviewRequest) -> Bool {
+        request.source.map { $0 == reviewSource } ?? true
+    }
+
+    /// A Smart Clean review whose reports changed while open is rebuilt in place (same sheet), once the
+    /// projects snapshot caught up with the new scan; with nothing left, it closes with a notice.
+    func refreshSmartCleanReview() {
+        guard let current = reviewRequest, current.groupsBySource, !isCurrent(current),
+              !isScanning, !isCleaning, projects.key == projectsKey else { return }
+        var fresh = smartCleanRequest()
+        guard !fresh.isEmpty else {
+            reviewRequest = nil
+            activity.post(ActivityNotice(style: .success, title: L("Smart Clean: nothing left to clean", "Dọn thông minh: không còn gì để dọn")))
+            return
+        }
+        fresh.id = current.id
+        fresh.source = reviewSource
+        reviewRequest = fresh
     }
 
     /// Everything Smart Clean would take now: the projects part from the snapshot (built off the main thread),
@@ -85,20 +129,33 @@ extension AppModel {
         return projectsPart.bytes + (caches.report?.safeReclaimableBytes ?? 0) + (SmartCleanPlanner.dockerPlan(dockerReport)?.estimatedBytes ?? 0)
     }
 
-    /// Smart Clean: one review of everything safe enough by the existing rules, grouped by source.
+    /// Smart Clean: one review of everything safe enough by the existing rules, grouped by source. When the
+    /// projects snapshot is behind (e.g. a low-space notification clicked right after a scan), it waits for
+    /// the background build instead of building it on the main thread.
     func reviewSmartClean() {
-        projectsNow()
+        guard projects.key != projectsKey else { return review(smartCleanRequest()) }
+        refreshProjects()
+        Task { [weak self] in
+            for _ in 0..<600 {
+                guard let self else { return }
+                if projects.key == projectsKey { return review(smartCleanRequest()) }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    private func smartCleanRequest() -> ReviewRequest {
         let plan = smartCleanPlan
         var request = ReviewRequest(
             title: L("Smart Clean · \(ByteFormat.string(plan.bytes))", "Dọn thông minh · \(ByteFormat.string(plan.bytes))"),
             projects: plan.projectCandidates,
             cacheTargets: plan.cacheTargets,
             docker: plan.docker,
-            note: L("Only what comes back by itself: caches, unused Docker images and build cache, build folders of projects idle for \(settings.idleDays)+ days without uncommitted changes\(plan.worktrees == nil ? "" : ", and merged worktrees without changes (branches stay)"). Named Docker volumes are never included.",
-                    "Chỉ những gì tự có lại: cache, image và build cache Docker không dùng, thư mục build của dự án không đụng \(settings.idleDays)+ ngày và không có thay đổi chưa commit\(plan.worktrees == nil ? "" : ", và worktree đã merge không có thay đổi (nhánh vẫn giữ)"). Không bao giờ gồm volume Docker có tên.")
+            note: L("Only what comes back by itself: caches, unused Docker images and build cache, build folders of projects idle for \(settings.idleDays)+ days without uncommitted changes\(plan.worktrees == nil ? "" : ", and merged worktrees without changes (branches stay)"). Docker containers and volumes are never included.",
+                    "Chỉ những gì tự có lại: cache, image và build cache Docker không dùng, thư mục build của dự án không đụng \(settings.idleDays)+ ngày và không có thay đổi chưa commit\(plan.worktrees == nil ? "" : ", và worktree đã merge không có thay đổi (nhánh vẫn giữ)"). Không bao giờ gồm container hay volume Docker.")
         )
         request.groupsBySource = true
-        review(request)
+        return request
     }
 
     /// Overview "Safe caches only": only Safe items (safe caches and the Docker build cache).
@@ -415,8 +472,9 @@ final class ReviewContent {
     private var resolvedID: UUID?
 
     func resolve(_ request: ReviewRequest, model: AppModel) -> ReviewContent {
-        guard resolvedID != request.id else { return self }
-        resolvedID = request.id
+        guard resolvedID != request.contentID else { return self }
+        resolvedID = request.contentID
+        unmergedWarning = nil
         let worktrees = model.projects.linkedByPath
         lines = request.removalPlan.map { Self.planLines($0, worktrees: worktrees) }
             ?? Self.lines(request, worktrees: worktrees, safeCaches: Set(model.caches.report?.allSafeIDs ?? []))
@@ -556,9 +614,28 @@ struct ReviewSheet: View {
             }
             .contentSurface(cornerRadius: 12)
         } footer: {
-            Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
+            let current = model.isCurrent(request)
+            VStack(alignment: .leading, spacing: 6) {
+                if !current {
+                    // A scan (or cache or Docker measurement) finished under the open review.
+                    HStack(spacing: 6) {
+                        if request.groupsBySource {
+                            ProgressView().controlSize(.small)
+                            Text(L("New scan results: updating the list…", "Có kết quả quét mới: đang cập nhật danh sách…"))
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Text(L("The list changed since this review opened. Close it and open it again.",
+                                   "Danh sách đã thay đổi kể từ lúc mở. Đóng và mở lại để xem bản mới."))
+                        }
+                    }
+                    .font(Theme.font(11, .semibold))
+                    .foregroundStyle(Theme.abnormalText)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(note).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } buttons: {
             Button(L("Cancel", "Huỷ")) { dismiss() }
                 .keyboardShortcut(.cancelAction)
@@ -570,10 +647,17 @@ struct ReviewSheet: View {
             .keyboardShortcut(.defaultAction)
             .buttonStyle(ThemeButtonStyle(kind: request.removesWorktrees || !request.namedVolumes.isEmpty ? .destructive : .primary))
             .lineLimit(1)
-            // Like the selection bar: nothing is cleaned while a scan is changing what is listed.
-            .disabled(model.isScanning || model.isCleaning)
+            // Like the selection bar: nothing is cleaned while a scan is changing what is listed, nor from a
+            // list older than the reports.
+            .disabled(model.isScanning || model.isCleaning || !model.isCurrent(request))
         }
-        .task { await readIgnoredFiles() }
+        // Read again for each version of the list (a Smart Clean review rebuilt in place).
+        .task(id: request.contentID) {
+            ignoredNow = nil
+            await readIgnoredFiles()
+        }
+        .onChange(of: model.reviewSource) { model.refreshSmartCleanReview() }
+        .onChange(of: model.isScanning) { model.refreshSmartCleanReview() }
     }
 
     /// "214 items · 38.2 GB".

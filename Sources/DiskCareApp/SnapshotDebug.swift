@@ -163,6 +163,13 @@ enum SnapshotDebug {
         window()?.setContentSize(NSSize(width: 960, height: 640))
         try? await Task.sleep(for: .seconds(1))
 
+        // (a0) The real Smart Clean review at the smallest window (opened like the menu or a notification).
+        model.reviewSmartClean()
+        try? await Task.sleep(for: .seconds(3))
+        if let sheet = window()?.attachedSheet { save(window: sheet, to: "\(prefix)-review-smart-real.png") }
+        model.reviewRequest = nil
+        try? await Task.sleep(for: .seconds(1))
+
         // (a) Review: worktrees (their ignored files cannot be listed: a warning), build folders with long
         // names, and Docker with six named volumes.
         // Core types have no public memberwise init: built from JSON like a saved snapshot.
