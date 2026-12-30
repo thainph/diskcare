@@ -67,6 +67,8 @@ diskcare scan --top 20                             # whole home folder: what is 
 diskcare scan ~/Workspace --exclude ~/Workspace/data   # or only some folders
 diskcare clean --idle-days 30                      # cleanup plan (dry run)
 diskcare clean ~/Workspace --kind .terraform --remove-merged-worktrees --apply
+diskcare clean --smart                             # Smart Clean plan (dry run), like the app's
+diskcare clean --smart --ignore ~/Workspace/keep-me --apply
 
 diskcare caches                                    # global developer caches
 diskcare caches clean --all-safe --apply
@@ -82,6 +84,9 @@ diskcare doctor ~/Workspace                        # prevention advice
 diskcare doctor --fix terraform-plugin-cache       # shows the diff, backs up, asks first
 ```
 
+`clean --smart` also leaves out the folders excluded and projects ignored in the app's settings
+(`--no-app-settings` to skip them); `--ignore <path>` adds a project for this run.
+
 Add `--json` to `scan`, `clean`, `caches`, `docker`, `history` and `doctor` for machine-readable output.
 
 ## Safety
@@ -94,9 +99,11 @@ Add `--json` to `scan`, `clean`, `caches`, `docker`, `history` and `doctor` for 
   a red warning in the review, and any volume a container still uses (even a stopped one) is skipped.
 - Config fixes back up the original file next to it (`<file>.diskcare-backup-<timestamp>`).
 - Optional *Move to Trash* mode instead of deleting.
-- Smart Clean is always reviewed first and never includes named Docker volumes, workspaces with uncommitted
-  changes or ignored projects. The optional auto-clean (off by default) only touches Safe caches and the
-  Docker build cache.
+- Smart Clean is always reviewed first. From Docker it takes only the build cache and unused images, never
+  containers or volumes (anonymous volumes can hold a database's only copy); it never includes workspaces
+  with uncommitted changes, ignored projects or anything inside excluded folders (nor a worktree with one
+  of those inside it). The optional auto-clean (off by default) only touches Safe caches and the Docker
+  build cache.
 
 ## Data & privacy
 

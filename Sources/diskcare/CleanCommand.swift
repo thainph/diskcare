@@ -12,6 +12,7 @@ struct Clean: ParsableCommand {
           diskcare clean ~/Workspace --remove-merged-worktrees --apply
           diskcare clean ~/Workspace --stale-worktree-artifacts --apply   # build folders of stale worktrees only
           diskcare clean --smart                             # everything safe enough, in one plan (like the app's Smart Clean)
+          diskcare clean --smart --ignore ~/Workspace/keep-me  # never touch this project
         """
     )
 
@@ -42,10 +43,22 @@ struct Clean: ParsableCommand {
     var staleWorktreeArtifacts = false
 
     @Flag(name: .long, help: ArgumentHelp(
-        "Smart Clean: Safe caches, Docker build cache, unused images, stopped containers and anonymous volumes (never named volumes), idle build folders, and with --remove-merged-worktrees clean merged worktrees.",
-        discussion: "Uses --idle-days, --min-size and --exclude; --kind, --include-dirty and --merged-only do not apply."
+        "Smart Clean: Safe caches, Docker build cache and unused images (never containers or volumes), idle build folders, and with --remove-merged-worktrees clean merged worktrees.",
+        discussion: """
+        Uses --idle-days, --min-size, --exclude and --ignore; --kind, --include-dirty and --merged-only do not apply. \
+        Also leaves out the folders excluded and the projects ignored in the DiskCare app (its settings), unless --no-app-settings.
+        """
     ))
     var smart = false
+
+    @Option(name: .long, help: ArgumentHelp(
+        "With --smart: a project never to clean (repeatable), like ignoring it in the app.",
+        discussion: "A worktree is not removed when an ignored project or excluded folder lies inside it."
+    ))
+    var ignore: [String] = []
+
+    @Flag(name: .long, help: "With --smart: do not read the DiskCare app's excluded folders and ignored projects.")
+    var noAppSettings = false
 
     @Flag(name: .long, help: "Move to Trash instead of deleting (space is freed only when Trash is emptied).")
     var trash = false
@@ -174,10 +187,16 @@ struct Clean: ParsableCommand {
         cacheOptions.scanRoots = roots
         let caches = CacheScanner.scan(cacheOptions)
         let docker = DockerScanner.scan()
+        // The app's exclusions too, so the CLI never cleans what the app leaves alone.
+        let app = noAppSettings ? AppExclusions() : AppExclusions.read()
         let criteria = SmartCleanCriteria(
             idleDays: idleDays, minimumBytes: try parseSize(minSize), removeMergedWorktrees: removeMergedWorktrees,
-            excludedFolders: scan.exclude.map(ScanOptions.normalize)
+            ignoredProjects: app.ignoredProjects.union(ignore.map(ScanOptions.normalize)),
+            excludedFolders: (scan.exclude + app.excludedFolders).map(ScanOptions.normalize)
         )
+        if !app.excludedFolders.isEmpty || !app.ignoredProjects.isEmpty {
+            print("Using the app's exclusions: \(app.excludedFolders.count) excluded folders, \(app.ignoredProjects.count) ignored projects.")
+        }
         let plan = SmartCleanPlanner.plan(report: report, caches: caches, docker: docker, criteria: criteria)
 
         printSmartPlan(plan)

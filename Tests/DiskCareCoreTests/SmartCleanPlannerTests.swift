@@ -155,22 +155,64 @@ import Testing
         #expect(plan.isEmpty)
     }
 
-    @Test func dockerNeverIncludesNamedVolumes() throws {
+    @Test func dockerTakesOnlyBuildCacheAndUnusedImages() throws {
         let df = try JSONDecoder().decode(SystemDFResponse.self, from: Data(DockerReportTests.legacyFixture.utf8))
         let docker = DockerReport(systemDF: df, version: nil, socketPath: "/tmp/d.sock")
         #expect(docker.unusedVolumeGroups.contains { !$0.isAnonymous }, "the fixture has unused named volumes")
+        #expect(docker.unusedVolumeGroups.contains { $0.isAnonymous }, "the fixture has unused anonymous volumes")
         let plan = try #require(SmartCleanPlanner.dockerPlan(docker))
-        let volumes = plan.items.filter { $0.action == .removeVolume }
-        #expect(volumes.allSatisfy { $0.isAnonymousVolume })
-        #expect(volumes.count == docker.unusedVolumeGroups.filter(\.isAnonymous).flatMap(\.volumes).count)
-        #expect(plan.items.contains { $0.action == .removeImage })
-        #expect(plan.items.contains { $0.action == .pruneBuildCache })
+        // No volume of any kind (an anonymous one may hold a database) and no container.
+        #expect(!plan.items.contains { $0.action == .removeVolume })
+        #expect(!plan.items.contains { $0.action == .removeContainer })
+        #expect(Set(plan.items.map(\.action)) == [.removeImage, .pruneBuildCache])
+        #expect(!SmartCleanPlanner.dockerSelection.containers && !SmartCleanPlanner.dockerSelection.anonymousVolumes)
         #expect(SmartCleanPlanner.dockerSelection.volumes.isEmpty && SmartCleanPlanner.dockerSelection.projects.isEmpty)
 
         // The auto-clean tier: the build cache only.
         let safe = SmartCleanPlanner.safeTier(caches: nil, docker: docker)
         #expect(safe.docker?.items.map(\.action) == [.pruneBuildCache])
         #expect(safe.projectCandidates.isEmpty)
+    }
+
+    @Test func worktreeWithExcludedOrIgnoredFolderInsideIsKept() {
+        let baseline = SmartCleanPlanner.projectPlan(worktreeReport(), criteria: criteria(removeMerged: true), now: now)
+        #expect(baseline.worktrees?.entries.map(\.path) == ["/wt/merged"], "the fixture removes /wt/merged")
+
+        // An excluded folder or an ignored project nested in the worktree keeps the whole worktree.
+        for criteria in [criteria(removeMerged: true, excluded: ["/wt/merged/data"]),
+                         criteria(removeMerged: true, ignored: ["/wt/merged/packages/app"])] {
+            let plan = SmartCleanPlanner.projectPlan(worktreeReport(), criteria: criteria, now: now)
+            #expect(plan.worktrees == nil)
+        }
+        // A sibling with a shared prefix is not "inside".
+        let sibling = SmartCleanPlanner.projectPlan(worktreeReport(), criteria: criteria(removeMerged: true, excluded: ["/wt/merged-other/x"]), now: now)
+        #expect(sibling.worktrees?.entries.map(\.path) == ["/wt/merged"])
+
+        // Folders excluded after the plan was built, both directions.
+        #expect(baseline.excluding(folders: ["/wt/merged/data"]).worktrees == nil)
+        #expect(baseline.excluding(folders: ["/wt"]).worktrees == nil)
+        #expect(baseline.excluding(folders: ["/elsewhere"]).worktrees?.entries.count == 1)
+    }
+
+    @Test func appExclusionsAreReadFromTheAppDefaults() throws {
+        let suite = "dev.diskcare.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(AppExclusions.read(defaults) == AppExclusions())
+        defaults.set(["/w/excluded"], forKey: AppExclusions.excludedFoldersKey)
+        defaults.set(["/w/ignored", "/repo"], forKey: AppExclusions.ignoredProjectsKey)
+        let read = AppExclusions.read(defaults)
+        #expect(read.excludedFolders == ["/w/excluded"])
+        #expect(read.ignoredProjects == ["/w/ignored", "/repo"])
+        #expect(AppExclusions.read(nil) == AppExclusions())
+    }
+
+    @Test func dockerWithoutSocketIsNeitherListedNorCounted() throws {
+        let df = try JSONDecoder().decode(SystemDFResponse.self, from: Data(DockerReportTests.legacyFixture.utf8))
+        let docker = DockerReport(systemDF: df, version: nil, socketPath: nil)
+        #expect(SmartCleanPlanner.dockerPlan(docker) == nil)
+        let safe = SmartCleanPlanner.safeTier(caches: nil, docker: docker)
+        #expect(safe.docker == nil && safe.bytes == 0 && safe.isEmpty)
     }
 
     @Test func emptyReportsPlanNothing() {

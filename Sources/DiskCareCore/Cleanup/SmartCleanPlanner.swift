@@ -23,11 +23,35 @@ public struct SmartCleanCriteria: Sendable {
     }
 }
 
+/// The app's own exclusions, read by the CLI so `diskcare clean --smart` leaves out what the app does.
+/// The app writes these keys in its defaults domain (`AppSettings`).
+public struct AppExclusions: Sendable, Equatable {
+    /// The app's bundle identifier, also its defaults domain.
+    public static let domain = "dev.diskcare.app"
+    public static let excludedFoldersKey = "excludedFolders"
+    public static let ignoredProjectsKey = "ignoredProjects"
+
+    public var excludedFolders: [String]
+    public var ignoredProjects: Set<String>
+
+    public init(excludedFolders: [String] = [], ignoredProjects: Set<String> = []) {
+        self.excludedFolders = excludedFolders
+        self.ignoredProjects = ignoredProjects
+    }
+
+    /// What the app stored, empty when it never ran (or `defaults` is nil).
+    public static func read(_ defaults: UserDefaults? = UserDefaults(suiteName: domain)) -> AppExclusions {
+        guard let defaults else { return AppExclusions() }
+        return AppExclusions(excludedFolders: defaults.stringArray(forKey: excludedFoldersKey) ?? [],
+                             ignoredProjects: Set(defaults.stringArray(forKey: ignoredProjectsKey) ?? []))
+    }
+}
+
 /// One Smart Clean: everything safe enough by the existing rules, in one review.
 public struct SmartCleanPlan: Sendable {
     /// Safe-tier caches (`CacheReport.allSafeIDs`).
     public var cacheTargets: [CacheCleanTarget] = []
-    /// Build cache, unused images, stopped containers and anonymous volumes. Never a named volume.
+    /// Docker build cache and unused images only: never containers or volumes of any kind.
     public var docker: DockerCleanupPlan?
     /// Idle build folders of clean repositories and worktrees (`CleanupPlanner` rules).
     public var buildFolders: [CleanupCandidate] = []
@@ -59,7 +83,8 @@ public struct SmartCleanPlan: Sendable {
         var plan = self
         plan.buildFolders = buildFolders.filter { !SmartCleanPlanner.isInside($0.path, folders) }
         if let worktrees {
-            let kept = worktrees.entries.filter { !SmartCleanPlanner.isInside($0.path, folders) }
+            // Removing a worktree deletes everything in it: also kept when an excluded folder lies within.
+            let kept = worktrees.entries.filter { !SmartCleanPlanner.isInside($0.path, folders) && !SmartCleanPlanner.contains($0.path, folders) }
             plan.worktrees = kept.isEmpty ? nil : WorktreeRemovalPlan(entries: kept)
         }
         return plan
@@ -95,6 +120,8 @@ public enum SmartCleanPlanner {
                 group.linkedWorktrees.filter { worktree in
                     worktree.isRemovable && worktree.staleness(idleDays: criteria.idleDays, now: now).isStale
                         && !ignored(worktree.path, main: group.mainPath) && !isInside(worktree.path, criteria.excludedFolders)
+                        // Removal deletes the whole folder: nothing the user excluded or ignored may lie within.
+                        && !contains(worktree.path, criteria.excludedFolders + criteria.ignoredProjects)
                 }
             }
             if !picked.isEmpty {
@@ -129,25 +156,37 @@ public enum SmartCleanPlanner {
         return (try? CacheCleaner.targets(ids: caches.allSafeIDs.sorted(), in: caches)) ?? []
     }
 
-    /// What Smart Clean takes from Docker. Named volumes may hold user data and are deleted for good:
-    /// they are never part of it (only picked by hand on the Docker page).
-    public static let dockerSelection = DockerCleanupSelection(images: true, buildCache: true, containers: true, anonymousVolumes: true)
+    /// What Smart Clean takes from Docker: the build cache and unused images, both pulled or rebuilt when
+    /// needed. Never containers or volumes: an anonymous volume can hold a database's only copy (a postgres
+    /// started without a named volume, then `compose down`), and a stopped container may be restarted. Those
+    /// are picked by hand on the Docker page.
+    public static let dockerSelection = DockerCleanupSelection(images: true, buildCache: true)
+    static let dockerActions: Set<DockerCleanupAction> = [.pruneBuildCache, .removeImage]
 
+    /// Nil without a Docker socket: nothing could run it, so it is neither listed nor counted.
     public static func dockerPlan(_ docker: DockerReport?) -> DockerCleanupPlan? {
-        guard let docker, docker.available else { return nil }
+        guard let docker, docker.available, docker.socketPath != nil else { return nil }
         let plan = DockerCleanupPlanner.plan(docker, selection: dockerSelection)
-        let items = plan.items.filter { $0.action != .removeVolume || $0.isAnonymousVolume }
+        // Also a guard should the planner ever add more to an images or build-cache selection.
+        let items = plan.items.filter { dockerActions.contains($0.action) }
         return items.isEmpty ? nil : DockerCleanupPlan(items: items, skipped: [:])
     }
 
-    /// The auto-clean subset: Safe caches and the Docker build cache only.
+    /// The auto-clean subset: Safe caches and the Docker build cache only (the build cache only with a Docker
+    /// socket to prune it through, so the planned size is what can actually be cleaned).
     public static func safeTier(caches: CacheReport?, docker: DockerReport?) -> SmartCleanPlan {
         var plan = SmartCleanPlan(cacheTargets: safeCacheTargets(caches))
-        if let docker, docker.available {
+        if let docker, docker.available, docker.socketPath != nil {
             let buildCache = DockerCleanupPlanner.plan(docker, selection: DockerCleanupSelection(buildCache: true))
             if !buildCache.isEmpty { plan.docker = buildCache }
         }
         return plan
+    }
+
+    /// Some folder lies strictly inside `path` (a project nested in a worktree, an excluded subfolder).
+    static func contains(_ path: String, _ folders: some Sequence<String>) -> Bool {
+        let base = path.hasSuffix("/") ? String(path.dropLast()) : path
+        return !base.isEmpty && folders.contains { $0.hasPrefix(base + "/") }
     }
 
     static func isInside(_ path: String, _ folders: [String]) -> Bool {

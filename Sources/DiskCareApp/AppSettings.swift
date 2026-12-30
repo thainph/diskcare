@@ -181,7 +181,8 @@ final class AppSettings {
 
     private enum Keys {
         static let legacyRoots = "roots"
-        static let excludedFolders = "excludedFolders"
+        // Shared with the CLI (`AppExclusions`).
+        static let excludedFolders = AppExclusions.excludedFoldersKey
         static let droppedScanRoots = "droppedScanRoots"
         static let privacyScanRoots = "privacyScanRoots"
         static let notifyGrowth = "notifyGrowth"
@@ -196,7 +197,7 @@ final class AppSettings {
         static let criticalSpacePercent = "criticalSpacePercent"
         static let scanIntervalHours = "scanIntervalHours"
         static let hasCompletedWelcome = "hasCompletedWelcome"
-        static let ignoredProjects = "ignoredProjects"
+        static let ignoredProjects = AppExclusions.ignoredProjectsKey
         static let growthSensitivity = "growthSensitivity"
         static let dailyGrowthSummary = "dailyGrowthSummary"
     }
