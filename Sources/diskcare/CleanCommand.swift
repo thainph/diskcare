@@ -11,6 +11,7 @@ struct Clean: ParsableCommand {
           diskcare clean ~/Workspace --kind .terraform --idle-days 7 --apply
           diskcare clean ~/Workspace --remove-merged-worktrees --apply
           diskcare clean ~/Workspace --stale-worktree-artifacts --apply   # build folders of stale worktrees only
+          diskcare clean --smart                             # everything safe enough, in one plan (like the app's Smart Clean)
         """
     )
 
@@ -40,6 +41,12 @@ struct Clean: ParsableCommand {
     ))
     var staleWorktreeArtifacts = false
 
+    @Flag(name: .long, help: ArgumentHelp(
+        "Smart Clean: Safe caches, Docker build cache, unused images, stopped containers and anonymous volumes (never named volumes), idle build folders, and with --remove-merged-worktrees clean merged worktrees.",
+        discussion: "Uses --idle-days, --min-size and --exclude; --kind, --include-dirty and --merged-only do not apply."
+    ))
+    var smart = false
+
     @Flag(name: .long, help: "Move to Trash instead of deleting (space is freed only when Trash is emptied).")
     var trash = false
 
@@ -54,9 +61,13 @@ struct Clean: ParsableCommand {
 
     func validate() throws {
         if apply { try refuseInMeasurementRun() }
+        if smart && (staleWorktreeArtifacts || includeDirty || mergedOnly || !kind.isEmpty) {
+            throw ValidationError("--smart cannot be combined with --stale-worktree-artifacts, --include-dirty, --merged-only or --kind.")
+        }
     }
 
     func run() throws {
+        if smart { return try runSmart() }
         let kinds = try kind.isEmpty ? nil : Set(kind.map { name in
             guard let kind = ArtifactKind(rawValue: name), kind.isRegenerable else {
                 throw ValidationError("Unknown or non-regenerable kind: \(name)")
@@ -149,6 +160,84 @@ struct Clean: ParsableCommand {
     private func confirm(_ plan: [CleanupCandidate]) -> Bool {
         let total = plan.reduce(Int64(0)) { $0 + $1.bytes }
         print("\n\(trash ? "Move to Trash" : "Permanently delete") \(plan.count) items (\(ByteFormat.string(total)))? [y/N] ", terminator: "")
+        guard let answer = readLine()?.lowercased() else { return false }
+        return answer == "y" || answer == "yes"
+    }
+
+    // MARK: Smart Clean
+
+    private func runSmart() throws {
+        let options = scan.options
+        let report = scan.discoverWorktrees(DiskAnalyzer.analyze(options))
+        let roots = report.roots + report.workspaces.map(\.path)
+        var cacheOptions = CacheScanner.Options(definitions: CacheCatalog.definitions(scanRoots: roots))
+        cacheOptions.scanRoots = roots
+        let caches = CacheScanner.scan(cacheOptions)
+        let docker = DockerScanner.scan()
+        let criteria = SmartCleanCriteria(
+            idleDays: idleDays, minimumBytes: try parseSize(minSize), removeMergedWorktrees: removeMergedWorktrees,
+            excludedFolders: scan.exclude.map(ScanOptions.normalize)
+        )
+        let plan = SmartCleanPlanner.plan(report: report, caches: caches, docker: docker, criteria: criteria)
+
+        printSmartPlan(plan)
+        guard apply, !plan.isEmpty else {
+            if !plan.isEmpty { print("\nDry run. Re-run with --apply to clean.") }
+            return
+        }
+        guard yes || confirmSmart(plan) else {
+            print("Aborted.")
+            return
+        }
+        let mode: CleanupMode = trash ? .trash : .delete
+        let volume = options.roots.first ?? NSHomeDirectory()
+        let freeBefore = Cleaner.availableCapacity(at: volume)
+        var failures: [String] = []
+        if let dockerPlan = plan.docker, let socket = docker.socketPath {
+            failures += DockerCleaner(socketPath: socket).execute(dockerPlan).filter { !$0.succeeded }
+                .map { "\($0.item.label): \($0.error ?? "unknown error")" }
+        }
+        failures += Cleaner.execute(plan.projectCandidates, roots: report.cleanupRoots, mode: mode).filter { !$0.succeeded }
+            .map { "\($0.candidate.path.abbreviatingHome): \($0.error ?? "unknown error")" }
+        failures += CacheCleaner.clean(plan.cacheTargets, mode: mode).outcomes.filter { !$0.succeeded }
+            .map { "\($0.target.title): \($0.error ?? "unknown error")" }
+        let freeAfter = Cleaner.availableCapacity(at: volume)
+        print("\nSmart Clean done\(failures.isEmpty ? "" : " with \(failures.count) failures").")
+        if let freeBefore, let freeAfter {
+            print("Free space: \(ByteFormat.string(freeBefore)) → \(ByteFormat.string(freeAfter))\(trash ? " (empty the Trash to reclaim)" : "")")
+        }
+        for failure in failures { print("  failed: \(failure)") }
+        if !failures.isEmpty { throw ExitCode(1) }
+    }
+
+    private func printSmartPlan(_ plan: SmartCleanPlan) {
+        guard !plan.isEmpty else {
+            print("Nothing safe to clean (idle ≥ \(idleDays)d).")
+            return
+        }
+        print("Smart Clean: \(ByteFormat.string(plan.bytes))")
+        var rows: [[String]] = []
+        func section(_ title: String, _ bytes: Int64, _ items: [[String]]) {
+            guard !items.isEmpty else { return }
+            rows.append(["", "\(title) (\(items.count))", ByteFormat.string(bytes)])
+            rows += items
+        }
+        section("Worktrees", plan.worktreeBytes, (plan.worktrees?.candidates ?? []).map {
+            ["rm worktree", $0.path.abbreviatingHome, ByteFormat.string($0.bytes)]
+        })
+        section("Build folders", plan.buildBytes, plan.buildFolders.map {
+            [actionLabel($0.action), $0.path.abbreviatingHome, ByteFormat.string($0.bytes)]
+        })
+        section("Caches", plan.cacheBytes, plan.cacheTargets.map { ["cache", $0.title, ByteFormat.string($0.bytes)] })
+        section("Docker", plan.dockerBytes, (plan.docker?.items ?? []).map {
+            [$0.action.rawValue, $0.label, $0.estimatedBytes.map(ByteFormat.string) ?? "-"]
+        })
+        table(headers: ["ACTION", "WHAT", "SIZE"], rows: rows, rightAligned: [2])
+    }
+
+    private func confirmSmart(_ plan: SmartCleanPlan) -> Bool {
+        print("\nClean \(ByteFormat.string(plan.bytes)) (\(trash ? "build folders and caches to the Trash" : "permanently")"
+            + "\(plan.worktrees == nil ? "" : ", worktrees with git worktree remove")? [y/N] ", terminator: "")
         guard let answer = readLine()?.lowercased() else { return false }
         return answer == "y" || answer == "yes"
     }
