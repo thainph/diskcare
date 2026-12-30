@@ -97,7 +97,8 @@ struct MainWindow: View {
         // A menu bar app's windows get no full screen by default; the main window does.
         .windowFullScreenBehavior(.enabled)
         .sheet(item: $model.reviewRequest) { ReviewSheet(model: model, request: $0) }
-        .doctorDialogs(model.doctor) { [model] in model.report }
+        .doctorDialogs(model)
+        .activityDetailsSheet(model.activity)
         .id(model.settings.language)
     }
 }
@@ -261,25 +262,16 @@ struct ShownValue<Value, Content: View>: View {
     }
 }
 
-/// What the bottom of the window shows: cleanup progress, the last cleanup's result, or the page's selection.
+/// What the bottom of the window shows: notices and running actions (`ActivityStack`) above the page's selection.
 private struct BottomBar: View {
     let model: AppModel
     let section: MainSection
 
     var body: some View {
-        let selection = model.reviewRequest == nil ? model.pageSelection(section) : nil
-        Group {
-            if let progress = model.cleanupProgress {
-                CleanupProgressBar(model: model, progress: progress)
-            } else if let selection {
+        ActivityStack(model: model) {
+            if model.reviewRequest == nil, let selection = model.pageSelection(section) {
                 SelectionBar(model: model, section: section, selection: selection)
-            } else if let result = model.cleanupResult {
-                CleanupResultBar(model: model, result: result)
             }
-        }
-        // A new selection on the page takes the bar: the result is dismissed.
-        .onChange(of: selection != nil) { _, selected in
-            if selected, model.cleanupProgress == nil { model.cleanupResult = nil }
         }
     }
 }

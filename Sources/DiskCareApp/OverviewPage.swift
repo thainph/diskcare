@@ -113,6 +113,9 @@ private struct Hero: View {
                         .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineSpacing(2)
                 }
                 .padding(.top, 4)
+                // Running actions and the last notice, from the same activity center as the bottom bar.
+                ActivityStatusLine(model: model)
+                    .frame(maxWidth: 460, alignment: .leading)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
