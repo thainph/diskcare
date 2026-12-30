@@ -101,13 +101,18 @@ extension AppModel {
     /// Cleans what the review listed: Docker, then projects, then caches, off the main thread. Progress is
     /// shown live; "Stop" skips what has not started. Afterwards the reports are updated locally and only
     /// what was cleaned is measured again (no full rescan: the schedule keeps doing those).
-    /// - Parameter title: names a run the user did not review (e.g. "Auto-clean") in its notice (`CleanupResult.title`).
-    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil, title: String? = nil) {
+    /// - Parameters:
+    ///   - title: names a run the user did not review (e.g. "Auto-clean") in its notice (`CleanupResult.title`).
+    ///   - onFinish: called with this cleanup's own result once it is done (not called when it is refused).
+    /// - Returns: whether the cleanup started.
+    @discardableResult
+    func cleanReviewed(projects: [CleanupCandidate], caches targets: [CacheCleanTarget], docker dockerPlan: DockerCleanupPlan? = nil,
+                       title: String? = nil, onFinish: (@MainActor (CleanupResult) -> Void)? = nil) -> Bool {
         let socketPath = dockerReport?.socketPath
         let dockerItems = socketPath == nil ? [] : dockerPlan?.items ?? []
         // Never while a scan runs: it would replace the report with what it measured before the deletions.
         guard !isCleaning, !isScanning, !(projects.isEmpty && targets.isEmpty && dockerItems.isEmpty),
-              SupportDirectory.destructiveActionsRefusal() == nil else { return }
+              SupportDirectory.destructiveActionsRefusal() == nil else { return false }
         cleanupResult = nil
 
         var items: [String: (title: String, bytes: Int64)] = [:]
@@ -147,8 +152,11 @@ extension AppModel {
                 return (projects, caches, docker)
             }.value
             events.flush()
-            await finishCleanup(projects: outcomes, caches: cacheResult.outcomes, docker: dockerOutcomes, total: items.count, mode: mode, freeBefore: before, title: title)
+            let result = await finishCleanup(projects: outcomes, caches: cacheResult.outcomes, docker: dockerOutcomes, total: items.count,
+                                             mode: mode, freeBefore: before, title: title)
+            onFinish?(result)
         }
+        return true
     }
 
     /// "Stop": finishes the items being deleted, skips the rest.
@@ -159,7 +167,7 @@ extension AppModel {
 
     private func finishCleanup(
         projects: [CleanupOutcome], caches: [CacheCleanOutcome], docker: [DockerCleanupOutcome], total: Int, mode: CleanupMode, freeBefore: Int64?, title: String?
-    ) async {
+    ) async -> CleanupResult {
         // Show the cleaned state right away: drop what is gone from the reports, measure free space.
         if !projects.isEmpty {
             lastCleanup = (Date(), projects)
@@ -177,10 +185,11 @@ extension AppModel {
             + docker.filter { !$0.succeeded }.map { ($0.item.label, $0.error ?? "error") }
         let attempted = projects.count + caches.count + docker.count
         let freed = freeBefore.flatMap { before in space.map { $0.availableBytes - before } }
-        cleanupResult = CleanupResult(
+        let result = CleanupResult(
             cleaned: attempted - failures.count, total: total, skipped: total - attempted, freedBytes: freed,
             movedToTrash: mode == .trash, failures: failures.map { (title: $0.0, error: $0.1) }, title: title
         )
+        cleanupResult = result
         cleanupProgress = nil
         cleanupControls = []
 
@@ -208,6 +217,7 @@ extension AppModel {
         }
         preselectSafe()
         saveSnapshot()
+        return result
     }
 
     // MARK: Row states

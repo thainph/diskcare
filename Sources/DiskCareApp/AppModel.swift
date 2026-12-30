@@ -571,31 +571,36 @@ final class AppModel {
             DiskCareLog.cleanup.info("Auto-clean skipped: \(planned, privacy: .public) bytes of Safe items")
             return
         }
-        // Also a notice in the window (bottom bar, Overview, menu), titled so it is not taken for a reviewed cleanup.
-        cleanReviewed(projects: [], caches: plan.cacheTargets, docker: plan.docker, title: L("Auto-clean", "Tự động dọn"))
-        guard isCleaning else { return }  // refused (destructive actions off, Docker gone…)
-        UserDefaults.standard.set(now, forKey: Self.lastAutoClean)
+        // Also a notice in the window (bottom bar, Overview, menu), titled so it is not taken for a reviewed
+        // cleanup. Its own result comes back through `onFinish`, never another cleanup's.
         let items = plan.cacheTargets.count + (plan.docker?.items.count ?? 0)
-        DiskCareLog.cleanup.notice("Auto-clean started: \(items, privacy: .public) Safe items, \(planned, privacy: .public) bytes planned")
-        Task {
-            while isCleaning { try? await Task.sleep(for: .seconds(1)) }
-            let result = cleanupResult
-            let freed = result?.freedBytes.flatMap { $0 > 0 ? $0 : nil } ?? planned
-            DiskCareLog.cleanup.notice("Auto-clean finished: \(result?.cleaned ?? 0, privacy: .public)/\(items, privacy: .public) items, \(result?.failures.count ?? 0, privacy: .public) failed, \(freed, privacy: .public) bytes")
-            postAutoCleanNotification(result: result, freed: freed)
+        let started = cleanReviewed(projects: [], caches: plan.cacheTargets, docker: plan.docker, title: L("Auto-clean", "Tự động dọn")) { [weak self] result in
+            DiskCareLog.cleanup.notice("Auto-clean finished: \(result.cleaned, privacy: .public)/\(items, privacy: .public) items, \(result.failures.count, privacy: .public) failed, \(result.freedBytes ?? 0, privacy: .public) bytes freed")
+            self?.postAutoCleanNotification(result)
         }
+        guard started else { return }  // refused (destructive actions off, a scan started…)
+        UserDefaults.standard.set(now, forKey: Self.lastAutoClean)
+        DiskCareLog.cleanup.notice("Auto-clean started: \(items, privacy: .public) Safe items, \(planned, privacy: .public) bytes planned")
     }
 
-    private func postAutoCleanNotification(result: CleanupResult?, freed: Int64) {
+    /// What really happened: a failure when nothing was cleaned, the measured free space when it grew,
+    /// otherwise only the number of items (the Trash, APFS purging or other writes can hide the gain).
+    private func postAutoCleanNotification(_ result: CleanupResult) {
         let content = UNMutableNotificationContent()
-        let size = ByteFormat.string(freed)
-        content.title = settings.moveToTrash
-            ? L("DiskCare moved \(size) of Safe items to the Trash", "DiskCare đã chuyển \(size) mục An toàn vào Thùng rác")
-            : L("DiskCare cleaned \(size) of Safe items", "DiskCare đã dọn \(size) mục An toàn")
-        var body = L("Caches that are re-created automatically and the Docker build cache. Turn this off in Settings › Cleanup.",
-                     "Cache tự tạo lại và Docker build cache. Tắt trong Cài đặt › Dọn dẹp.")
-        if let failures = result?.failureText { body = failures + " " + body }
-        content.body = body
+        if result.cleaned == 0 {
+            content.title = L("DiskCare could not auto-clean Safe items", "DiskCare không tự dọn được mục An toàn")
+            content.body = (result.failureText ?? "") + L(" Open DiskCare for details.", " Mở DiskCare để xem chi tiết.")
+        } else {
+            let what = result.freedBytes.flatMap { $0 > 0 ? ByteFormat.string($0) : nil }
+                .map { L("\($0) of Safe items", "\($0) mục An toàn") } ?? L("\(result.cleaned) Safe items", "\(result.cleaned) mục An toàn")
+            content.title = settings.moveToTrash
+                ? L("DiskCare moved \(what) to the Trash", "DiskCare đã chuyển \(what) vào Thùng rác")
+                : L("DiskCare cleaned \(what)", "DiskCare đã dọn \(what)")
+            var body = L("Caches that are re-created automatically and the Docker build cache. Turn this off in Settings › Cleanup.",
+                         "Cache tự tạo lại và Docker build cache. Tắt trong Cài đặt › Dọn dẹp.")
+            if let failures = result.failureText { body = failures + " " + body }
+            content.body = body
+        }
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "auto-clean", content: content, trigger: nil))
     }
 
