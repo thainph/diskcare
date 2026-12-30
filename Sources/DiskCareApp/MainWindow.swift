@@ -234,7 +234,15 @@ private struct PageStack: View {
 extension EnvironmentValues {
     /// False on pages kept alive behind the shown one (`PageStack`): views that follow fast-changing state
     /// (scan and cleanup progress) skip reading it there, so hidden pages do not re-render with it.
-    @Entry var isPageVisible = true
+    // A plain key rather than `@Entry`: builds without the SwiftUI macro plugin (Command Line Tools only).
+    var isPageVisible: Bool {
+        get { self[IsPageVisibleKey.self] }
+        set { self[IsPageVisibleKey.self] = newValue }
+    }
+}
+
+private struct IsPageVisibleKey: EnvironmentKey {
+    static let defaultValue = true
 }
 
 /// Reads a page's inputs from the model only while the page is shown. A hidden page keeps the values it
