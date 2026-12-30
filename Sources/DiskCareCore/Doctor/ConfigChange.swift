@@ -194,8 +194,12 @@ public enum ProcessRunner {
     }
 
     /// First executable named `name` on PATH or in the usual install locations (GUI apps get a minimal PATH).
-    public static func locate(_ name: String, environment: [String: String], home: String) -> String? {
+    /// `standardLocations: false` searches PATH only.
+    public static func locate(_ name: String, environment: [String: String], home: String, standardLocations: Bool = true) -> String? {
         var directories = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        guard standardLocations else {
+            return directories.lazy.map { $0 + "/" + name }.first { FileManager.default.isExecutableFile(atPath: $0) }
+        }
         directories += [
             home + "/Library/pnpm", home + "/.local/share/pnpm", home + "/.volta/bin",
             "/opt/homebrew/bin", "/usr/local/bin",

@@ -183,7 +183,7 @@ public struct CargoBuildCacheCheck: DoctorCheck {
     }
 
     func sccache(_ context: DoctorContext) -> String? {
-        ProcessRunner.locate("sccache", environment: context.environment, home: context.home)
+        context.locate("sccache")
     }
 
     /// Where sccache keeps its cache (`SCCACHE_DIR`, else the macOS default).
@@ -248,7 +248,7 @@ public struct CargoBuildCacheCheck: DoctorCheck {
         let cleanTargets: [CheckAction] = (usage?.count ?? 0) > 0 ? [.cleanArtifacts(kinds: [.cargoTarget], minimumIdleDays: 14)] : []
         var install: [CheckAction] = []
         if sccache == nil, wrapper == nil {
-            if let brew = ProcessRunner.locate("brew", environment: context.environment, home: context.home) {
+            if let brew = context.locate("brew") {
                 install = [.run(id: "install-sccache", title: "Install sccache", executable: brew, arguments: ["install", "sccache"])]
             } else {
                 install = [.open(id: "sccache-website", title: "sccache website", target: "https://github.com/mozilla/sccache")]

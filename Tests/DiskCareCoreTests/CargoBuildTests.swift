@@ -871,7 +871,7 @@ import Testing
         #expect(debug.reason?.contains("nothing was built into it") == true)
 
         // The doctor reports it as a leftover, not as a configured shared dir.
-        let result = CargoBuildCacheCheck().evaluate(DoctorContext(home: home, environment: [:], runCommand: { _, _, _ in nil }, measureSizes: false))
+        let result = CargoBuildCacheCheck().evaluate(DoctorContext(home: home, environment: [:], runCommand: { _, _, _ in nil }, measureSizes: false, searchesStandardLocations: false))
         #expect(result.status == .info && result.details.contains { $0.contains("left over") })
 
         // Without Cargo's CACHEDIR.TAG the path is not taken for a build dir.
@@ -887,7 +887,7 @@ import Testing
         try write(home + "/bin/sccache", "#!/bin/sh\n")
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home + "/bin/sccache")
         let environment = ["PATH": home + "/bin"]
-        let context = DoctorContext(home: home, environment: environment, runCommand: { _, _, _ in nil }, measureSizes: false)
+        let context = DoctorContext(home: home, environment: environment, runCommand: { _, _, _ in nil }, measureSizes: false, searchesStandardLocations: false)
 
         // Docker's build cache cap only changes storage inside the engine's VM: no host directory.
         for check in Doctor.checks where check.supportsAutoFix && check.id != DockerBuildCacheGCCheck().id {

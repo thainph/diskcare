@@ -26,7 +26,9 @@ import Testing
     }
 
     private func context(_ home: TempHome, environment: [String: String] = [:], report: ScanReport? = nil) -> DoctorContext {
-        DoctorContext(home: home.path, environment: environment, report: report, runCommand: { _, _, _ in nil }, measureSizes: false)
+        // Hermetic: only tools on `environment`'s PATH count, not what is installed on this Mac.
+        DoctorContext(home: home.path, environment: environment, report: report, runCommand: { _, _, _ in nil }, measureSizes: false,
+                      searchesStandardLocations: false)
     }
 
     private func report(_ artifacts: [(String, ArtifactKind, Int64)]) -> ScanReport {

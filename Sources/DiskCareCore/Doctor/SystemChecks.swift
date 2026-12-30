@@ -103,7 +103,7 @@ public struct DockerBuildCacheGCCheck: DoctorCheck {
                 + ". One-off: `docker builder prune --keep-storage 20GB`.",
             isAutoFixable: runtimeToFix(context) != nil,
             fixTargetPath: runtimeToFix(context)?.configPath,
-            actions: ProcessRunner.locate("docker", environment: context.environment, home: context.home).map {
+            actions: context.locate("docker").map {
                 [.run(id: "docker-builder-prune", title: "Trim build cache to 20 GB now", executable: $0,
                       arguments: ["builder", "prune", "-f", "--keep-storage", "20GB"])]
             } ?? []
