@@ -100,6 +100,9 @@ final class AppModel {
     @ObservationIgnored private var spaceMonitor: CoalescingTimer?
     @ObservationIgnored var didStart = false
     private static let spaceAlertState = "spaceAlertState"
+    /// `userInfo` key of a notification's click action; `smartCleanAction` opens the Smart Clean review.
+    nonisolated static let notificationAction = "action"
+    nonisolated static let smartCleanAction = "smartClean"
     /// Free space and known bytes at the last exploration (`ExploreTrigger`).
     private static let exploreBaseline = "exploreBaseline"
     /// Project scan roots and exclusions of the last recorded exploration.
@@ -213,7 +216,7 @@ final class AppModel {
     var dockerImagesBytes: Int64 { dockerReport?.imagesBytes ?? 0 }
     var dockerImagesTitle: String { dockerReport?.imagesTitle ?? DockerReport.imagesTitle(images: 0, containers: 0) }
 
-    /// What "Quick clean" cleans: caches re-created automatically and the Docker build cache.
+    /// What "Safe caches only" and the auto-clean take: caches re-created automatically and the Docker build cache.
     var safeCleanBytes: Int64 { (caches.report?.safeReclaimableBytes ?? 0) + dockerBuildCacheBytes }
 
 
@@ -264,7 +267,11 @@ final class AppModel {
     /// stays responsive; an explicit "Scan now" uses `.userInitiated`.
     func scan(priority: ScanPriority = .userInitiated) {
         guard !isScanning, !isCleaning else { return }
-        Task { await performScan(priority: priority) }
+        Task {
+            await performScan(priority: priority)
+            // Automatic scans (launch, wake, power) may be followed by the Safe auto-clean.
+            if priority == .background { autoCleanSafeIfDue() }
+        }
     }
 
     /// What a running scan is doing, for the progress UI.
@@ -531,6 +538,7 @@ final class AppModel {
                 // On battery or in Low Power Mode the system asks again later.
                 if BackgroundWorkPolicy.shouldDeferScan(.current(), lastScan: self.lastScanAt) { return completion(.deferred) }
                 await self.performScan(priority: .background)
+                self.autoCleanSafeIfDue()
                 completion(.finished)
             }
         }
@@ -538,6 +546,53 @@ final class AppModel {
     }
 
     // MARK: Cleaning
+
+    /// Auto-clean needs at least this much Safe space, and runs at most once a day.
+    static let autoCleanMinimumBytes: Int64 = 500_000_000
+    static let autoCleanInterval: TimeInterval = 24 * 3600
+    private static let lastAutoClean = "lastAutoCleanAt"
+
+    /// After an automatic scan, with "Automatically clean Safe items" on: cleans Safe caches and the Docker
+    /// build cache through `cleanReviewed`, without a review (nothing else: no build folders, worktrees,
+    /// images or volumes). Only when idle, at least `autoCleanMinimumBytes` and once a day; follows
+    /// Move to Trash. Ends with a notification and a log line.
+    func autoCleanSafeIfDue(now: Date = Date()) {
+        guard settings.autoCleanSafe, !isCleaning, !isScanning, reviewRequest == nil,
+              SnapshotDebug.directory == nil, !MeasureDebug.isEnabled else { return }
+        if let last = UserDefaults.standard.object(forKey: Self.lastAutoClean) as? Date,
+           now.timeIntervalSince(last) < Self.autoCleanInterval { return }
+        let plan = SmartCleanPlanner.safeTier(caches: caches.report, docker: dockerReport)
+        let planned = plan.bytes
+        guard !plan.isEmpty, planned >= Self.autoCleanMinimumBytes else {
+            DiskCareLog.cleanup.info("Auto-clean skipped: \(planned, privacy: .public) bytes of Safe items")
+            return
+        }
+        cleanReviewed(projects: [], caches: plan.cacheTargets, docker: plan.docker)
+        guard isCleaning else { return }  // refused (destructive actions off, Docker gone…)
+        UserDefaults.standard.set(now, forKey: Self.lastAutoClean)
+        let items = plan.cacheTargets.count + (plan.docker?.items.count ?? 0)
+        DiskCareLog.cleanup.notice("Auto-clean started: \(items, privacy: .public) Safe items, \(planned, privacy: .public) bytes planned")
+        Task {
+            while isCleaning { try? await Task.sleep(for: .seconds(1)) }
+            let result = cleanupResult
+            let freed = result?.freedBytes.flatMap { $0 > 0 ? $0 : nil } ?? planned
+            DiskCareLog.cleanup.notice("Auto-clean finished: \(result?.cleaned ?? 0, privacy: .public)/\(items, privacy: .public) items, \(result?.failures.count ?? 0, privacy: .public) failed, \(freed, privacy: .public) bytes")
+            postAutoCleanNotification(result: result, freed: freed)
+        }
+    }
+
+    private func postAutoCleanNotification(result: CleanupResult?, freed: Int64) {
+        let content = UNMutableNotificationContent()
+        let size = ByteFormat.string(freed)
+        content.title = settings.moveToTrash
+            ? L("DiskCare moved \(size) of Safe items to the Trash", "DiskCare đã chuyển \(size) mục An toàn vào Thùng rác")
+            : L("DiskCare cleaned \(size) of Safe items", "DiskCare đã dọn \(size) mục An toàn")
+        var body = L("Caches that are re-created automatically and the Docker build cache. Turn this off in Settings › Cleanup.",
+                     "Cache tự tạo lại và Docker build cache. Tắt trong Cài đặt › Dọn dẹp.")
+        if let failures = result?.failureText { body = failures + " " + body }
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "auto-clean", content: content, trigger: nil))
+    }
 
     // MARK: Notifications
 
@@ -579,12 +634,18 @@ final class AppModel {
         if !sources.isEmpty {
             lines.append(L("Growing fastest: ", "Tăng nhanh nhất: ") + sources.map { "\(label(for: $0)) +\(ByteFormat.string($0.delta))" }.joined(separator: ", ") + ".")
         }
-        let reclaimable = safeCleanBytes
+        let reclaimable = smartCleanBytes
+        // Low and critical alerts open the Smart Clean review when clicked (`AppDelegate`).
+        let proposes = alert != .forecast && reclaimable > 0
         lines.append(reclaimable > 0
-            ? L("Quick clean frees \(ByteFormat.string(reclaimable)). Open DiskCare from the menu bar.",
-                "Dọn nhanh giải phóng được \(ByteFormat.string(reclaimable)). Mở DiskCare từ thanh menu.")
+            ? (proposes
+                ? L("Smart Clean can free \(ByteFormat.string(reclaimable)). Click to review it.",
+                    "Dọn thông minh giải phóng được \(ByteFormat.string(reclaimable)). Bấm để xem lại và dọn.")
+                : L("Smart Clean can free \(ByteFormat.string(reclaimable)). Open DiskCare from the menu bar.",
+                    "Dọn thông minh giải phóng được \(ByteFormat.string(reclaimable)). Mở DiskCare từ thanh menu."))
             : L("Open DiskCare from the menu bar to see what is using space.",
                 "Mở DiskCare từ thanh menu để xem cái gì đang chiếm chỗ."))
+        if proposes { content.userInfo = [Self.notificationAction: Self.smartCleanAction] }
         content.body = lines.joined(separator: " ")
         if alert == .critical { content.sound = .default }
         let identifier = alert == .forecast ? "space-forecast" : "low-space"

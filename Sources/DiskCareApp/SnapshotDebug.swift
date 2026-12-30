@@ -42,6 +42,13 @@ enum SnapshotDebug {
                     try? await Task.sleep(for: .seconds(1.5))
                     save(window: window(), to: "\(prefix)-\(section.rawValue).png")
                 }
+                // The Smart Clean review over the Overview (nothing is cleaned).
+                model.selectedSection = .overview
+                try? await Task.sleep(for: .seconds(1))
+                model.reviewSmartClean()
+                try? await Task.sleep(for: .seconds(1.5))
+                if let sheet = window()?.attachedSheet { save(window: sheet, to: "\(prefix)-review-smart.png") }
+                model.reviewRequest = nil
                 await captureProjectsFlow(model: model, window: window, prefix: prefix)
                 save(view: hosted(SettingsView(settings: model.settings, onChange: {})), to: "\(prefix)-settings.png")
                 save(view: hosted(MenuContent(model: model)), to: "\(prefix)-popover.png")

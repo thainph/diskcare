@@ -24,6 +24,9 @@ struct ProjectsSnapshot: Sendable {
     var scannedBytes: Int64 = 0
     /// Suggested cleanup (idle repositories, leftovers).
     var plan: [CleanupCandidate] = []
+    /// Smart Clean's build folders and merged worktrees (`SmartCleanPlanner.projectPlan`); caches and Docker
+    /// are added when it opens (`AppModel.smartCleanPlan`).
+    var smartProjects = SmartCleanPlan()
     /// What can be cleaned by hand in each workspace.
     var manualCandidates: [String: [CleanupCandidate]] = [:]
     var worktreeCandidates = WorktreeCandidates()
@@ -67,6 +70,10 @@ struct ProjectsSnapshot: Sendable {
             removeMergedWorktrees: key.removeMergedWorktrees, excludedWorkspaces: key.ignored
         )
         snapshot.plan = CleanupPlanner.plan(report, criteria: criteria, now: now)
+        snapshot.smartProjects = SmartCleanPlanner.projectPlan(report, criteria: SmartCleanCriteria(
+            idleDays: key.idleDays, minimumBytes: Int64(key.minimumMB) * 1_000_000,
+            removeMergedWorktrees: key.removeMergedWorktrees, ignoredProjects: key.ignored
+        ), now: now)
         snapshot.manualCandidates = CleanupPlanner.manualCandidates(report, now: now)
         snapshot.worktreeCandidates = WorktreeCandidates(
             staleArtifacts: WorktreeCleanup.staleArtifactCandidates(report, idleDays: key.idleDays, excludedWorkspaces: key.ignored, now: now),

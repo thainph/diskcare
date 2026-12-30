@@ -2,6 +2,20 @@
 
 All notable changes to DiskCare are documented here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- **Smart Clean** replaces Quick clean on the Overview and in the menu: one review of everything safe enough
+  by the existing rules, grouped by source with subtotals: Safe caches, Docker build cache, unused images,
+  stopped containers and anonymous volumes (never named volumes), build folders of projects idle for the
+  stale setting without uncommitted changes, and, with the new Settings toggle, clean, merged, unlocked
+  worktrees (`git worktree remove`, never `--force`). "Safe caches only" stays as a link next to it.
+  CLI: `diskcare clean --smart` (dry run unless `--apply`).
+- **Auto-clean Safe items** (Settings › Cleanup, off by default): after a scheduled scan, Safe caches and the
+  Docker build cache are cleaned without a review when they add up to 500 MB or more, at most once a day,
+  following Move to Trash, with a notification of the result.
+- Low and critical space alerts say how much Smart Clean would free; clicking one opens its review.
+
 ## [0.4.0] - 2026-12-12
 
 Stops a shared Cargo target dir from filling the disk again (225 GB, mostly `debug/deps`, left by a
