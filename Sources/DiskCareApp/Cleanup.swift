@@ -13,6 +13,8 @@ struct ReviewRequest: Identifiable {
     var note: String
     /// "Remove worktrees + builds": what happens to each picked item (the list is grouped by outcome).
     var removalPlan: WorktreeRemovalPlan?
+    /// Smart Clean: the list is grouped by source (Worktrees, Build folders, Caches, Docker) with subtotals.
+    var groupsBySource = false
 
     var dockerBytes: Int64 { docker?.items.reduce(0) { $0 + ($1.estimatedBytes ?? 0) } ?? 0 }
     var bytes: Int64 { projects.reduce(0) { $0 + $1.bytes } + cacheTargets.reduce(0) { $0 + $1.bytes } + dockerBytes }
@@ -21,6 +23,28 @@ struct ReviewRequest: Identifiable {
     var removesWorktrees: Bool { projects.contains { $0.action == .removeWorktree } }
     /// Named Docker volumes in this request: deleted for good, there is no backup.
     var namedVolumes: [DockerCleanupItem] { (docker?.items ?? []).filter { $0.action == .removeVolume && !$0.isAnonymousVolume } }
+}
+
+extension ReviewRequest {
+    /// Smart Clean review lines (in the order of `projects`, `cacheTargets`, Docker items) regrouped as
+    /// Worktrees, Build folders, Caches, Docker, each group headed by its count and subtotal.
+    func groupedBySource(projectLines: [ReviewLine], cacheLines: [ReviewLine], dockerLines: [ReviewLine]) -> [ReviewLine] {
+        let removals = projects.indices.filter { projects[$0].action != .deleteArtifact }
+        let builds = projects.indices.filter { projects[$0].action == .deleteArtifact }
+        func bytes(_ indices: [Int]) -> Int64 { indices.reduce(0) { $0 + projects[$1].bytes } }
+        let groups: [(title: String, bytes: Int64, lines: [ReviewLine])] = [
+            (L("Worktrees", "Worktree"), bytes(removals), removals.map { projectLines[$0] }),
+            (L("Build folders", "Thư mục build"), bytes(builds), builds.map { projectLines[$0] }),
+            (L("Caches", "Cache"), cacheTargets.reduce(0) { $0 + $1.bytes }, cacheLines),
+            ("Docker", dockerBytes, dockerLines),
+        ]
+        return groups.filter { !$0.lines.isEmpty }.flatMap { group in
+            group.lines.enumerated().map { index, line in
+                ReviewLine(id: line.id, name: line.name, what: line.what, size: line.size,
+                           group: index == 0 ? "\(group.title) (\(group.lines.count)) · \(ByteFormat.string(group.bytes))" : nil)
+            }
+        }
+    }
 }
 
 /// The selection on one page, for the bar pinned to the bottom of the window.
@@ -46,10 +70,41 @@ extension AppModel {
         reviewRequest = request
     }
 
-    /// Overview "Quick clean": only Safe items (safe caches and the Docker build cache).
+    /// Everything Smart Clean would take now: the projects part from the snapshot (built off the main thread),
+    /// Safe caches and Docker from the latest reports.
+    var smartCleanPlan: SmartCleanPlan {
+        var plan = projects.smartProjects.excluding(folders: settings.excludedFolders)
+        plan.cacheTargets = SmartCleanPlanner.safeCacheTargets(caches.report)
+        plan.docker = SmartCleanPlanner.dockerPlan(dockerReport)
+        return plan
+    }
+
+    /// What the Smart Clean buttons show, without building cache targets on every render.
+    var smartCleanBytes: Int64 {
+        let projectsPart = projects.smartProjects.excluding(folders: settings.excludedFolders)
+        return projectsPart.bytes + (caches.report?.safeReclaimableBytes ?? 0) + (SmartCleanPlanner.dockerPlan(dockerReport)?.estimatedBytes ?? 0)
+    }
+
+    /// Smart Clean: one review of everything safe enough by the existing rules, grouped by source.
+    func reviewSmartClean() {
+        projectsNow()
+        let plan = smartCleanPlan
+        var request = ReviewRequest(
+            title: L("Smart Clean · \(ByteFormat.string(plan.bytes))", "Dọn thông minh · \(ByteFormat.string(plan.bytes))"),
+            projects: plan.projectCandidates,
+            cacheTargets: plan.cacheTargets,
+            docker: plan.docker,
+            note: L("Only what comes back by itself: caches, unused Docker images and build cache, build folders of projects idle for \(settings.idleDays)+ days without uncommitted changes\(plan.worktrees == nil ? "" : ", and merged worktrees without changes (branches stay)"). Named Docker volumes are never included.",
+                    "Chỉ những gì tự có lại: cache, image và build cache Docker không dùng, thư mục build của dự án không đụng \(settings.idleDays)+ ngày và không có thay đổi chưa commit\(plan.worktrees == nil ? "" : ", và worktree đã merge không có thay đổi (nhánh vẫn giữ)"). Không bao giờ gồm volume Docker có tên.")
+        )
+        request.groupsBySource = true
+        review(request)
+    }
+
+    /// Overview "Safe caches only": only Safe items (safe caches and the Docker build cache).
     func reviewQuickClean() {
         var request = ReviewRequest(
-            title: L("Quick clean: Safe items only", "Dọn nhanh: chỉ mục An toàn"),
+            title: L("Safe items only", "Chỉ mục An toàn"),
             note: L("Only caches that are re-created automatically. Your code, projects and data are not touched.",
                     "Chỉ cache tự tạo lại. Không đụng tới code, dự án hay dữ liệu của bạn.")
         )
@@ -347,7 +402,7 @@ struct ReviewLine: Identifiable {
     let name: String
     let what: String
     let size: String
-    /// Outcome title above the first row of a "Remove worktrees + builds" group.
+    /// Title above the first row of a group: an outcome of "Remove worktrees + builds", or a Smart Clean source.
     let group: String?
 }
 
@@ -409,7 +464,8 @@ final class ReviewContent {
             }
             return ReviewLine(id: "docker:" + item.id, name: item.label, what: what, size: item.estimatedBytes.map(ByteFormat.string) ?? "—", group: nil)
         }
-        return unique(projectLines + cacheLines + dockerLines)
+        guard request.groupsBySource else { return unique(projectLines + cacheLines + dockerLines) }
+        return unique(request.groupedBySource(projectLines: projectLines, cacheLines: cacheLines, dockerLines: dockerLines))
     }
 
     /// "Remove worktrees + builds", grouped by outcome, each item with why it ends that way.
@@ -536,6 +592,10 @@ struct ReviewSheet: View {
             if forgotten > 0 {
                 return builds ? L("Forget \(forgotten) missing + clean builds", "Gỡ \(forgotten) worktree đã mất + dọn build") : L("Forget \(forgotten) missing worktrees", "Gỡ \(forgotten) worktree đã mất")
             }
+        }
+        // Smart Clean: a mix of sources, only what comes back by itself.
+        if request.groupsBySource {
+            return L("Clean \(ByteFormat.string(request.bytes))", "Dọn \(ByteFormat.string(request.bytes))")
         }
         if request.removesWorktrees { return L("Remove \(removedWorktrees.count) worktrees", "Xoá \(removedWorktrees.count) worktree") }
         if !request.namedVolumes.isEmpty {

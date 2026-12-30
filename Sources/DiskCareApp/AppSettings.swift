@@ -39,6 +39,11 @@ final class AppSettings {
     var moveToTrash: Bool {
         didSet { defaults.set(moveToTrash, forKey: Keys.moveToTrash) }
     }
+    /// After a scheduled scan, clean Safe caches and the Docker build cache without a review
+    /// (`AppModel.autoCleanSafeIfDue`). Off by default, also for existing installs.
+    var autoCleanSafe: Bool {
+        didSet { defaults.set(autoCleanSafe, forKey: Keys.autoCleanSafe) }
+    }
     var lowSpaceThresholdGB: Int {
         didSet { defaults.set(lowSpaceThresholdGB, forKey: Keys.lowSpaceThresholdGB) }
     }
@@ -105,6 +110,7 @@ final class AppSettings {
             Keys.minimumArtifactMB: 50,
             Keys.removeMergedWorktrees: false,
             Keys.moveToTrash: false,
+            Keys.autoCleanSafe: false,
             Keys.lowSpaceThresholdGB: 50,
             Keys.lowSpacePercent: 15,
             Keys.criticalSpacePercent: 8,
@@ -122,6 +128,7 @@ final class AppSettings {
         minimumArtifactMB = defaults.integer(forKey: Keys.minimumArtifactMB)
         removeMergedWorktrees = defaults.bool(forKey: Keys.removeMergedWorktrees)
         moveToTrash = defaults.bool(forKey: Keys.moveToTrash)
+        autoCleanSafe = defaults.bool(forKey: Keys.autoCleanSafe)
         lowSpaceThresholdGB = defaults.integer(forKey: Keys.lowSpaceThresholdGB)
         lowSpacePercent = defaults.integer(forKey: Keys.lowSpacePercent)
         criticalSpacePercent = defaults.integer(forKey: Keys.criticalSpacePercent)
@@ -183,6 +190,7 @@ final class AppSettings {
         static let minimumArtifactMB = "minimumArtifactMB"
         static let removeMergedWorktrees = "removeMergedWorktrees"
         static let moveToTrash = "moveToTrash"
+        static let autoCleanSafe = "autoCleanSafe"
         static let lowSpaceThresholdGB = "lowSpaceThresholdGB"
         static let lowSpacePercent = "lowSpacePercent"
         static let criticalSpacePercent = "criticalSpacePercent"

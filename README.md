@@ -94,6 +94,9 @@ Add `--json` to `scan`, `clean`, `caches`, `docker`, `history` and `doctor` for 
   a red warning in the review, and any volume a container still uses (even a stopped one) is skipped.
 - Config fixes back up the original file next to it (`<file>.diskcare-backup-<timestamp>`).
 - Optional *Move to Trash* mode instead of deleting.
+- Smart Clean is always reviewed first and never includes named Docker volumes, workspaces with uncommitted
+  changes or ignored projects. The optional auto-clean (off by default) only touches Safe caches and the
+  Docker build cache.
 
 ## Data & privacy
 

@@ -36,6 +36,7 @@ struct OverviewInputs {
     let purgeableBytes: Int64?
     let verdict: String
     let abnormalRows: [AppModel.AbnormalRow]
+    let smartCleanBytes: Int64
     let safeCleanBytes: Int64
     let cachesMeasured: Bool
     let isCleaning: Bool
@@ -55,6 +56,7 @@ struct OverviewInputs {
         purgeableBytes = model.purgeableBytes
         verdict = model.verdict
         abnormalRows = model.abnormalRows
+        smartCleanBytes = model.smartCleanBytes
         safeCleanBytes = model.safeCleanBytes
         cachesMeasured = model.caches.report != nil
         isCleaning = model.isCleaning
@@ -106,11 +108,22 @@ private struct Hero: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 14) {
-                    QuickCleanButton(model: model, bytes: inputs.safeCleanBytes, cachesMeasured: inputs.cachesMeasured, isCleaning: inputs.isCleaning)
-                    Text(inputs.safeCleanBytes > 0
-                         ? L("Safe caches only\nalways reviewed before deleting", "Chỉ cache an toàn\nluôn xem lại trước khi xoá")
-                         : L("Everything safe has been cleaned", "Đã dọn hết phần an toàn"))
-                        .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineSpacing(2)
+                    SmartCleanButton(model: model, bytes: inputs.smartCleanBytes, cachesMeasured: inputs.cachesMeasured, isCleaning: inputs.isCleaning)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(inputs.smartCleanBytes > 0
+                             ? L("Caches, Docker, idle build folders\nalways reviewed before deleting", "Cache, Docker, thư mục build cũ\nluôn xem lại trước khi xoá")
+                             : L("Everything safe has been cleaned", "Đã dọn hết phần an toàn"))
+                            .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineSpacing(2)
+                        // The old Quick clean: Safe caches and the Docker build cache only.
+                        if inputs.safeCleanBytes > 0 {
+                            Button(L("Safe caches only · \(ByteFormat.string(inputs.safeCleanBytes))", "Chỉ cache an toàn · \(ByteFormat.string(inputs.safeCleanBytes))")) {
+                                model.reviewQuickClean()
+                            }
+                            .buttonStyle(.link)
+                            .font(Theme.font(11, .semibold))
+                            .disabled(inputs.isCleaning)
+                        }
+                    }
                 }
                 .padding(.top, 4)
                 // Running actions and the last notice, from the same activity center as the bottom bar.
@@ -226,9 +239,9 @@ private struct DiskRing: View {
     }
 }
 
-/// "Quick clean X GB": only Safe items (safe caches and the Docker build cache), always reviewed first. A
-/// gradient button with a light stripe crossing it every few seconds.
-struct QuickCleanButton: View {
+/// "Smart Clean X GB": everything safe enough (`SmartCleanPlanner`), always reviewed first. A gradient button
+/// with a light stripe crossing it every few seconds.
+struct SmartCleanButton: View {
     let model: AppModel
     let bytes: Int64
     let cachesMeasured: Bool
@@ -236,9 +249,9 @@ struct QuickCleanButton: View {
 
     var body: some View {
         Button {
-            model.reviewQuickClean()
+            model.reviewSmartClean()
         } label: {
-            Label(bytes > 0 ? L("Quick clean \(ByteFormat.string(bytes))", "Dọn nhanh \(ByteFormat.string(bytes))")
+            Label(bytes > 0 ? L("Smart Clean \(ByteFormat.string(bytes))", "Dọn thông minh \(ByteFormat.string(bytes))")
                             : (!cachesMeasured ? L("Measuring caches…", "Đang đo cache…") : L("Nothing to clean", "Không có gì cần dọn")),
                   systemImage: "sparkle")
                 .font(Theme.font(15, .bold))

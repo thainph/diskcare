@@ -26,6 +26,13 @@ struct SettingsView: View {
                     Text(L("Delete now", "Xoá hẳn")).tag(false)
                 }
                 .pickerStyle(.segmented)
+                Toggle(L("Smart Clean also removes merged worktrees (clean and unlocked only, never --force)",
+                         "Dọn thông minh xoá cả worktree đã merge (chỉ khi sạch và không khoá, không bao giờ --force)"),
+                       isOn: $settings.removeMergedWorktrees)
+                Toggle(L("Automatically clean Safe items after scheduled scans",
+                         "Tự động dọn mục An toàn sau mỗi lần quét định kỳ"), isOn: $settings.autoCleanSafe)
+                    .help(L("Caches that are re-created automatically and the Docker build cache, once a day at most, when they add up to 500 MB or more. You get a notification.",
+                            "Cache tự tạo lại và Docker build cache, tối đa mỗi ngày một lần, khi tổng từ 500 MB trở lên. Có thông báo kèm kết quả."))
             }
 
             Section(L("Notifications", "Thông báo")) {

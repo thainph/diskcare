@@ -31,15 +31,15 @@ struct MenuContent: View {
             VStack(spacing: 4) {
                 Button {
                     showMain()
-                    model.reviewQuickClean()
+                    model.reviewSmartClean()
                 } label: {
                     Label(safeCleanLabel, systemImage: "sparkle").font(Theme.font(14, .bold)).frame(maxWidth: .infinity)
                 }
                 // Static in the popover: no shimmer.
                 .buttonStyle(GlowButtonStyle(shimmers: false))
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.safeCleanBytes == 0 || model.isCleaning)
-                Text(L("Developer caches + Docker build cache · always reviewed first", "Cache lập trình + Docker build cache · có bước xem lại"))
+                .disabled(model.smartCleanBytes == 0 || model.isCleaning)
+                Text(L("Caches, Docker, idle build folders · always reviewed first", "Cache, Docker, thư mục build cũ · có bước xem lại"))
                     .font(Theme.font(11)).foregroundStyle(Theme.mutedForeground)
             }
             footer
@@ -81,7 +81,8 @@ struct MenuContent: View {
     }
 
     private var safeCleanLabel: String {
-        if model.safeCleanBytes > 0 { return L("Quick clean \(ByteFormat.string(model.safeCleanBytes))", "Dọn nhanh \(ByteFormat.string(model.safeCleanBytes))") }
+        let bytes = model.smartCleanBytes
+        if bytes > 0 { return L("Smart Clean \(ByteFormat.string(bytes))", "Dọn thông minh \(ByteFormat.string(bytes))") }
         return model.caches.report == nil ? L("Measuring caches…", "Đang đo cache…") : L("Nothing safe to clean", "Không có gì cần dọn")
     }
 
