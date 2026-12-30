@@ -20,7 +20,9 @@ OUTPUT_DIR="${OUTPUT_DIR:-.build}"
 
 # Command Line Tools only: build against an SDK whose SwiftUI needs no macro plugin (scripts/swiftui-sdk.sh).
 # Unchanged with Xcode selected or SDKROOT set.
-SDKROOT="${SDKROOT:-$(./scripts/swiftui-sdk.sh)}"
+if [[ -z "${SDKROOT:-}" ]]; then
+    SDKROOT="$(./scripts/swiftui-sdk.sh)" || { echo "bundle-app.sh: no usable macOS SDK, see above" >&2; exit 1; }
+fi
 if [[ -n "$SDKROOT" ]]; then
     export SDKROOT
     echo "Using SDK $SDKROOT"
