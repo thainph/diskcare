@@ -53,8 +53,12 @@ final class AppModel {
     var cleanupProgress: CleanupProgress? {
         didSet { if (cleanupProgress != nil) != isCleaning { isCleaning = cleanupProgress != nil } }
     }
-    /// How the last cleanup ended, shown at the bottom of the window until dismissed.
-    var cleanupResult: CleanupResult?
+    /// How the last cleanup ended; each new one is posted to `activity` (bottom bar, Overview, menu).
+    var cleanupResult: CleanupResult? {
+        didSet { if let cleanupResult, cleanupResult.id != oldValue?.id { activity.post(cleanupResult.notice) } }
+    }
+    /// Running long actions and the notices of finished ones (`Activity.swift`).
+    let activity = ActivityCenter()
     @ObservationIgnored var cleanupControls: [CleanupControl] = []
     /// The last cleanup's project outcomes and when its deletions ended: re-applied to the report of a scan
     /// that started before then (`performScan`).

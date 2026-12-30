@@ -45,7 +45,7 @@ struct CleanupProgress {
     }
 }
 
-/// How the last cleanup ended.
+/// How the last cleanup ended. Setting `AppModel.cleanupResult` posts it to the activity center (`notice`).
 struct CleanupResult: Identifiable {
     let id = UUID()
     let cleaned: Int
@@ -54,6 +54,8 @@ struct CleanupResult: Identifiable {
     let freedBytes: Int64?
     let movedToTrash: Bool
     let failures: [(title: String, error: String)]
+    /// What ran, when it is not a cleanup the user reviewed (e.g. "Auto-clean"): the notice's title.
+    var title: String? = nil
 
     var message: String {
         var text = L("Cleaned \(cleaned)/\(total) items", "Đã dọn \(cleaned)/\(total) mục")
@@ -68,6 +70,23 @@ struct CleanupResult: Identifiable {
         guard !failures.isEmpty else { return nil }
         return L("Failed: ", "Lỗi: ") + failures.prefix(3).map { "\($0.title) – \($0.error)" }.joined(separator: "; ")
             + (failures.count > 3 ? L(" and \(failures.count - 3) more", " và \(failures.count - 3) mục khác") : "")
+    }
+
+    /// The bottom-bar notice: a success hides itself, failures stay with their full list under Details.
+    var notice: ActivityNotice {
+        let style: ActivityNotice.Style = failures.isEmpty ? .success : (cleaned == 0 ? .error : .warning)
+        let heading = title.map { $0 + " · " + message } ?? message
+        var notice = ActivityNotice(style: style, title: heading)
+        if !failures.isEmpty {
+            notice.message = L("\(failures.count) failed: ", "\(failures.count) mục lỗi: ")
+                + failures.prefix(2).map { "\($0.title) – \($0.error)" }.joined(separator: "; ")
+            notice.details = ActivityDetails(
+                title: L("\(failures.count) items could not be cleaned", "\(failures.count) mục không dọn được"),
+                summary: heading,
+                rows: failures.map { (title: $0.title, detail: $0.error) }
+            )
+        }
+        return notice
     }
 }
 
@@ -163,12 +182,6 @@ extension AppModel {
         )
         cleanupProgress = nil
         cleanupControls = []
-        if let id = cleanupResult?.id {
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(8))
-                if self?.cleanupResult?.id == id { self?.cleanupResult = nil }
-            }
-        }
 
         // Only the cleaned page's picks go; cleaned safe items are ticked again when they come back.
         if !projects.isEmpty {
@@ -317,42 +330,21 @@ struct CleanupProgressBar: View {
             }
             ProgressView(value: progress.fraction)
         }
-        .bottomBarSurface()
-    }
-}
-
-/// The bottom bar after a cleanup: how it went, on whatever page the user is.
-struct CleanupResultBar: View {
-    let model: AppModel
-    let result: CleanupResult
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(result.failures.isEmpty ? Theme.success : Theme.abnormal)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(result.message).font(Theme.font(13, .medium))
-                if let failures = result.failureText {
-                    Text(failures).font(Theme.font(11)).foregroundStyle(Theme.mutedForeground).lineLimit(3)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button(L("Close", "Đóng")) { model.cleanupResult = nil }
-                .buttonStyle(.plain)
-                .foregroundStyle(Theme.mutedForeground)
-        }
-        .bottomBarSurface()
+        .bottomBarSurface(opaque: true)
     }
 }
 
 extension View {
-    /// The floating glass toolbar pinned to the bottom of the window (nearly opaque: it floats over lists).
-    func bottomBarSurface() -> some View {
-        modifier(BottomBarSurface())
+    /// One floating glass bar of the bottom stack (nearly opaque: it floats over lists). `ActivityStack`
+    /// places the bars and keeps them off the window edges. `opaque`: bars stacked over the page (notices,
+    /// running commands) hide the list under them completely.
+    func bottomBarSurface(opaque: Bool = false) -> some View {
+        modifier(BottomBarSurface(opaque: opaque))
     }
 }
 
 private struct BottomBarSurface: ViewModifier {
+    var opaque = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
@@ -361,36 +353,8 @@ private struct BottomBarSurface: ViewModifier {
             .padding(.vertical, 8)
             .padding(.leading, 16).padding(.trailing, 8)
             .frame(minHeight: 48)
-            .background(reduceTransparency ? Theme.cardSolid : Theme.bar, in: shape)
+            .background(reduceTransparency || opaque ? Theme.cardSolid : Theme.bar, in: shape)
             .overlay(shape.strokeBorder(Theme.glassBorder, lineWidth: 1))
             .shadow(color: .black.opacity(0.18), radius: 15, y: 10)
-            .padding(.horizontal, Metrics.pagePadding)
-            .padding(.bottom, 18)
-    }
-}
-
-/// One line of cleanup progress or result, for the Overview card and the menu popover.
-struct CleanupStatusLine: View {
-    let model: AppModel
-    @Environment(\.isPageVisible) private var isVisible
-
-    var body: some View {
-        if !isVisible {
-            EmptyView()
-        } else if let progress = model.cleanupProgress {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.small)
-                    Text(progress.line).font(Theme.font(13)).lineLimit(1).truncationMode(.middle)
-                }
-                ProgressView(value: progress.fraction)
-            }
-        } else if let result = model.cleanupResult {
-            Label(result.message + (result.failureText.map { " · " + $0 } ?? ""),
-                  systemImage: result.failures.isEmpty ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .font(Theme.font(13))
-                .foregroundStyle(result.failures.isEmpty ? Theme.success : Theme.abnormal)
-                .lineLimit(2)
-        }
     }
 }
